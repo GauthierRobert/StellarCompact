@@ -90,6 +90,7 @@ public final class ResolverReferenceDump {
     static final ObjectMapper M = JsonMapper.builder().addModule(new Jdk8Module()).build();
     /** JSON arrays that are sets in the state (iteration order varies between JVM runs). */
     static final Set<String> SET_FIELDS = Set.of("revealedIntel", "exploredSystems", "wars");
+    static boolean POOR;
     static final String[] VICTORY_KINDS =
             {"DOMINATION", "ECONOMIC", "DIPLOMATIC", "SURVIVAL", "WONDER", "ASCENSION"};
 
@@ -103,6 +104,8 @@ public final class ResolverReferenceDump {
         differential(out, "small", small, 0x5EEDC0DE01L, 6, 18, 200);
         differential(out, "large", large, -7_046_029_254_386_353_131L, 8, 30, 200);
         differential(out, "skirmish", skirmishProfile(small), 987_654_321_012_345L, 5, 14, 200);
+        POOR = true; // empty treasuries, crowded planets: deficits, attrition, decline
+        differential(out, "famine", small, 0x0FA417E5L, 5, 14, 200);
     }
 
     // ===== golden replay ======================================================
@@ -536,8 +539,11 @@ public final class ResolverReferenceDump {
                     explored.add(pick(systems));
                 }
                 fs.put(id, new Faction(id, "Sovereign " + id.value(), rnd.nextInt(-40, 41) / 4.0,
-                        new ResourceBundle(tenths(2000, 30000), tenths(2000, 30000),
-                                tenths(2000, 30000), tenths(500, 8000), tenths(0, 3000)),
+                        POOR
+                                ? new ResourceBundle(tenths(0, 400), tenths(0, 400), tenths(0, 400),
+                                        tenths(0, 400), tenths(0, 400))
+                                : new ResourceBundle(tenths(2000, 30000), tenths(2000, 30000),
+                                        tenths(2000, 30000), tenths(500, 8000), tenths(0, 3000)),
                         tech, intel, explored));
             }
 
@@ -570,7 +576,7 @@ public final class ResolverReferenceDump {
                                 : new Building(slot, type, BuildingStatus.UNDER_CONSTRUCTION,
                                         rnd.nextInt(3)));
                     }
-                    long planetPop = owner.isPresent() ? rnd.nextInt(9) : 0;
+                    long planetPop = owner.isPresent() ? rnd.nextInt(POOR ? 40 : 9) : 0;
                     pop += planetPop;
                     planets.add(new Planet(new PlanetId("p" + id.value().substring(1) + "-" + p),
                             Biome.values()[rnd.nextInt(Biome.values().length)], slots, planetPop,

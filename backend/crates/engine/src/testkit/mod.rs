@@ -5,9 +5,12 @@
 //!   can reference, plus a minimal balance profile;
 //! * [`resolve`] — a three-faction world for resolution tests and the profile
 //!   variants they tune;
+//! * [`replay`] — the golden replay scenario: a four-faction match that touches
+//!   every resolution step, and the loop that replays it;
 //! * [`samples`] — a representative snapshot and agent response whose wire form
 //!   and canonical hash were recorded from the original JVM engine.
 
+pub mod replay;
 pub mod resolve;
 pub mod samples;
 pub mod validation;

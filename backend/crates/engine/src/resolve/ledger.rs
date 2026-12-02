@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::state::{FactionId, ResourceBundle};
+use crate::state::{FactionId, GameState, ResourceBundle};
 
 use super::jmath;
 
@@ -98,6 +98,24 @@ impl SpendLedger {
             .plus(self.credited_to(actor))
             .minus(self.accrued(actor));
         jmath::floor_at_zero(net)
+    }
+
+    /// The settlement pass: every faction the ledger touched (and that exists
+    /// in `state`) gets its [`settle`](Self::settle)d stockpile. The resolver
+    /// runs this once, after the last step; callers driving a sub-step on its
+    /// own run it after that step.
+    pub fn settle_into(&self, state: &mut GameState) {
+        if self.is_empty() {
+            return;
+        }
+        for id in self.touched() {
+            if let Some(faction) = state.factions.get_mut(&id) {
+                let settled = self.settle(&id, faction.stockpiles);
+                if !jmath::bundle_eq(settled, faction.stockpiles) {
+                    faction.stockpiles = settled;
+                }
+            }
+        }
     }
 }
 

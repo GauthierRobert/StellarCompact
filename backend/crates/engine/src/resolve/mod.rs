@@ -285,7 +285,8 @@ impl Resolver {
             apply_step(step, &mut state, slice, &mut ctx);
         }
 
-        settle_spends(&mut state, &ctx.ledger);
+        // The single settlement pass: stockpile + credited - escrowed, floored at 0.
+        ctx.ledger.settle_into(&mut state);
         ResolveResult {
             state,
             events: ctx.events,
@@ -516,20 +517,4 @@ fn host_system_of(state: &GameState, planet: &PlanetId) -> Option<SystemId> {
         .values()
         .find(|system| system.planets.iter().any(|p| p.id == *planet))
         .map(|system| system.id.clone())
-}
-
-/// The single settlement pass: every faction the ledger touched gets
-/// `stockpile + credited - escrowed`, floored at zero per component.
-fn settle_spends(state: &mut GameState, ledger: &SpendLedger) {
-    if ledger.is_empty() {
-        return;
-    }
-    for id in ledger.touched() {
-        if let Some(faction) = state.factions.get_mut(&id) {
-            let settled = ledger.settle(&id, faction.stockpiles);
-            if !jmath::bundle_eq(settled, faction.stockpiles) {
-                faction.stockpiles = settled;
-            }
-        }
-    }
 }

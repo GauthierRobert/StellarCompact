@@ -13,7 +13,7 @@ use super::InboxMessage;
 /// Bounds on what one inbox may hold, so a chatty or hostile agent cannot grow
 /// another seat's prompt without limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default)]
 pub struct InboxLimits {
     /// Most messages kept per recipient; later ones are dropped.
     pub max_messages_per_recipient: usize,

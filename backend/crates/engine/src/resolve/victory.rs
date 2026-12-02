@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use crate::config::{BalanceProfile, Victory, VictoryKind};
 use crate::kardashev;
-use crate::state::{FactionId, GameState, GameStatus, TreatyStatus, TreatyType};
+use crate::state::{FactionId, GameState, GameStatus, TreatyStatus, TreatyType, VictoryHold};
 
 use super::event::PublicEvent;
 use super::influence::active_monuments;
@@ -30,6 +30,283 @@ impl VictoryEvaluation {
     pub fn is_eliminated(state: &GameState, fid: &FactionId) -> bool {
         is_eliminated(state, fid)
     }
+
+    /// See [`is_vassal`].
+    #[must_use]
+    pub fn is_vassal(state: &GameState, fid: &FactionId) -> bool {
+        is_vassal(state, fid)
+    }
+
+    /// See [`alliance_groups`].
+    #[must_use]
+    pub fn alliance_groups(state: &GameState) -> Vec<Vec<FactionId>> {
+        alliance_groups(state)
+    }
+}
+
+/// The final pass of a tick, over the fully resolved snapshot, for a caller
+/// that does not know who was already eliminated: emits
+/// [`PublicEvent::FactionEliminated`] for *every* eliminated faction.
+///
+/// The resolver does not use this form — it would repeat the event on every
+/// tick a faction stays eliminated. It calls [`evaluate_since`] with the set
+/// eliminated when the tick began, so the event marks the tick of elimination
+/// and nothing else. Victory evaluation is identical in both.
+pub fn evaluate(state: &mut GameState, profile: &BalanceProfile, events: &mut Vec<PublicEvent>) {
+    evaluate_since(state, profile, events, &BTreeSet::new());
+}
+
+/// The factions [`is_eliminated`] holds for, in id order (empty when
+/// `victory.eliminationEnabled` is off). The resolver takes this at the start
+/// of a tick and hands it to [`evaluate_since`] at the end.
+#[must_use]
+pub fn eliminated(state: &GameState, profile: &BalanceProfile) -> BTreeSet<FactionId> {
+    if !profile.victory.elimination_enabled {
+        return BTreeSet::new();
+    }
+    state
+        .factions
+        .keys()
+        .filter(|fid| is_eliminated(state, fid))
+        .cloned()
+        .collect()
+}
+
+/// The factions that own at least one system.
+#[must_use]
+pub fn landed(state: &GameState) -> BTreeSet<FactionId> {
+    state
+        .systems
+        .values()
+        .filter_map(|s| s.owner.clone())
+        .collect()
+}
+
+/// [`evaluate_tick`] for a caller without a tick-start snapshot: every
+/// faction is taken to have held territory when the tick began, so a faction
+/// without systems is eliminated whether or not it still has fleets.
+pub fn evaluate_since(
+    state: &mut GameState,
+    profile: &BalanceProfile,
+    events: &mut Vec<PublicEvent>,
+    already_eliminated: &BTreeSet<FactionId>,
+) {
+    let everyone: BTreeSet<FactionId> = state.factions.keys().cloned().collect();
+    evaluate_tick(state, profile, events, already_eliminated, &everyone);
+}
+
+/// The events step of one tick.
+///
+/// # Elimination (`victory.eliminationEnabled`)
+///
+/// A faction that is not a vassal and owns no system is eliminated when
+///
+/// * it owned a system when the tick began (`landed_before`) — it has just
+///   lost its last world; its fleets are disbanded with it, so elimination
+///   is terminal; or
+/// * it has no fleet left either (a nomad faction that never settled, or
+///   settled nowhere yet, plays on for as long as it has ships).
+///
+/// Each elimination emits one [`PublicEvent::FactionEliminated`]; factions in
+/// `already_eliminated` are not announced again.
+///
+/// # Victory (`victory.conditionEnabled`, match `RUNNING`)
+///
+/// 1. **Last one standing.** With elimination enabled and more than one
+///    faction in the match, a single faction left un-eliminated wins at once,
+///    whatever the active condition.
+/// 2. **The active condition**, with its hold timer: the factions meeting the
+///    condition must keep meeting it for the condition's hold ticks
+///    (`domination.holdTicks`, `diplomatic.holdTicks`, `wonder.holdTicks`,
+///    `kardashev.ascensionHoldTicks`; none for the Influence target and
+///    survival). The hold is tracked in `GameState::victory_holds`; starting
+///    one emits [`PublicEvent::VictoryImminent`], losing the condition (or a
+///    change of who holds it) resets it.
+/// 3. **Economic, by lead**: the strict Influence leader holding at least
+///    `economic.orTopMinShare` of the target for `economic.orTopForTicks`
+///    consecutive ticks.
+/// 4. **Hard tick limit**: the top-ranked surviving faction.
+pub fn evaluate_tick(
+    state: &mut GameState,
+    profile: &BalanceProfile,
+    events: &mut Vec<PublicEvent>,
+    already_eliminated: &BTreeSet<FactionId>,
+    landed_before: &BTreeSet<FactionId>,
+) {
+    let cfg = &profile.victory;
+    let tick = state.tick;
+
+    if cfg.elimination_enabled {
+        let newly_out: Vec<FactionId> = state
+            .factions
+            .keys()
+            .filter(|fid| {
+                !already_eliminated.contains(*fid)
+                    && !is_vassal(state, fid)
+                    && scoring::systems_controlled(state, fid) == 0
+                    && (landed_before.contains(*fid) || !has_fleet(state, fid))
+            })
+            .cloned()
+            .collect();
+        for faction in newly_out {
+            // Elimination is terminal: the faction's fleets go with it, so it
+            // has nothing left to colonise or conquer its way back in with.
+            state.fleets.retain(|_, fleet| fleet.owner != faction);
+            events.push(PublicEvent::FactionEliminated { faction, tick });
+        }
+    }
+
+    if cfg.condition_enabled && state.status == GameStatus::Running {
+        let mut winners = last_standing(state, cfg);
+        if winners.is_empty() {
+            winners = held_condition(state, profile, cfg, events);
+        }
+        if winners.is_empty() && cfg.active == VictoryKind::Economic {
+            winners = influence_lead(state, cfg);
+        }
+        if winners.is_empty() {
+            winners = hard_timeout(state, profile, cfg);
+        }
+        if !winners.is_empty() {
+            for winner in winners {
+                events.push(PublicEvent::VictoryAchieved { winner, tick });
+            }
+            state.status = GameStatus::Concluded;
+            state.victory_holds.clear();
+        }
+    }
+}
+
+fn has_fleet(state: &GameState, fid: &FactionId) -> bool {
+    state
+        .fleets
+        .values()
+        .any(|f| f.owner == *fid && f.ships.iter().any(|s| s.count > 0))
+}
+
+/// The single faction left in a match that began with several, if any.
+fn last_standing(state: &GameState, cfg: &Victory) -> Vec<FactionId> {
+    if !cfg.elimination_enabled || state.factions.len() < 2 {
+        return Vec::new();
+    }
+    let mut alive = state.factions.keys().filter(|fid| !is_eliminated(state, fid));
+    match (alive.next(), alive.next()) {
+        (Some(only), None) => vec![only.clone()],
+        _ => Vec::new(),
+    }
+}
+
+/// The hold, in ticks, the active condition must be kept for.
+fn required_hold(profile: &BalanceProfile, cfg: &Victory) -> i64 {
+    let ticks = match cfg.active {
+        VictoryKind::Domination => cfg.domination.hold_ticks,
+        VictoryKind::Diplomatic => cfg.diplomatic.hold_ticks,
+        VictoryKind::Wonder => cfg.wonder.hold_ticks,
+        VictoryKind::Ascension => profile.kardashev.ascension_hold_ticks,
+        VictoryKind::Economic | VictoryKind::Survival => 0,
+    };
+    i64::from(ticks.max(0))
+}
+
+/// The winners by the active condition, once it has been held long enough.
+/// Maintains the `CONDITION` hold record.
+fn held_condition(
+    state: &mut GameState,
+    profile: &BalanceProfile,
+    cfg: &Victory,
+    events: &mut Vec<PublicEvent>,
+) -> Vec<FactionId> {
+    let tick = state.tick;
+    let qualifiers = evaluate_winners(state, profile, cfg);
+    if qualifiers.is_empty() {
+        state.victory_holds.remove(VictoryHold::CONDITION);
+        return Vec::new();
+    }
+    let required = required_hold(profile, cfg);
+    if required == 0 {
+        return qualifiers;
+    }
+    match state.victory_holds.get(VictoryHold::CONDITION) {
+        Some(hold) if hold.holders == qualifiers => {
+            if tick.saturating_sub(hold.since_tick) >= required {
+                qualifiers
+            } else {
+                Vec::new()
+            }
+        }
+        _ => {
+            for leader in &qualifiers {
+                events.push(PublicEvent::VictoryImminent {
+                    leader: leader.clone(),
+                    tick,
+                });
+            }
+            state.victory_holds.insert(
+                VictoryHold::CONDITION.to_owned(),
+                VictoryHold {
+                    holders: qualifiers,
+                    since_tick: tick,
+                },
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// The economic win by lead: the strict Influence leader, holding at least
+/// `orTopMinShare` of the target, for `orTopForTicks` consecutive ticks.
+/// Maintains the `INFLUENCE_TOP` hold record.
+fn influence_lead(state: &mut GameState, cfg: &Victory) -> Vec<FactionId> {
+    let tick = state.tick;
+    let floor = cfg.economic.influence_target * cfg.economic.or_top_min_share;
+    let out = out_of_the_game(state, cfg);
+    let mut ranked: Vec<(&FactionId, f64)> = state
+        .factions
+        .iter()
+        .filter(|(fid, _)| !out.contains(*fid))
+        .map(|(fid, f)| (fid, f.stockpiles.influence))
+        .collect();
+    ranked.sort_by(|a, b| jmath::double_cmp(b.1, a.1).then_with(|| a.0.cmp(b.0)));
+    let leader = match ranked.as_slice() {
+        [first] if first.1 >= floor && first.1 > 0.0 => Some(first.0.clone()),
+        [first, second, ..] if first.1 >= floor && first.1 > second.1 => Some(first.0.clone()),
+        _ => None,
+    };
+    let Some(leader) = leader else {
+        state.victory_holds.remove(VictoryHold::INFLUENCE_TOP);
+        return Vec::new();
+    };
+    let required = i64::from(cfg.economic.or_top_for_ticks.max(0));
+    match state.victory_holds.get(VictoryHold::INFLUENCE_TOP) {
+        Some(hold) if hold.holders.first() == Some(&leader) => {
+            if required > 0 && tick.saturating_sub(hold.since_tick) >= required {
+                vec![leader]
+            } else {
+                Vec::new()
+            }
+        }
+        _ => {
+            state.victory_holds.insert(
+                VictoryHold::INFLUENCE_TOP.to_owned(),
+                VictoryHold {
+                    holders: vec![leader],
+                    since_tick: tick,
+                },
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// True iff `fid` is out of the game: it is not a vassal, owns no system and
+/// has no fleet. (A faction that loses its last system has its fleets
+/// disbanded in the same tick, so "lost every world" implies this.)
+#[must_use]
+pub fn is_eliminated(state: &GameState, fid: &FactionId) -> bool {
+    !is_vassal(state, fid)
+        && scoring::systems_controlled(state, fid) == 0
+        && !has_fleet(state, fid)
+}
 
     /// See [`is_vassal`].
     #[must_use]

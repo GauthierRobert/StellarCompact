@@ -25,17 +25,20 @@ pub enum SaltDomain {
     MarketTiebreak,
     /// Tick-level public-event selection, keyed by an event group id.
     Event,
+    /// Deficit-attrition rounding rolls, keyed by fleet and ship spec.
+    Attrition,
 }
 
 impl SaltDomain {
     /// Every domain, in declaration order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Combat,
         Self::Interception,
         Self::Espionage,
         Self::Raid,
         Self::MarketTiebreak,
         Self::Event,
+        Self::Attrition,
     ];
 
     const fn tag_bits(self) -> u64 {
@@ -46,6 +49,7 @@ impl SaltDomain {
             Self::Raid => 0x2E71_58BC_9F4A_06D3,
             Self::MarketTiebreak => 0x7B3E_1C5A_9D02_486F,
             Self::Event => 0xF1A4_D78E_36C9_520B,
+            Self::Attrition => 0x3D85_B2E6_7A1F_C049,
         }
     }
 

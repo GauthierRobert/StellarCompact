@@ -11,12 +11,16 @@ use super::SubmittedAction;
 use super::event::PublicEvent;
 use super::jmath;
 use super::ledger::SpendLedger;
+use super::routes;
 
 /// Resolves the ordered `Blockade` / `Raid` slice; any other action in the
 /// slice is skipped.
 ///
 /// * A blockade flips the targeted route — or every route touching the
-///   targeted system — to `BLOCKADED`.
+///   targeted system — to `BLOCKADED` (the actor's own and suspended routes
+///   excepted) and emits [`PublicEvent::RouteBlockaded`] for each route that
+///   was running freely. The blockade then lasts while a fleet at war with
+///   the route's owner stays in range (see [`routes::refresh`]).
 /// * A raid on another faction's route steals
 ///   `volume * market.raidStealFraction * roll`, split evenly over the route's
 ///   cargo list; the roll is one draw seeded by `(gameSeed, tick, routeId)`.
@@ -36,7 +40,9 @@ pub fn resolve(
         let sa = sa.borrow();
         // Exhaustive on purpose: no wildcard arm.
         match &sa.action {
-            Action::Blockade { fleet: _, target } => resolve_blockade(state, target),
+            Action::Blockade { fleet: _, target } => {
+                resolve_blockade(state, &sa.actor, target, tick, events);
+            }
             Action::Raid { fleet: _, route_id } => {
                 resolve_raid(
                     state, &sa.actor, route_id, game_seed, tick, profile, ledger, events,
@@ -64,24 +70,31 @@ pub fn resolve(
             | Action::DeclareWar { .. }
             | Action::Attack { .. }
             | Action::Espionage { .. }
+            | Action::PlaceOrder { .. }
             | Action::Hold {}
             | Action::Unknown { .. } => {}
         }
     }
 }
 
-fn resolve_blockade(state: &mut GameState, target: &BlockadeTarget) {
+fn resolve_blockade(
+    state: &mut GameState,
+    actor: &FactionId,
+    target: &BlockadeTarget,
+    tick: i64,
+    events: &mut Vec<PublicEvent>,
+) {
     match target {
-        BlockadeTarget::Route { route } => {
-            if let Some(route) = state.routes.get_mut(route) {
-                route.status = RouteStatus::Blockaded;
-            }
-        }
+        BlockadeTarget::Route { route } => routes::blockade(state, actor, route, tick, events),
         BlockadeTarget::System { system } => {
-            for route in state.routes.values_mut() {
-                if route.touches(system) {
-                    route.status = RouteStatus::Blockaded;
-                }
+            let touching: Vec<RouteId> = state
+                .routes
+                .values()
+                .filter(|route| route.touches(system))
+                .map(|route| route.id.clone())
+                .collect();
+            for route in touching {
+                routes::blockade(state, actor, &route, tick, events);
             }
         }
     }
@@ -104,7 +117,10 @@ fn resolve_raid(
     let Some(route) = state.routes.get(route_id) else {
         return;
     };
-    if route.owner == *actor || !state.factions.contains_key(actor) {
+    if route.owner == *actor
+        || !state.factions.contains_key(actor)
+        || route.status == RouteStatus::Suspended
+    {
         return;
     }
     let max_fraction = profile.market.raid_steal_fraction;

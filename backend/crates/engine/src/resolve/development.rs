@@ -112,20 +112,93 @@ pub fn begin_research(
     );
 }
 
-/// Starting a terraform is implicit: an active Terraformer on a planet whose
-/// biome has a next rung advances by itself in [`advance`]. The action changes
-/// nothing.
+/// Starts one terraform step on `planet` for `actor`, paying
+/// `construction.terraformStepCost`.
+///
+/// A no-op unless the actor owns the planet's system, the planet's biome has
+/// a next rung on `construction.terraformChain`, an active terraformer on the
+/// planet is free (not mid-step), and the cost is covered. The step then
+/// takes `construction.buildTimes.terraformerStep` ticks, the order's tick
+/// included (see [`advance`]).
 pub fn begin_terraform(
-    _state: &mut GameState,
-    _actor: &FactionId,
-    _planet: &PlanetId,
-    _profile: &BalanceProfile,
+    state: &mut GameState,
+    actor: &FactionId,
+    planet: &PlanetId,
+    profile: &BalanceProfile,
+    ledger: &mut SpendLedger,
 ) {
+    let Some((system_id, planet_index)) = locate(state, planet) else {
+        return;
+    };
+    let Some(stockpiles) = state.factions.get(actor).map(|f| f.stockpiles) else {
+        return;
+    };
+    let Some(system) = state.systems.get_mut(&system_id) else {
+        return;
+    };
+    if !system.is_owned_by(actor) {
+        return;
+    }
+    let Some(target) = system.planets.get_mut(planet_index) else {
+        return;
+    };
+    if next_biome(target.biome, profile).is_none() {
+        return;
+    }
+    let mut free: Vec<&mut Building> = target
+        .buildings
+        .iter_mut()
+        .filter(|b| {
+            b.building_type == BuildingType::Terraformer
+                && b.status == BuildingStatus::Active
+                && b.progress == 0
+        })
+        .collect();
+    free.sort_by_key(|b| b.slot_index);
+    let Some(terraformer) = free.into_iter().next() else {
+        return;
+    };
+    let cost = profile.construction.terraform_step_cost;
+    if !jmath::is_zero_bundle(cost) && !ledger.try_escrow(actor, stockpiles, cost) {
+        return;
+    }
+    terraformer.progress = 1;
 }
 
-/// Advances everything in flight by one tick: construction and terraforming in
-/// system-id order, then research in faction-id order. A completed research
-/// project emits [`PublicEvent::TechUnlocked`].
+/// True iff `planet` could start a terraform step: its biome has a next rung
+/// and it has an active terraformer that is not mid-step.
+#[must_use]
+pub fn terraform_ready(planet: &Planet, profile: &BalanceProfile) -> bool {
+    next_biome(planet.biome, profile).is_some()
+        && planet.buildings.iter().any(|b| {
+            b.building_type == BuildingType::Terraformer
+                && b.status == BuildingStatus::Active
+                && b.progress == 0
+        })
+}
+
+/// True iff a terraformer on `planet` is mid-step.
+#[must_use]
+pub fn terraform_in_progress(planet: &Planet) -> bool {
+    planet.buildings.iter().any(|b| {
+        b.building_type == BuildingType::Terraformer
+            && b.status == BuildingStatus::Active
+            && b.progress > 0
+    })
+}
+
+/// Advances everything in flight by one tick, in system-id then slot order:
+///
+/// * a building under construction gains a tick and turns `ACTIVE` once it
+///   has its build time;
+/// * a terraformer mid-step gains a tick; once the step has run its
+///   `terraformerStep` ticks the planet moves one rung up the chain,
+///   the terraformer is free again and [`PublicEvent::PlanetTerraformed`] is
+///   emitted (an idle terraformer does nothing: a step needs a `Terraform`
+///   order);
+/// * a sabotaged (`IDLE`) building is back `ACTIVE` after
+///   `espionage.sabotageRepairTicks` ticks (never, when that is 0);
+/// * research in progress gains a tick and unlocks once it has its time.
 pub fn advance(
     state: &mut GameState,
     profile: &BalanceProfile,
@@ -133,27 +206,41 @@ pub fn advance(
     events: &mut Vec<PublicEvent>,
 ) {
     for system in state.systems.values_mut() {
-        advance_system(system, profile);
+        advance_system(system, profile, tick, events);
     }
     advance_research(state, profile, tick, events);
 }
 
-fn advance_system(system: &mut ActiveSystem, profile: &BalanceProfile) {
+fn advance_system(
+    system: &mut ActiveSystem,
+    profile: &BalanceProfile,
+    tick: i64,
+    events: &mut Vec<PublicEvent>,
+) {
+    let mut terraformed = false;
     for planet in &mut system.planets {
-        advance_planet(planet, profile);
+        terraformed |= advance_planet(planet, profile);
+    }
+    if terraformed && let Some(owner) = &system.owner {
+        events.push(PublicEvent::PlanetTerraformed {
+            faction: owner.clone(),
+            system: system.id.clone(),
+            tick,
+        });
     }
 }
 
-/// Ticks a planet's buildings in slot order. When anything progressed, the
-/// planet's building list is left in slot order.
-fn advance_planet(planet: &mut Planet, profile: &BalanceProfile) {
+/// Advances one planet; true iff a terraform step completed on it.
+fn advance_planet(planet: &mut Planet, profile: &BalanceProfile) -> bool {
     let build_times = &profile.construction.build_times;
+    let repair_ticks = profile.espionage.sabotage_repair_ticks;
     let mut sorted = planet.buildings.clone();
     sorted.sort_by_key(|b| b.slot_index);
 
     let mut result = Vec::with_capacity(sorted.len());
     let mut biome = planet.biome;
     let mut changed = false;
+    let mut terraformed = false;
     for b in sorted {
         if b.status == BuildingStatus::UnderConstruction {
             let time = build_times
@@ -179,12 +266,26 @@ fn advance_planet(planet: &mut Planet, profile: &BalanceProfile) {
             changed = true;
         } else if b.building_type == BuildingType::Terraformer
             && b.status == BuildingStatus::Active
-            && let Some(next) = next_biome(biome, profile)
+            && b.progress > 0
         {
             let step_time = build_times.get("terraformerStep").copied().unwrap_or(0);
-            let progress = b.progress.wrapping_add(1);
-            if progress >= step_time {
+            let progress = b.progress.saturating_add(1);
+            let next = next_biome(biome, profile);
+            let done = progress > step_time || next.is_none();
+            if done && let Some(next) = next {
                 biome = next;
+                terraformed = true;
+            }
+            result.push(Building::new(
+                b.slot_index,
+                b.building_type,
+                BuildingStatus::Active,
+                if done { 0 } else { progress },
+            ));
+            changed = true;
+        } else if b.status == BuildingStatus::Idle && repair_ticks > 0 {
+            let progress = b.progress.saturating_add(1);
+            if progress >= repair_ticks {
                 result.push(Building::new(
                     b.slot_index,
                     b.building_type,
@@ -195,7 +296,7 @@ fn advance_planet(planet: &mut Planet, profile: &BalanceProfile) {
                 result.push(Building::new(
                     b.slot_index,
                     b.building_type,
-                    BuildingStatus::Active,
+                    BuildingStatus::Idle,
                     progress,
                 ));
             }
@@ -208,6 +309,7 @@ fn advance_planet(planet: &mut Planet, profile: &BalanceProfile) {
         planet.biome = biome;
         planet.buildings = result;
     }
+    terraformed
 }
 
 fn advance_research(

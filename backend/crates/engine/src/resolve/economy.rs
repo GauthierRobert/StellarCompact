@@ -6,6 +6,9 @@ use crate::state::{
     ResourceBundle, Ship, SystemId, TechStatus,
 };
 
+use crate::rng::{SaltDomain, rng};
+use crate::state::FleetId;
+
 use super::jmath;
 use super::ledger::SpendLedger;
 
@@ -48,6 +51,28 @@ impl TechMultipliers {
 /// loses a share of every ship stack; population on its planets grows towards
 /// the cap, or declines when food runs short.
 pub fn resolve(state: &mut GameState, profile: &BalanceProfile, ledger: &mut SpendLedger) {
+    let tick = state.tick;
+    resolve_seeded(state, profile, ledger, 0, tick);
+}
+
+/// [`resolve`] with the match seed and tick that key the attrition rolls.
+///
+/// Deficit attrition removes `count x deficitAttritionRate` ships of every
+/// stack of a faction in deficit: the whole part for certain, the fractional
+/// part with that probability (one seeded roll per fleet and ship spec), so
+/// a small fleet wears away at the configured rate instead of losing a ship
+/// every tick.
+///
+/// Population grows, when the faction is fed, by
+/// `max(colonisation.minGrowthPerTick, floor((pop + 1) x growthPerFoodSurplus))`
+/// per planet, up to the planet's cap.
+pub fn resolve_seeded(
+    state: &mut GameState,
+    profile: &BalanceProfile,
+    ledger: &mut SpendLedger,
+    game_seed: i64,
+    tick: i64,
+) {
     let pop_cfg = &profile.population;
     let prod_cfg = profile.production;
     let faction_order: Vec<FactionId> = state.factions.keys().cloned().collect();
@@ -92,11 +117,22 @@ pub fn resolve(state: &mut GameState, profile: &BalanceProfile, ledger: &mut Spe
         let food_deficit = after_inflow.food < ledger.accrued(fid).food;
 
         if deficit {
-            attrite_fleets(state, fid, profile.resources.deficit_attrition_rate);
+            attrite_fleets(
+                state,
+                fid,
+                profile.resources.deficit_attrition_rate,
+                game_seed,
+                tick,
+            );
         }
         for sid in &system_order {
             if let Some(system) = state.systems.get_mut(sid) {
-                apply_population(system, pop_cfg, food_deficit);
+                apply_population(
+                    system,
+                    pop_cfg,
+                    profile.colonisation.min_growth_per_tick,
+                    food_deficit,
+                );
             }
         }
     }
@@ -244,14 +280,15 @@ fn fleet_upkeep(state: &GameState, fid: &FactionId, profile: &BalanceProfile) ->
 /// Removes `ceil(count * rate)` ships from every stack of every fleet the
 /// faction owns. Attrition thins a fleet; it does not stop it: a fleet under
 /// way keeps its ETA and path and still arrives.
-fn attrite_fleets(state: &mut GameState, fid: &FactionId, rate: f64) {
+fn attrite_fleets(state: &mut GameState, fid: &FactionId, rate: f64, game_seed: i64, tick: i64) {
     for fleet in state.fleets.values_mut().filter(|f| f.owner == *fid) {
+        let fleet_id = fleet.id.clone();
         let mut changed = false;
         let reduced: Vec<Ship> = fleet
             .ships
             .iter()
             .map(|ship| {
-                let loss = jmath::ceil_to_i32(f64::from(ship.count) * rate);
+                let loss = attrition_loss(ship, rate, &fleet_id, game_seed, tick);
                 let remaining = ship.count.wrapping_sub(loss).max(0);
                 if remaining != ship.count {
                     changed = true;
@@ -267,7 +304,32 @@ fn attrite_fleets(state: &mut GameState, fid: &FactionId, rate: f64) {
 
 /// Grows or shrinks every planet's population; when any planet changed, the
 /// system total becomes the sum of its planets.
-fn apply_population(system: &mut ActiveSystem, pop_cfg: &Population, food_deficit: bool) {
+/// Ships a stack loses to one tick of attrition: `floor(count x rate)`, plus
+/// one more with probability equal to the fractional part.
+fn attrition_loss(ship: &Ship, rate: f64, fleet: &FleetId, game_seed: i64, tick: i64) -> i32 {
+    let exact = f64::from(ship.count) * rate;
+    if ship.count <= 0 || !exact.is_finite() || exact <= 0.0 {
+        return 0;
+    }
+    let whole = exact.floor();
+    let fraction = exact - whole;
+    let mut loss = jmath::ceil_to_i32(whole);
+    if fraction > 0.0 {
+        let key = SaltDomain::hash_string(&format!("{fleet}|{}", ship.spec));
+        let mut roll = rng(game_seed, tick, SaltDomain::Attrition, key);
+        if roll.next_double() < fraction {
+            loss = loss.saturating_add(1);
+        }
+    }
+    loss
+}
+
+fn apply_population(
+    system: &mut ActiveSystem,
+    pop_cfg: &Population,
+    min_growth: i32,
+    food_deficit: bool,
+) {
     let mut changed = false;
     let mut system_pop = 0_i64;
     for planet in &mut system.planets {
@@ -281,7 +343,9 @@ fn apply_population(system: &mut ActiveSystem, pop_cfg: &Population, food_defici
             let growth = jmath::floor_to_i64(
                 jmath::long_to_f64(pop.wrapping_add(1)) * pop_cfg.growth_per_food_surplus,
             );
-            cap.min(pop.wrapping_add(growth.max(0)))
+            let growth = growth.max(i64::from(min_growth)).max(0);
+            // A planet above its cap (a cap-raising building was lost) holds.
+            pop.max(cap.min(pop.wrapping_add(growth)))
         };
         if new_pop != pop {
             changed = true;

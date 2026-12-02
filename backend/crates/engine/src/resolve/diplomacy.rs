@@ -90,6 +90,7 @@ pub fn resolve(
             | Action::Blockade { .. }
             | Action::Raid { .. }
             | Action::Espionage { .. }
+            | Action::PlaceOrder { .. }
             | Action::Hold {}
             | Action::Unknown { .. } => {}
         }
@@ -209,7 +210,11 @@ fn break_treaty(
         .get(treaty.treaty_type.config_key())
         .copied()
         .unwrap_or(1.0);
-    let remaining = treaty.expires_tick.wrapping_sub(tick).max(0);
+    let mut remaining = treaty.expires_tick.wrapping_sub(tick).max(0);
+    let cap = i64::from(profile.diplomacy.reputation.break_penalty_max_ticks);
+    if cap > 0 {
+        remaining = remaining.min(cap);
+    }
     let penalty =
         profile.diplomacy.reputation.penalty_break_treaty * weight * jmath::long_to_f64(remaining);
     let signatories = treaty.parties.clone();

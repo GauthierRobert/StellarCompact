@@ -129,6 +129,9 @@ pub struct Trade {
     /// Reputation each side gains when a directed trade completes (`>= 0`).
     #[serde(default = "Trade::default_gain")]
     pub reputation_gain_per_trade: f64,
+    /// Trade gains never lift a reputation above this value.
+    #[serde(default = "Trade::default_gain_cap")]
+    pub reputation_gain_cap: f64,
     /// Reputation the proposer loses when its accepted offer cannot be
     /// delivered (`>= 0`).
     #[serde(default = "Trade::default_penalty")]
@@ -146,6 +149,7 @@ canonical_record!(Trade as "Trade" {
     offer_max_ticks => "offerMaxTicks",
     max_open_offers_per_faction => "maxOpenOffersPerFaction",
     reputation_gain_per_trade => "reputationGainPerTrade",
+    reputation_gain_cap => "reputationGainCap",
     reputation_penalty_failed_delivery => "reputationPenaltyFailedDelivery",
     order_default_ticks => "orderDefaultTicks",
     max_open_orders_per_faction => "maxOpenOrdersPerFaction",
@@ -168,6 +172,10 @@ impl Trade {
         0.5
     }
 
+    const fn default_gain_cap() -> f64 {
+        25.0
+    }
+
     const fn default_penalty() -> f64 {
         2.0
     }
@@ -187,6 +195,9 @@ impl Trade {
                 "trade.maxOpenOffersPerFaction and trade.maxOpenOrdersPerFaction must be >= 1"
                     .to_owned(),
             );
+        }
+        if !self.reputation_gain_cap.is_finite() {
+            return Some("trade.reputationGainCap must be finite".to_owned());
         }
         let rep_ok = |v: f64| v.is_finite() && v >= 0.0;
         if !rep_ok(self.reputation_gain_per_trade)
@@ -208,6 +219,7 @@ impl Default for Trade {
             offer_max_ticks: Self::default_offer_max_ticks(),
             max_open_offers_per_faction: Self::default_max_open(),
             reputation_gain_per_trade: Self::default_gain(),
+            reputation_gain_cap: Self::default_gain_cap(),
             reputation_penalty_failed_delivery: Self::default_penalty(),
             order_default_ticks: Self::default_order_ticks(),
             max_open_orders_per_faction: Self::default_max_open(),

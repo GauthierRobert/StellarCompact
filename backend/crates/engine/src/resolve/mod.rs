@@ -59,7 +59,10 @@ pub(crate) mod jmath;
 mod ledger;
 pub mod market;
 pub mod movement;
+pub mod routes;
 pub mod scoring;
+pub mod shipyard;
+pub mod trade;
 pub mod victory;
 
 use std::cmp::Ordering;
@@ -258,6 +261,8 @@ struct StepContext<'a> {
     /// The factions already eliminated when the tick began (they are not
     /// announced again).
     eliminated_before: std::collections::BTreeSet<FactionId>,
+    /// The factions that owned at least one system when the tick began.
+    landed_before: std::collections::BTreeSet<FactionId>,
     profile: &'a BalanceProfile,
     seed: i64,
     tick: i64,
@@ -307,7 +312,9 @@ impl Resolver {
         network: &LaneNetwork,
     ) -> ResolveAudit {
         let eliminated_before = victory::eliminated(&state, profile);
+        let landed_before = victory::landed(&state);
         prune_closed_orders(&mut state);
+        trade::prune_expired(&mut state);
 
         let mut ordered: Vec<&SubmittedAction> = validated_actions
             .iter()
@@ -317,6 +324,7 @@ impl Resolver {
 
         let mut ctx = StepContext {
             eliminated_before,
+            landed_before,
             profile,
             seed,
             tick: state.tick,
@@ -436,6 +444,9 @@ fn apply_step(
             }
         }
         ResolutionStep::Interdiction => {
+            // Statuses first: a blockade nobody sustains is lifted before
+            // this tick's blockades and raids land.
+            routes::refresh(state, ctx.network);
             for sa in slice {
                 if combat::kinetic_action_in_range(state, ctx.network, &sa.action) {
                     interdiction::resolve(
@@ -455,16 +466,27 @@ fn apply_step(
             // this tick's progress.
             apply_actions(state, slice, ctx);
             development::advance(state, ctx.profile, ctx.tick, &mut ctx.events);
+            shipyard::advance(state);
         }
         ResolutionStep::Colonisation => apply_actions(state, slice, ctx),
         ResolutionStep::Market => {
             apply_actions(state, slice, ctx);
             market::resolve(state, ctx.profile, &mut ctx.ledger);
         }
-        ResolutionStep::Production => economy::resolve(state, ctx.profile, &mut ctx.ledger),
+        ResolutionStep::Production => {
+            // Route income first, so it counts toward this tick's upkeep.
+            routes::pay(state, ctx.profile, &mut ctx.ledger);
+            economy::resolve_seeded(state, ctx.profile, &mut ctx.ledger, ctx.seed, ctx.tick);
+        }
         ResolutionStep::Influence => influence::resolve(state, ctx.profile),
         ResolutionStep::Events => {
-            victory::evaluate_since(state, ctx.profile, &mut ctx.events, &ctx.eliminated_before)
+            victory::evaluate_tick(
+                state,
+                ctx.profile,
+                &mut ctx.events,
+                &ctx.eliminated_before,
+                &ctx.landed_before,
+            );
         }
     }
 }
@@ -511,31 +533,88 @@ fn apply_action(state: &mut GameState, sa: &SubmittedAction, ctx: &mut StepConte
             development::begin_research(state, actor, tech_id, ctx.profile, &mut ctx.ledger);
         }
         Action::Terraform { planet } => {
-            development::begin_terraform(state, actor, planet, ctx.profile);
+            development::begin_terraform(state, actor, planet, ctx.profile, &mut ctx.ledger);
         }
         Action::Explore { target_system } => explore(state, actor, target_system, ctx),
         Action::EstablishRoute {
             system_a,
-            system_b: _,
-            kind: _,
-            resources: _,
-            volume: _,
-        } => {
-            // The route itself is not materialised; its announcement is public.
-            ctx.events.push(PublicEvent::RouteEstablished {
-                owner: actor.clone(),
-                endpoint: system_a.clone(),
-                tick: ctx.tick,
-            });
-        }
+            system_b,
+            kind,
+            resources,
+            volume,
+        } => routes::establish(
+            state,
+            actor,
+            system_a,
+            system_b,
+            *kind,
+            resources,
+            *volume,
+            ctx.tick,
+            ctx.network,
+            ctx.profile,
+            &mut ctx.ledger,
+            &mut ctx.events,
+        ),
         Action::Colonize { planet, via_fleet } => colonise(state, actor, planet, via_fleet, ctx),
 
-        // Accepted by the validator but without a resolution effect.
-        Action::BuildFleet { .. }
-        | Action::ProposeTrade { .. }
-        | Action::AcceptTrade { .. }
-        | Action::DeclineTrade { .. }
-        | Action::WithdrawTrade { .. } => {}
+        Action::BuildFleet { system, ship_spec } => shipyard::begin(
+            state,
+            actor,
+            system,
+            ship_spec,
+            sa.submission_order,
+            ctx.tick,
+            ctx.profile,
+            &mut ctx.ledger,
+        ),
+        Action::ProposeTrade {
+            to,
+            give,
+            receive,
+            expires_in,
+        } => trade::propose(
+            state,
+            actor,
+            to,
+            *give,
+            *receive,
+            *expires_in,
+            sa.submission_order,
+            ctx.tick,
+            ctx.profile,
+        ),
+        Action::AcceptTrade { offer_id } => trade::accept(
+            state,
+            actor,
+            offer_id,
+            ctx.tick,
+            ctx.profile,
+            &mut ctx.ledger,
+            &mut ctx.events,
+        ),
+        Action::DeclineTrade { offer_id } => trade::decline(state, actor, offer_id),
+        Action::WithdrawTrade { offer_id } => trade::withdraw(state, actor, offer_id),
+        Action::PlaceOrder {
+            hub,
+            side,
+            resource,
+            quantity,
+            price,
+            expires_in,
+        } => trade::place_order(
+            state,
+            actor,
+            hub,
+            *side,
+            *resource,
+            *quantity,
+            *price,
+            *expires_in,
+            sa.submission_order,
+            ctx.tick,
+            ctx.profile,
+        ),
 
         // Dropped before dispatch (they drive no step).
         Action::SendMessage { .. }
@@ -567,14 +646,17 @@ fn explore(state: &mut GameState, actor: &FactionId, target: &SystemId, ctx: &mu
     }
 }
 
-/// Founds a colony: the unowned system hosting `planet` becomes the actor's
-/// (and is on its map), and [`PublicEvent::ColonyFounded`] is emitted — once,
-/// because a system that already has an owner cannot be colonised.
+/// Founds a colony: the actor pays `colonisation.cost`, the unowned system
+/// hosting `planet` becomes the actor's (and is on its map), the planet
+/// receives `colonisation.starterPopulation` settlers, and
+/// [`PublicEvent::ColonyFounded`] is emitted — once, because a system that
+/// already has an owner cannot be colonised.
 ///
 /// A no-op when the planet is unknown, its system is owned (by anyone,
 /// including an earlier coloniser of the same tick: lowest faction id wins the
-/// race), the fleet is missing or not the actor's, or — with a lane graph —
-/// the fleet is not stationed at the system.
+/// race), the fleet is missing or not the actor's, — with a lane graph —
+/// the fleet is not stationed at the system, or the cost is not covered by
+/// what the actor still has this tick.
 fn colonise(
     state: &mut GameState,
     actor: &FactionId,
@@ -600,7 +682,26 @@ fn colonise(
     if system.owner.is_some() {
         return;
     }
+    let cfg = &ctx.profile.colonisation;
+    let stockpiles = state
+        .factions
+        .get(actor)
+        .map_or(crate::state::ResourceBundle::ZERO, |f| f.stockpiles);
+    if !jmath::is_zero_bundle(cfg.cost) && !ctx.ledger.try_escrow(actor, stockpiles, cfg.cost) {
+        return;
+    }
     system.owner = Some(actor.clone());
+    if cfg.starter_population > 0 {
+        for p in &mut system.planets {
+            if p.id == *planet {
+                p.population = p.population.max(i64::from(cfg.starter_population));
+            }
+        }
+        system.population = system
+            .planets
+            .iter()
+            .fold(0_i64, |sum, p| sum.saturating_add(p.population));
+    }
     if let Some(faction) = state.factions.get_mut(actor) {
         faction.explored_systems.insert(host.clone());
     }

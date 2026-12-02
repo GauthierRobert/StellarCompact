@@ -271,6 +271,12 @@ fn resolve_system_assault(
     if !attacker_wins || defender_owner.as_ref() == Some(&attacker_owner) {
         return;
     }
+    // Winning the field is not taking the system: occupation needs a force
+    // with real striking power (a freighter or a lone scout cannot hold a
+    // world).
+    if attack_power < c.capture_min_attack_power {
+        return;
+    }
     if let Some(system) = state.systems.get_mut(system_id) {
         system.loyalty = jmath::max(0.0, system.loyalty - c.occupation_loyalty_penalty);
         system.owner = Some(attacker_owner.clone());

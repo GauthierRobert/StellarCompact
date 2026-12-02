@@ -263,7 +263,8 @@ const fn component_of(b: ResourceBundle, resource: PhysicalResource) -> f64 {
 }
 
 /// The settlement currency named by the profile (Energy when blank or unknown).
-fn currency_of(profile: &BalanceProfile) -> PhysicalResource {
+#[must_use]
+pub fn currency_of(profile: &BalanceProfile) -> PhysicalResource {
     let name = &profile.market.currency;
     if is_blank(name) {
         return PhysicalResource::Energy;

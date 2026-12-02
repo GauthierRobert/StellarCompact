@@ -55,7 +55,8 @@ impl ActionCategory {
             Action::ProposeTrade { .. }
             | Action::AcceptTrade { .. }
             | Action::DeclineTrade { .. }
-            | Action::WithdrawTrade { .. } => Self::Trade,
+            | Action::WithdrawTrade { .. }
+            | Action::PlaceOrder { .. } => Self::Trade,
             Action::SendMessage { .. } | Action::DemandTribute { .. } => Self::DiplomaticSoft,
             Action::Hold {} | Action::Unknown { .. } => Self::None,
         }

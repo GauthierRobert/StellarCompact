@@ -198,6 +198,8 @@ fn apply_sabotage(state: &mut GameState, target_id: &FactionId) {
                 .find(|b| b.status == BuildingStatus::Active)
             {
                 building.status = BuildingStatus::Idle;
+                // The repair clock starts from zero.
+                building.progress = 0;
                 return;
             }
         }

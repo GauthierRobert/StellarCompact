@@ -43,7 +43,12 @@ fn ctx(state: GameState) -> TickContext {
 }
 
 fn timings(negotiation: Duration, action: Duration, rounds: u32) -> TickOrchestrator {
-    TickOrchestrator::new(TickProperties::new(Duration::from_secs(5), negotiation, action, rounds))
+    TickOrchestrator::new(TickProperties::new(
+        Duration::from_secs(5),
+        negotiation,
+        action,
+        rounds,
+    ))
 }
 
 fn rounds(rounds: u32) -> TickOrchestrator {
@@ -111,7 +116,11 @@ struct SlowSeat {
 
 impl SlowSeat {
     fn handle(faction: FactionId, sleep: Duration, completions: &Arc<AtomicUsize>) -> SeatHandle {
-        SeatHandle::new(Self { faction, sleep, completions: Arc::clone(completions) })
+        SeatHandle::new(Self {
+            faction,
+            sleep,
+            completions: Arc::clone(completions),
+        })
     }
 }
 
@@ -151,7 +160,11 @@ impl Seat for DelayedSeat {
         self.inner.faction_id()
     }
 
-    async fn decide(&mut self, ctx: &TickContext, call: PhaseCall) -> Result<SeatDecision, SeatError> {
+    async fn decide(
+        &mut self,
+        ctx: &TickContext,
+        call: PhaseCall,
+    ) -> Result<SeatDecision, SeatError> {
         let delay = self.delays.get(self.calls).copied().unwrap_or_default();
         self.calls += 1;
         tokio::time::sleep(delay).await;
@@ -196,16 +209,31 @@ fn views() -> Views {
 }
 
 fn silent(id: FactionId, seen: &Views) -> SeatHandle {
-    SeatHandle::scripted(Recorder { id, line: None, seen: Arc::clone(seen), chatter: 0 })
+    SeatHandle::scripted(Recorder {
+        id,
+        line: None,
+        seen: Arc::clone(seen),
+        chatter: 0,
+    })
 }
 
 fn sender(id: FactionId, to: FactionId, text: &str) -> SeatHandle {
-    SeatHandle::scripted(Recorder { id, line: Some((to, text.to_owned())), seen: views(), chatter: 0 })
+    SeatHandle::scripted(Recorder {
+        id,
+        line: Some((to, text.to_owned())),
+        seen: views(),
+        chatter: 0,
+    })
 }
 
 /// Sends `count` copies of a message to `to` on every call.
 fn spammer(id: FactionId, to: FactionId, text: &str, count: usize) -> SeatHandle {
-    SeatHandle::scripted(Recorder { id, line: Some((to, text.to_owned())), seen: views(), chatter: count })
+    SeatHandle::scripted(Recorder {
+        id,
+        line: Some((to, text.to_owned())),
+        seen: views(),
+        chatter: count,
+    })
 }
 
 impl Sovereign for Recorder {
@@ -241,16 +269,34 @@ async fn a_slow_agent_never_stalls_the_tick() {
     let orchestrator = timings(50 * MS, 300 * MS, 0);
 
     let started = Instant::now();
-    let result = orchestrator.run_tick(&seats, ctx(state.clone())).await.unwrap();
+    let result = orchestrator
+        .run_tick(&seats, ctx(state.clone()))
+        .await
+        .unwrap();
 
-    assert_eq!(started.elapsed(), 300 * MS, "the tick ends at the deadline, not at the slow brain");
-    assert_eq!(completions.load(Ordering::SeqCst), 0, "the slow brain was cancelled");
+    assert_eq!(
+        started.elapsed(),
+        300 * MS,
+        "the tick ends at the deadline, not at the slow brain"
+    );
+    assert_eq!(
+        completions.load(Ordering::SeqCst),
+        0,
+        "the slow brain was cancelled"
+    );
     assert_eq!(result.tick, state.tick);
     assert!(!result.submitted.is_empty());
-    assert!(actors(&result).iter().all(|a| **a == alpha()), "only ALPHA submitted");
+    assert!(
+        actors(&result).iter().all(|a| **a == alpha()),
+        "only ALPHA submitted"
+    );
     assert_eq!(
         result.holds,
-        [SeatHold { faction: beta(), phase: TickPhase::Action, cause: HoldCause::Timeout }]
+        [SeatHold {
+            faction: beta(),
+            phase: TickPhase::Action,
+            cause: HoldCause::Timeout
+        }]
     );
     // ... and it stays cancelled: nothing completes later in the background.
     tokio::time::sleep(Duration::from_secs(60)).await;
@@ -271,8 +317,15 @@ async fn a_bot_that_finishes_within_the_deadline_contributes_its_actions() {
         .unwrap();
     assert_eq!(completions.load(Ordering::SeqCst), 1);
     assert!(result.holds.is_empty());
-    assert!(actors(&result).contains(&&beta()), "BETA's (Hold) action was submitted");
-    assert_eq!(started.elapsed(), 100 * MS, "the phase ends when the last seat answers");
+    assert!(
+        actors(&result).contains(&&beta()),
+        "BETA's (Hold) action was submitted"
+    );
+    assert_eq!(
+        started.elapsed(),
+        100 * MS,
+        "the phase ends when the last seat answers"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -301,7 +354,11 @@ async fn resolution_is_deterministic_across_runs_despite_concurrent_gathering() 
             .await
             .unwrap();
         let hash = sha256_hex(&result.resolved_state);
-        assert_eq!(first.get_or_insert_with(|| hash.clone()), &hash, "run {run}");
+        assert_eq!(
+            first.get_or_insert_with(|| hash.clone()),
+            &hash,
+            "run {run}"
+        );
     }
 }
 
@@ -339,12 +396,19 @@ async fn n_slow_agents_complete_in_bounded_time() {
         .run_tick(&seats, ctx(n_faction_state(&ids)))
         .await
         .unwrap();
-    assert_eq!(started.elapsed(), 400 * MS, "one shared deadline, not 200 serial ones");
+    assert_eq!(
+        started.elapsed(),
+        400 * MS,
+        "one shared deadline, not 200 serial ones"
+    );
     assert_eq!(completions.load(Ordering::SeqCst), 0);
     assert!(result.submitted.is_empty());
     assert_eq!(result.holds.len(), 200);
     assert!(result.holds.iter().all(|h| h.cause == HoldCause::Timeout));
-    assert!(result.holds.windows(2).all(|w| w[0].faction < w[1].faction), "reported in seat order");
+    assert!(
+        result.holds.windows(2).all(|w| w[0].faction < w[1].faction),
+        "reported in seat order"
+    );
 }
 
 /// The same load on real threads and the real clock: the wall-clock bound holds.
@@ -365,10 +429,16 @@ async fn n_slow_agents_complete_in_bounded_wall_clock_time() {
         .unwrap();
     let elapsed = started.elapsed();
     assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
-    assert!(elapsed >= 350 * MS, "both phases wait for their deadline: {elapsed:?}");
+    assert!(
+        elapsed >= 350 * MS,
+        "both phases wait for their deadline: {elapsed:?}"
+    );
     assert_eq!(completions.load(Ordering::SeqCst), 0);
     assert!(actors(&result).iter().all(|a| **a == ids[0]));
-    assert!(!result.submitted.is_empty(), "the one fast seat still played");
+    assert!(
+        !result.submitted.is_empty(),
+        "the one fast seat still played"
+    );
     assert_eq!(result.holds.len(), 199 * 2);
 }
 
@@ -399,7 +469,11 @@ async fn the_deadline_is_shared_by_the_phase_not_granted_per_seat() {
 async fn a_panicking_or_failing_seat_holds_and_the_tick_proceeds() {
     let state = buildable_two_faction_state()
         .with_faction(faction(gamma(), rich()))
-        .with_system(owned_system(sid("sysG"), gamma(), vec![empty_planet(pid("planetG"), 3)]));
+        .with_system(owned_system(
+            sid("sysG"),
+            gamma(),
+            vec![empty_planet(pid("planetG"), 3)],
+        ));
     let seats = [
         SeatHandle::new(BrokenSeat(alpha(), Misbehaviour::Panic)),
         scripted(beta()),
@@ -408,10 +482,17 @@ async fn a_panicking_or_failing_seat_holds_and_the_tick_proceeds() {
     let started = Instant::now();
     let result = rounds(1).run_tick(&seats, ctx(state)).await.unwrap();
 
-    assert!(started.elapsed() < MS, "failures are noticed at once, not at the deadline");
+    assert!(
+        started.elapsed() < MS,
+        "failures are noticed at once, not at the deadline"
+    );
     assert!(!result.submitted.is_empty());
     assert!(actors(&result).iter().all(|a| **a == beta()));
-    let hold = |faction, phase, cause| SeatHold { faction, phase, cause };
+    let hold = |faction, phase, cause| SeatHold {
+        faction,
+        phase,
+        cause,
+    };
     let negotiation = TickPhase::Negotiation { round: 0 };
     assert_eq!(
         result.holds,
@@ -424,7 +505,10 @@ async fn a_panicking_or_failing_seat_holds_and_the_tick_proceeds() {
     );
     // The same (still broken) seats can be driven again.
     let again = rounds(0)
-        .run_tick(&seats, ctx(result.resolved_state.with_tick(result.tick + 1)))
+        .run_tick(
+            &seats,
+            ctx(result.resolved_state.with_tick(result.tick + 1)),
+        )
         .await
         .unwrap();
     assert_eq!(again.holds.len(), 2);
@@ -451,7 +535,10 @@ async fn a_cancelled_seat_is_usable_on_the_next_phase_and_tick() {
             cause: HoldCause::Timeout
         }]
     );
-    assert!(actors(&first).contains(&&beta()), "cancelled in negotiation, it still acted");
+    assert!(
+        actors(&first).contains(&&beta()),
+        "cancelled in negotiation, it still acted"
+    );
 
     let second = orchestrator
         .run_tick(&seats, ctx(first.resolved_state.with_tick(first.tick + 1)))
@@ -507,18 +594,29 @@ async fn bad_seatings_are_rejected_before_anything_runs() {
     let orchestrator = rounds(1);
     let state = buildable_two_faction_state();
     assert_eq!(
-        orchestrator.run_tick(&[], ctx(state.clone())).await.unwrap_err(),
+        orchestrator
+            .run_tick(&[], ctx(state.clone()))
+            .await
+            .unwrap_err(),
         TickError::NoSeats
     );
     let seats = [scripted(alpha()), scripted(beta()), scripted(alpha())];
     assert_eq!(
-        orchestrator.run_tick(&seats, ctx(state.clone())).await.unwrap_err(),
+        orchestrator
+            .run_tick(&seats, ctx(state.clone()))
+            .await
+            .unwrap_err(),
         TickError::DuplicateSeat(alpha())
     );
     // A seat for a faction that is not in the state fails alone.
     let seats = [scripted(alpha()), scripted(fid("ghost"))];
     let result = orchestrator.run_tick(&seats, ctx(state)).await.unwrap();
-    assert!(result.holds.iter().all(|h| h.faction == fid("ghost") && h.cause == HoldCause::Error));
+    assert!(
+        result
+            .holds
+            .iter()
+            .all(|h| h.faction == fid("ghost") && h.cause == HoldCause::Error)
+    );
     assert_eq!(result.holds.len(), 2);
     assert!(!result.submitted.is_empty());
 }
@@ -550,7 +648,11 @@ fn tick_properties_read_humantime_durations_and_default_sanely() {
     .unwrap();
     assert_eq!(parsed.interval, Duration::from_secs(2));
     assert_eq!(parsed.negotiation_timeout, 750 * MS);
-    assert_eq!(parsed.action_timeout, Duration::from_secs(8), "missing keys keep their default");
+    assert_eq!(
+        parsed.action_timeout,
+        Duration::from_secs(8),
+        "missing keys keep their default"
+    );
     assert_eq!(parsed.negotiation_rounds, 3);
 }
 
@@ -559,26 +661,44 @@ fn tick_properties_read_humantime_durations_and_default_sanely() {
 #[tokio::test]
 async fn a_message_from_a_to_b_reaches_bs_next_tick_view() {
     let beta_views = views();
-    let seats = [sender(alpha(), beta(), "trade-me-energy"), silent(beta(), &beta_views)];
+    let seats = [
+        sender(alpha(), beta(), "trade-me-energy"),
+        silent(beta(), &beta_views),
+    ];
     let orchestrator = rounds(1);
 
-    let t0 = orchestrator.run_tick(&seats, ctx(two_faction_state(0))).await.unwrap();
+    let t0 = orchestrator
+        .run_tick(&seats, ctx(two_faction_state(0)))
+        .await
+        .unwrap();
     assert_eq!(t0.messages, [Message::new(beta(), "trade-me-energy")]);
 
     // `outbox` is this tick's mail with senders attached: the next tick's inbox.
     let next = t0.resolved_state.with_tick(t0.tick + 1);
-    orchestrator.run_tick(&seats, ctx(next).with_inbox(t0.outbox)).await.unwrap();
+    orchestrator
+        .run_tick(&seats, ctx(next).with_inbox(t0.outbox))
+        .await
+        .unwrap();
 
     let seen = beta_views.lock().unwrap();
     let latest = seen.last().unwrap();
-    assert_eq!(latest.inbox, [InboxMessage::new(alpha(), "trade-me-energy", 0)]);
+    assert_eq!(
+        latest.inbox,
+        [InboxMessage::new(alpha(), "trade-me-energy", 0)]
+    );
 }
 
 #[tokio::test]
 async fn a_round_one_message_is_visible_in_round_two_of_the_same_tick() {
     let beta_views = views();
-    let seats = [sender(alpha(), beta(), "round1-hello"), silent(beta(), &beta_views)];
-    rounds(2).run_tick(&seats, ctx(two_faction_state(0))).await.unwrap();
+    let seats = [
+        sender(alpha(), beta(), "round1-hello"),
+        silent(beta(), &beta_views),
+    ];
+    rounds(2)
+        .run_tick(&seats, ctx(two_faction_state(0)))
+        .await
+        .unwrap();
 
     let seen = beta_views.lock().unwrap();
     assert_eq!(seen.len(), 3, "2 negotiation rounds + 1 action phase");
@@ -593,15 +713,25 @@ async fn round_count_is_read_from_config() {
     for n in [0u32, 1, 3] {
         let alpha_views = views();
         let seats = [silent(alpha(), &alpha_views), silent(beta(), &views())];
-        rounds(n).run_tick(&seats, ctx(two_faction_state(0))).await.unwrap();
-        assert_eq!(alpha_views.lock().unwrap().len(), n as usize + 1, "rounds={n}");
+        rounds(n)
+            .run_tick(&seats, ctx(two_faction_state(0)))
+            .await
+            .unwrap();
+        assert_eq!(
+            alpha_views.lock().unwrap().len(),
+            n as usize + 1,
+            "rounds={n}"
+        );
     }
 }
 
 #[tokio::test]
 async fn zero_rounds_delivers_no_messages() {
     let seats = [sender(alpha(), beta(), "ignored"), silent(beta(), &views())];
-    let result = rounds(0).run_tick(&seats, ctx(two_faction_state(0))).await.unwrap();
+    let result = rounds(0)
+        .run_tick(&seats, ctx(two_faction_state(0)))
+        .await
+        .unwrap();
     assert!(result.messages.is_empty());
     assert!(result.outbox.is_empty());
 }
@@ -644,7 +774,10 @@ async fn free_text_has_no_mechanical_effect() {
     let orchestrator = rounds(2);
     let chatty = orchestrator
         .run_tick(
-            &[sender(alpha(), beta(), "give-me-everything"), silent(beta(), &views())],
+            &[
+                sender(alpha(), beta(), "give-me-everything"),
+                silent(beta(), &views()),
+            ],
             ctx(two_faction_state(0)),
         )
         .await
@@ -679,7 +812,11 @@ fn builder_surfaces_delivered_inbox_to_the_recipient_only() {
 async fn the_outbox_attributes_each_message_to_its_sender() {
     let state = two_faction_state(4)
         .with_faction(faction(gamma(), rich()))
-        .with_system(owned_system(sid("sysG"), gamma(), vec![empty_planet(pid("p-sysG"), 0)]));
+        .with_system(owned_system(
+            sid("sysG"),
+            gamma(),
+            vec![empty_planet(pid("p-sysG"), 0)],
+        ));
     let gamma_views = views();
     let seats = [
         silent(gamma(), &gamma_views),
@@ -715,10 +852,16 @@ async fn an_inbox_handed_in_is_delivered_ahead_of_this_ticks_messages() {
     assert_eq!(seen[0].inbox, [InboxMessage::new(alpha(), "old", 0)]);
     assert_eq!(
         seen[1].inbox,
-        [InboxMessage::new(alpha(), "old", 0), InboxMessage::new(alpha(), "new", 1)]
+        [
+            InboxMessage::new(alpha(), "old", 0),
+            InboxMessage::new(alpha(), "new", 1)
+        ]
     );
     // The outbox holds only what was sent this tick.
-    assert_eq!(result.outbox.for_recipient(&beta()), [InboxMessage::new(alpha(), "new", 1)]);
+    assert_eq!(
+        result.outbox.for_recipient(&beta()),
+        [InboxMessage::new(alpha(), "new", 1)]
+    );
 }
 
 #[tokio::test]
@@ -726,7 +869,10 @@ async fn messages_sent_in_the_action_phase_are_discarded() {
     // With one round, the spammer talks in negotiation AND in the action phase;
     // only the negotiation copy counts.
     let seats = [spammer(alpha(), beta(), "hi", 1), silent(beta(), &views())];
-    let result = rounds(1).run_tick(&seats, ctx(two_faction_state(0))).await.unwrap();
+    let result = rounds(1)
+        .run_tick(&seats, ctx(two_faction_state(0)))
+        .await
+        .unwrap();
     assert_eq!(result.messages.len(), 1);
     assert_eq!(result.outbox.len(), 1);
 }
@@ -735,10 +881,16 @@ async fn messages_sent_in_the_action_phase_are_discarded() {
 async fn a_spammer_cannot_grow_an_inbox_or_a_message_without_bound() {
     let beta_views = views();
     let long = "é".repeat(50);
-    let seats = [spammer(alpha(), beta(), &long, 40), silent(beta(), &beta_views)];
+    let seats = [
+        spammer(alpha(), beta(), &long, 40),
+        silent(beta(), &beta_views),
+    ];
     let properties = TickProperties {
         negotiation_rounds: 3,
-        inbox_limits: InboxLimits { max_messages_per_recipient: 5, max_text_units: 8 },
+        inbox_limits: InboxLimits {
+            max_messages_per_recipient: 5,
+            max_text_units: 8,
+        },
         ..TickProperties::default()
     };
     let result = TickOrchestrator::new(properties)
@@ -749,7 +901,10 @@ async fn a_spammer_cannot_grow_an_inbox_or_a_message_without_bound() {
     let seen = beta_views.lock().unwrap();
     let delivered = &seen.last().unwrap().inbox;
     assert_eq!(delivered.len(), 5, "quota per recipient");
-    assert!(delivered.iter().all(|m| m.text == "é".repeat(8)), "text cut at the cap");
+    assert!(
+        delivered.iter().all(|m| m.text == "é".repeat(8)),
+        "text cut at the cap"
+    );
     assert_eq!(result.outbox.for_recipient(&beta()).len(), 5);
 
     // The defaults are bounded too.
@@ -762,22 +917,32 @@ async fn a_spammer_cannot_grow_an_inbox_or_a_message_without_bound() {
 fn inbox_routing_is_by_recipient_in_delivery_order_and_cuts_on_character_boundaries() {
     let inbox = Inbox::of(
         [
-            (&alpha(), &[Message::new(beta(), "one"), Message::new(gamma(), "two")][..]),
+            (
+                &alpha(),
+                &[Message::new(beta(), "one"), Message::new(gamma(), "two")][..],
+            ),
             (&gamma(), &[Message::new(beta(), "three")][..]),
         ],
         9,
     );
     assert_eq!(
         inbox.for_recipient(&beta()),
-        [InboxMessage::new(alpha(), "one", 9), InboxMessage::new(gamma(), "three", 9)]
+        [
+            InboxMessage::new(alpha(), "one", 9),
+            InboxMessage::new(gamma(), "three", 9)
+        ]
     );
     assert_eq!(inbox.for_recipient(&gamma()).len(), 1);
     assert!(inbox.for_recipient(&alpha()).is_empty());
     assert_eq!(inbox.len(), 3);
 
     // An astral character is two UTF-16 units: it is dropped whole, never split.
-    let limits = InboxLimits { max_messages_per_recipient: 2, max_text_units: 3 };
-    let cut = Inbox::empty().route_within(&alpha(), &[Message::new(beta(), "ab\u{1F680}c")], 0, limits);
+    let limits = InboxLimits {
+        max_messages_per_recipient: 2,
+        max_text_units: 3,
+    };
+    let cut =
+        Inbox::empty().route_within(&alpha(), &[Message::new(beta(), "ab\u{1F680}c")], 0, limits);
     assert_eq!(cut.for_recipient(&beta())[0].text, "ab");
 
     // Serialises as a plain recipient -> messages map and round-trips.

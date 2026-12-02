@@ -89,12 +89,20 @@ fn reply(messages: Vec<Message>, actions: Vec<Action>) -> String {
 }
 
 fn build_mine() -> Action {
-    Action::Build { planet: planet_b(), slot: 0, building_type: BuildingType::Mine }
+    Action::Build {
+        planet: planet_b(),
+        slot: 0,
+        building_type: BuildingType::Mine,
+    }
 }
 
 /// Building on ALPHA's planet: well-formed, but the engine rejects it for BETA.
 fn build_on_foreign_planet() -> Action {
-    Action::Build { planet: planet_a(), slot: 0, building_type: BuildingType::Mine }
+    Action::Build {
+        planet: planet_a(),
+        slot: 0,
+        building_type: BuildingType::Mine,
+    }
 }
 
 fn actions_of<'a>(result: &'a TickResult, who: &FactionId) -> Vec<&'a Action> {
@@ -109,11 +117,17 @@ fn actions_of<'a>(result: &'a TickResult, who: &FactionId) -> Vec<&'a Action> {
 #[tokio::test(start_paused = true)]
 async fn a_valid_answer_becomes_the_seats_validated_actions() {
     let model = Arc::new(ScriptedChatModel::new([reply(vec![], vec![build_mine()])]));
-    let result = orchestrator(0).run_tick(&seats(&model), ctx(state())).await.unwrap();
+    let result = orchestrator(0)
+        .run_tick(&seats(&model), ctx(state()))
+        .await
+        .unwrap();
 
     assert_eq!(model.call_count(), 1);
     assert_eq!(actions_of(&result, &beta()), [&build_mine()]);
-    assert!(!actions_of(&result, &alpha()).is_empty(), "the scripted seat played alongside");
+    assert!(
+        !actions_of(&result, &alpha()).is_empty(),
+        "the scripted seat played alongside"
+    );
     assert!(result.holds.is_empty());
     let built = &result.resolved_state.systems[&sys_b()].planets[0].buildings;
     assert_eq!(built.len(), 1, "the engine resolved the model's build");
@@ -123,9 +137,16 @@ async fn a_valid_answer_becomes_the_seats_validated_actions() {
 #[tokio::test(start_paused = true)]
 async fn a_model_that_answers_hold_submits_only_that_hold() {
     let model = Arc::new(ScriptedChatModel::new([r#"{"actions":[{"type":"Hold"}]}"#]));
-    let result = orchestrator(0).run_tick(&seats(&model), ctx(state())).await.unwrap();
+    let result = orchestrator(0)
+        .run_tick(&seats(&model), ctx(state()))
+        .await
+        .unwrap();
     assert_eq!(actions_of(&result, &beta()), [&Action::hold()]);
-    assert!(actions_of(&result, &alpha()).iter().any(|a| **a != Action::hold()));
+    assert!(
+        actions_of(&result, &alpha())
+            .iter()
+            .any(|a| **a != Action::hold())
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -134,12 +155,18 @@ async fn an_invalid_answer_gets_exactly_one_re_prompt() {
         reply(vec![], vec![build_on_foreign_planet()]),
         reply(vec![], vec![build_mine()]),
     ]));
-    let result = orchestrator(0).run_tick(&seats(&model), ctx(state())).await.unwrap();
+    let result = orchestrator(0)
+        .run_tick(&seats(&model), ctx(state()))
+        .await
+        .unwrap();
 
     assert_eq!(model.call_count(), 2, "one call, one corrective re-prompt");
     assert_eq!(actions_of(&result, &beta()), [&build_mine()]);
     let (first, second) = (model.prompt_text(0), model.prompt_text(1));
-    assert!(second.len() > first.len(), "the re-prompt carries the rejection notice");
+    assert!(
+        second.len() > first.len(),
+        "the re-prompt carries the rejection notice"
+    );
     assert!(second.starts_with(&first[..first.len().min(200)]));
 }
 
@@ -150,12 +177,24 @@ async fn an_answer_that_stays_invalid_holds_and_nothing_invalid_is_submitted() {
         reply(vec![], vec![build_on_foreign_planet()]),
         reply(vec![], vec![build_mine()]),
     ]));
-    let result = orchestrator(0).run_tick(&seats(&model), ctx(state())).await.unwrap();
+    let result = orchestrator(0)
+        .run_tick(&seats(&model), ctx(state()))
+        .await
+        .unwrap();
 
     assert_eq!(model.call_count(), 2, "never a third call");
     assert!(actions_of(&result, &beta()).is_empty());
-    assert!(result.resolved_state.systems[&sys_a()].planets[0].buildings.len() <= 1);
-    assert!(result.resolved_state.systems[&sys_b()].planets[0].buildings.is_empty());
+    assert!(
+        result.resolved_state.systems[&sys_a()].planets[0]
+            .buildings
+            .len()
+            <= 1
+    );
+    assert!(
+        result.resolved_state.systems[&sys_b()].planets[0]
+            .buildings
+            .is_empty()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -166,11 +205,21 @@ async fn a_model_that_never_answers_holds_at_the_phase_deadline() {
     ]));
     let seats = seats(&model);
     let started = Instant::now();
-    let first = orchestrator(0).run_tick(&seats, ctx(state())).await.unwrap();
+    let first = orchestrator(0)
+        .run_tick(&seats, ctx(state()))
+        .await
+        .unwrap();
 
-    assert_eq!(started.elapsed(), ACTION_TIMEOUT, "the tick ends at the deadline");
+    assert_eq!(
+        started.elapsed(),
+        ACTION_TIMEOUT,
+        "the tick ends at the deadline"
+    );
     assert!(actions_of(&first, &beta()).is_empty());
-    assert!(!actions_of(&first, &alpha()).is_empty(), "the galaxy did not wait");
+    assert!(
+        !actions_of(&first, &alpha()).is_empty(),
+        "the galaxy did not wait"
+    );
 
     // The seat is intact: next tick it answers and acts.
     let next = first.resolved_state.with_tick(first.tick + 1);
@@ -186,7 +235,10 @@ async fn a_slow_answer_inside_the_deadline_is_used() {
         reply(vec![], vec![build_mine()]),
     )]));
     let started = Instant::now();
-    let result = orchestrator(0).run_tick(&seats(&model), ctx(state())).await.unwrap();
+    let result = orchestrator(0)
+        .run_tick(&seats(&model), ctx(state()))
+        .await
+        .unwrap();
     assert_eq!(started.elapsed(), Duration::from_millis(1500));
     assert_eq!(actions_of(&result, &beta()), [&build_mine()]);
 }
@@ -198,7 +250,10 @@ async fn the_prompt_carries_persona_goals_constraints_and_only_the_seats_own_vie
     // A secret of ALPHA's that must never reach BETA's model.
     let rival = state.factions.remove(&alpha()).unwrap();
     state.put_faction(rival.with_stockpiles(bundle(31337.0, 31338.0, 31339.0, 31340.0, 31341.0)));
-    orchestrator(0).run_tick(&seats(&model), ctx(state)).await.unwrap();
+    orchestrator(0)
+        .run_tick(&seats(&model), ctx(state))
+        .await
+        .unwrap();
 
     let request = &model.requests()[0];
     for owner_text in [
@@ -207,13 +262,19 @@ async fn the_prompt_carries_persona_goals_constraints_and_only_the_seats_own_vie
         "never fire the first shot",
         "do not break a signed treaty",
     ] {
-        assert!(request.system.contains(owner_text), "system prompt lacks `{owner_text}`");
+        assert!(
+            request.system.contains(owner_text),
+            "system prompt lacks `{owner_text}`"
+        );
     }
     let prompt = model.prompt_text(0);
     assert!(prompt.contains(r#""id":"beta""#), "the view is BETA's own");
     assert!(prompt.contains("planetB"));
     for secret in ["3133", "planetA", "sysA"] {
-        assert!(!prompt.contains(secret), "`{secret}` leaked into the prompt");
+        assert!(
+            !prompt.contains(secret),
+            "`{secret}` leaked into the prompt"
+        );
     }
 }
 
@@ -227,11 +288,26 @@ async fn negotiation_yields_messages_only_and_the_action_phase_actions_only() {
         SeatHandle::scripted(Watcher(alpha(), Arc::clone(&alpha_views))),
         SeatHandle::new(llm),
     ];
-    let result = orchestrator(1).run_tick(&seats, ctx(state())).await.unwrap();
+    let result = orchestrator(1)
+        .run_tick(&seats, ctx(state()))
+        .await
+        .unwrap();
 
-    assert_eq!(model.call_count(), 2, "reuse off: one call per phase, as the Java seat did");
-    assert_eq!(result.messages, [Message::new(alpha(), "peace?")], "sent once, not once per phase");
-    assert_eq!(actions_of(&result, &beta()), [&build_mine()], "submitted once");
+    assert_eq!(
+        model.call_count(),
+        2,
+        "reuse off: one call per phase, as the Java seat did"
+    );
+    assert_eq!(
+        result.messages,
+        [Message::new(alpha(), "peace?")],
+        "sent once, not once per phase"
+    );
+    assert_eq!(
+        actions_of(&result, &beta()),
+        [&build_mine()],
+        "submitted once"
+    );
     let seen = alpha_views.lock().unwrap();
     assert!(seen[0].inbox.is_empty());
     assert_eq!(seen[1].inbox[0].text, "peace?");
@@ -244,9 +320,16 @@ async fn the_action_phase_reuses_the_negotiation_answer_when_nothing_changed() {
         reply(vec![Message::new(alpha(), "peace?")], vec![build_mine()]),
         reply(vec![], vec![Action::hold()]),
     ]));
-    let result = orchestrator(1).run_tick(&seats(&model), ctx(state())).await.unwrap();
+    let result = orchestrator(1)
+        .run_tick(&seats(&model), ctx(state()))
+        .await
+        .unwrap();
 
-    assert_eq!(model.call_count(), 1, "the identical prompt is not sent twice");
+    assert_eq!(
+        model.call_count(),
+        1,
+        "the identical prompt is not sent twice"
+    );
     assert_eq!(result.messages, [Message::new(alpha(), "peace?")]);
     assert_eq!(actions_of(&result, &beta()), [&build_mine()]);
 }
@@ -263,12 +346,19 @@ async fn the_action_phase_asks_again_when_the_view_changed_during_negotiation() 
         SeatHandle::scripted(Talker(alpha(), beta())),
         SeatHandle::new(llm_seat(&model)),
     ];
-    let result = orchestrator(1).run_tick(&seats, ctx(state())).await.unwrap();
+    let result = orchestrator(1)
+        .run_tick(&seats, ctx(state()))
+        .await
+        .unwrap();
 
     assert_eq!(model.call_count(), 2);
     assert!(model.prompt_text(1).contains("an offer you cannot refuse"));
     assert!(!model.prompt_text(0).contains("an offer you cannot refuse"));
-    assert_eq!(actions_of(&result, &beta()), [&build_mine()], "the informed answer wins");
+    assert_eq!(
+        actions_of(&result, &beta()),
+        [&build_mine()],
+        "the informed answer wins"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -277,7 +367,10 @@ async fn a_negotiation_timeout_is_not_reused_as_a_decision() {
         ScriptedTurn::Hang,
         ScriptedTurn::Reply(reply(vec![], vec![build_mine()])),
     ]));
-    let result = orchestrator(1).run_tick(&seats(&model), ctx(state())).await.unwrap();
+    let result = orchestrator(1)
+        .run_tick(&seats(&model), ctx(state()))
+        .await
+        .unwrap();
     assert_eq!(model.call_count(), 2, "the action phase asks afresh");
     assert_eq!(actions_of(&result, &beta()), [&build_mine()]);
 }
@@ -286,7 +379,11 @@ async fn a_negotiation_timeout_is_not_reused_as_a_decision() {
 async fn the_seat_routes_by_tier_and_keeps_its_config() {
     let model = Arc::new(ScriptedChatModel::default());
     let seat = llm_seat(&model);
-    assert_eq!(seat.tier(), config().model_tier(), "no override: the config's tier");
+    assert_eq!(
+        seat.tier(),
+        config().model_tier(),
+        "no override: the config's tier"
+    );
     assert_eq!(seat.config(), &config());
     assert!(seat.last_decision().is_none());
 
@@ -300,7 +397,10 @@ async fn the_seat_routes_by_tier_and_keeps_its_config() {
         Arc::new(ActionValidationLoop::new(AgentResponseParser::default())),
     );
     assert_eq!(pinned.tier(), ModelTier::Large);
-    assert!(!format!("{pinned:?}").contains("merchant"), "Debug does not dump the persona");
+    assert!(
+        !format!("{pinned:?}").contains("merchant"),
+        "Debug does not dump the persona"
+    );
 }
 
 /// Holds, recording each view.

@@ -204,7 +204,9 @@ impl NeighbourView {
     /// it and it exposes at least one planet id.
     #[must_use]
     pub fn is_colonisable(&self) -> bool {
-        self.is_neutral() && self.reachable_via_fleet.is_some() && !self.colonisable_planets.is_empty()
+        self.is_neutral()
+            && self.reachable_via_fleet.is_some()
+            && !self.colonisable_planets.is_empty()
     }
 }
 

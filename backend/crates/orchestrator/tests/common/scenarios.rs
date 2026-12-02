@@ -41,12 +41,17 @@ struct Lanes {
 
 impl Lanes {
     fn new() -> Self {
-        Self { builder: LaneNetwork::builder(), calls: Vec::new() }
+        Self {
+            builder: LaneNetwork::builder(),
+            calls: Vec::new(),
+        }
     }
 
     fn add(&mut self, a: &SystemId, b: &SystemId, length: i32) {
         let builder = std::mem::replace(&mut self.builder, LaneNetwork::builder());
-        self.builder = builder.add_lane(a.clone(), b.clone(), length).expect("valid lane");
+        self.builder = builder
+            .add_lane(a.clone(), b.clone(), length)
+            .expect("valid lane");
         self.calls.push((a.clone(), b.clone(), length));
     }
 
@@ -103,8 +108,8 @@ fn hops(graph: &LaneGraph, from: StarId, to: StarId, limit: i32) -> i32 {
                 if nb == to {
                     return d + 1;
                 }
-                if !seen.contains_key(&nb.get()) {
-                    seen.insert(nb.get(), d + 1);
+                if let std::collections::btree_map::Entry::Vacant(slot) = seen.entry(nb.get()) {
+                    slot.insert(d + 1);
                     next.push(nb);
                 }
             }
@@ -149,8 +154,21 @@ fn faction(id: &FactionId) -> Faction {
     )
 }
 
-fn fleet(id: String, owner: &FactionId, at: &SystemId, stance: FleetStance, spec: &str, n: i32) -> Fleet {
-    Fleet::stationed(FleetId::new(id), owner.clone(), at.clone(), stance, vec![Ship::new(spec, n)])
+fn fleet(
+    id: String,
+    owner: &FactionId,
+    at: &SystemId,
+    stance: FleetStance,
+    spec: &str,
+    n: i32,
+) -> Fleet {
+    Fleet::stationed(
+        FleetId::new(id),
+        owner.clone(),
+        at.clone(),
+        stance,
+        vec![Ship::new(spec, n)],
+    )
 }
 
 fn empty_state(seed: i64) -> GameState {
@@ -166,7 +184,10 @@ fn name_len(id: &SystemId) -> i64 {
 pub fn galaxy_chain(seed: i64, cell_max: i32, seats: &[FactionId]) -> Scenario {
     let graph = lane_graph(seed, cell_max);
     let homes = homes(&graph, seats.len());
-    let home_ids: Vec<SystemId> = homes.iter().map(|&s| SystemAddress::to_system_id(s)).collect();
+    let home_ids: Vec<SystemId> = homes
+        .iter()
+        .map(|&s| SystemAddress::to_system_id(s))
+        .collect();
     let promotion = PromotionService::new();
 
     let mut lanes = Lanes::new();
@@ -196,7 +217,14 @@ pub fn galaxy_chain(seed: i64, cell_max: i32, seats: &[FactionId]) -> Scenario {
             loyalty: 1.0,
         });
         lanes.add(home, &neutral, 1);
-        state.put_fleet(fleet(format!("fleet-{id}"), id, home, FleetStance::Balanced, "scout", 1));
+        state.put_fleet(fleet(
+            format!("fleet-{id}"),
+            id,
+            home,
+            FleetStance::Balanced,
+            "scout",
+            1,
+        ));
     }
     lanes.finish(state)
 }
@@ -207,7 +235,10 @@ pub fn galaxy_chain(seed: i64, cell_max: i32, seats: &[FactionId]) -> Scenario {
 pub fn frontier(seed: i64, cell_max: i32, seats: &[FactionId]) -> Scenario {
     let graph = lane_graph(seed, cell_max);
     let homes = homes(&graph, seats.len());
-    let home_ids: Vec<SystemId> = homes.iter().map(|&s| SystemAddress::to_system_id(s)).collect();
+    let home_ids: Vec<SystemId> = homes
+        .iter()
+        .map(|&s| SystemAddress::to_system_id(s))
+        .collect();
     let promotion = PromotionService::new();
 
     let mut state = empty_state(seed);
@@ -225,13 +256,22 @@ pub fn frontier(seed: i64, cell_max: i32, seats: &[FactionId]) -> Scenario {
                 continue;
             }
             if !state.systems.contains_key(&sid) {
-                let mut promoted = promotion.promote(seed, &sid, id).expect("neighbour is a star");
+                let mut promoted = promotion
+                    .promote(seed, &sid, id)
+                    .expect("neighbour is a star");
                 promoted.owner = None;
                 state.put_system(promoted);
             }
             first_neutral.get_or_insert(sid);
         }
-        state.put_fleet(fleet(format!("fleet-{id}"), id, &home_ids[i], FleetStance::Balanced, "scout", 2));
+        state.put_fleet(fleet(
+            format!("fleet-{id}"),
+            id,
+            &home_ids[i],
+            FleetStance::Balanced,
+            "scout",
+            2,
+        ));
         if let Some(neutral) = first_neutral {
             state.put_fleet(fleet(
                 format!("fleet-{id}-colony"),
@@ -279,7 +319,13 @@ pub fn duel(seed: i64) -> Scenario {
         coords: Coords::new(name_len(id), 3),
         id: id.clone(),
         owner: Some(owner),
-        planets: vec![Planet::new(PlanetId::new(planet), Biome::Terran, slots, 100, Vec::new())],
+        planets: vec![Planet::new(
+            PlanetId::new(planet),
+            Biome::Terran,
+            slots,
+            100,
+            Vec::new(),
+        )],
         population: 100,
         loyalty: 1.0,
     };
@@ -288,8 +334,22 @@ pub fn duel(seed: i64) -> Scenario {
         .with_faction(faction(&victim()))
         .with_system(home(&a_home, aggressor(), "planetAggressor", 3))
         .with_system(home(&v_home, victim(), "planetVictim", 2))
-        .with_fleet(fleet("fleetAggressor".into(), &aggressor(), &a_home, FleetStance::Aggressive, "corvette", 12))
-        .with_fleet(fleet("fleetVictim".into(), &victim(), &v_home, FleetStance::Aggressive, "scout", 1));
+        .with_fleet(fleet(
+            "fleetAggressor".into(),
+            &aggressor(),
+            &a_home,
+            FleetStance::Aggressive,
+            "corvette",
+            12,
+        ))
+        .with_fleet(fleet(
+            "fleetVictim".into(),
+            &victim(),
+            &v_home,
+            FleetStance::Aggressive,
+            "scout",
+            1,
+        ));
     let mut lanes = Lanes::new();
     lanes.add(&a_home, &v_home, 1);
     lanes.finish(state)

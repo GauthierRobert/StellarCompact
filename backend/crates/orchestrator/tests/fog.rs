@@ -94,7 +94,16 @@ fn enemy_economy_internals_are_never_in_the_view() {
     // The reputation ledger is common knowledge.
     assert!(view.reputations.iter().any(|r| r.faction_id == enemy()));
     let text = serde_json::to_string(&view).unwrap();
-    for secret in ["999", "888", "777", "666", "555", "warpDrive", "planetSecret", "12345"] {
+    for secret in [
+        "999",
+        "888",
+        "777",
+        "666",
+        "555",
+        "warpDrive",
+        "planetSecret",
+        "12345",
+    ] {
         assert!(!text.contains(secret), "{secret} leaked: {text}");
     }
 }
@@ -137,12 +146,19 @@ fn proposed_alliance_does_not_grant_vision() {
 
 #[test]
 fn without_lane_graph_adjacency_reveals_nothing() {
-    let view = WorldViewBuilder::build_without_inbox(&fog_scenario(), &SystemAdjacency::none(), &alpha())
-        .unwrap();
+    let view =
+        WorldViewBuilder::build_without_inbox(&fog_scenario(), &SystemAdjacency::none(), &alpha())
+            .unwrap();
     let visible = all_visible_system_ids(&view);
     assert!(visible.contains(&sys_own()));
-    assert!(visible.contains(&sys_ally()), "allied vision needs no lanes");
-    assert!(!visible.contains(&sys_adj_enemy()), "default-deny without lanes");
+    assert!(
+        visible.contains(&sys_ally()),
+        "allied vision needs no lanes"
+    );
+    assert!(
+        !visible.contains(&sys_adj_enemy()),
+        "default-deny without lanes"
+    );
     assert!(!visible.contains(&sys_hidden_enemy()));
 }
 
@@ -179,7 +195,10 @@ fn a_broken_alliance_no_longer_grants_vision() {
         let treaty = state.treaties.remove(&treaty_alliance()).unwrap();
         state.put_treaty(treaty.with_status(status));
         let view = alpha_view(&state, &fog_adjacency());
-        assert!(!all_visible_system_ids(&view).contains(&sys_ally()), "{status:?}");
+        assert!(
+            !all_visible_system_ids(&view).contains(&sys_ally()),
+            "{status:?}"
+        );
     }
 }
 
@@ -191,14 +210,21 @@ fn a_non_alliance_treaty_grants_no_vision() {
     state.put_treaty(treaty);
     let view = alpha_view(&state, &fog_adjacency());
     assert!(!all_visible_system_ids(&view).contains(&sys_ally()));
-    assert_eq!(view.treaties.len(), 1, "the treaty itself is still mine to see");
+    assert_eq!(
+        view.treaties.len(),
+        1,
+        "the treaty itself is still mine to see"
+    );
 }
 
 #[test]
 fn a_fleet_extends_sensor_range_by_one_hop_only() {
     // sysOwn - sysAdjEnemy - mid - far ; a fleet parked at sysAdjEnemy sees mid, not far.
     let state = fog_scenario()
-        .with_system(neutral_system(sid("mid"), vec![empty_planet(pid("midP"), 1)]))
+        .with_system(neutral_system(
+            sid("mid"),
+            vec![empty_planet(pid("midP"), 1)],
+        ))
         .with_system(neutral_system(sid("far"), vec![]))
         .with_fleet(fleet_at(flid("probe"), alpha(), sys_adj_enemy()));
     let adjacency = SystemAdjacency::of(BTreeMap::from([
@@ -220,7 +246,11 @@ fn planets_of_a_neutral_system_are_listed_only_under_an_idle_own_fleet() {
     let state = idle_fleet_parked_at_colonisable_neutral();
     let view = alpha_view(&state, &SystemAdjacency::none());
     let n = neighbour(&view, &sys_neutral());
-    assert_eq!(n.colonisable_planets, [planet_n1(), planet_n2()], "sorted by id");
+    assert_eq!(
+        n.colonisable_planets,
+        [planet_n1(), planet_n2()],
+        "sorted by id"
+    );
     assert_eq!(n.reachable_via_fleet, Some(fleet_a()));
     assert!(n.is_neutral() && n.is_colonisable());
 
@@ -257,14 +287,22 @@ fn an_owned_system_under_my_fleet_never_lists_its_planets() {
 fn only_unlocked_tech_counts_as_known() {
     let mut state = fog_scenario();
     let me = state.factions.remove(&alpha()).unwrap();
-    let tech = |id: &str, status| (TechId::new(id), TechProgress::new(TechId::new(id), status, 1));
+    let tech = |id: &str, status| {
+        (
+            TechId::new(id),
+            TechProgress::new(TechId::new(id), status, 1),
+        )
+    };
     state.put_faction(me.with_tech_progress(BTreeMap::from([
         tech("zeta", TechStatus::Unlocked),
         tech("beta", TechStatus::Researching),
         tech("alpha", TechStatus::Unlocked),
     ])));
     let view = alpha_view(&state, &fog_adjacency());
-    assert_eq!(view.self_view.tech_known, [TechId::new("alpha"), TechId::new("zeta")]);
+    assert_eq!(
+        view.self_view.tech_known,
+        [TechId::new("alpha"), TechId::new("zeta")]
+    );
 }
 
 #[test]
@@ -284,7 +322,11 @@ fn the_inbox_is_delivered_to_its_recipient_only() {
     assert_eq!(for_alpha.inbox[0].from, enemy());
     assert_eq!(for_alpha.inbox[0].text, "for alpha");
     assert_eq!(for_alpha.inbox[0].tick, 5);
-    assert!(!serde_json::to_string(&for_alpha).unwrap().contains("for gamma only"));
+    assert!(
+        !serde_json::to_string(&for_alpha)
+            .unwrap()
+            .contains("for gamma only")
+    );
 }
 
 // --------------------------------------------------------------- wire shape
@@ -325,7 +367,12 @@ fn the_wire_shape_is_the_jackson_shape() {
     });
     let actual = serde_json::to_value(&view).unwrap();
     assert_eq!(actual, expected);
-    let top: Vec<&str> = actual.as_object().unwrap().keys().map(String::as_str).collect();
+    let top: Vec<&str> = actual
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
     assert_eq!(top.len(), 10);
     let back: WorldView = serde_json::from_value(actual).unwrap();
     assert_eq!(back, view);
@@ -379,7 +426,13 @@ fn generate(case: u64) -> World {
     let mut g = Gen(case.wrapping_mul(0xD1B5_4A32_D192_ED03) ^ 0x5EED);
     let factions = 2 + g.below(4);
     let systems = 3 + g.below(10);
-    let mut state = GameState::new(7, 1 + (case % 50) as i64, GameStatus::Running, "small-default", 1);
+    let mut state = GameState::new(
+        7,
+        1 + (case % 50) as i64,
+        GameStatus::Running,
+        "small-default",
+        1,
+    );
 
     for f in 0..factions {
         // Every stockpile figure is unique to its owner: 9<ff><r>0<case%10>.5
@@ -387,7 +440,11 @@ fn generate(case: u64) -> World {
         let mut tech = BTreeMap::new();
         for t in 0..g.below(3) {
             let id = TechId::new(format!("tech-of-{}-{t}z", fac(f)));
-            let status = if g.chance(60) { TechStatus::Unlocked } else { TechStatus::Researching };
+            let status = if g.chance(60) {
+                TechStatus::Unlocked
+            } else {
+                TechStatus::Researching
+            };
             tech.insert(id.clone(), TechProgress::new(id, status, 3));
         }
         let record = stellar_engine::state::Faction::new(
@@ -406,7 +463,12 @@ fn generate(case: u64) -> World {
         let planets = (0..g.below(4))
             .map(|p| {
                 let buildings = if g.chance(40) {
-                    vec![Building::new(0, BuildingType::Shipyard, BuildingStatus::Active, 0)]
+                    vec![Building::new(
+                        0,
+                        BuildingType::Shipyard,
+                        BuildingStatus::Active,
+                        0,
+                    )]
                 } else {
                     Vec::new()
                 };
@@ -438,7 +500,10 @@ fn generate(case: u64) -> World {
         let owner = fac(g.below(factions));
         let at = sys(g.below(systems));
         let ships = vec![
-            Ship::new(format!("hull-of-{owner}-{n:02}z"), 7_700_000 + i32::try_from(n).unwrap()),
+            Ship::new(
+                format!("hull-of-{owner}-{n:02}z"),
+                7_700_000 + i32::try_from(n).unwrap(),
+            ),
             Ship::new("corvette", 1 + i32::try_from(g.below(5)).unwrap()),
         ];
         let mut fleet = Fleet::stationed(
@@ -458,7 +523,11 @@ fn generate(case: u64) -> World {
     for n in 0..g.below(5) {
         let a = g.below(factions);
         let b = (a + 1 + g.below(factions - 1)) % factions;
-        let kind = if g.chance(60) { TreatyType::Alliance } else { TreatyType::NonAggression };
+        let kind = if g.chance(60) {
+            TreatyType::Alliance
+        } else {
+            TreatyType::NonAggression
+        };
         let status = match g.below(4) {
             0 => TreatyStatus::Proposed,
             1 => TreatyStatus::Broken,
@@ -478,7 +547,9 @@ fn generate(case: u64) -> World {
     for n in 0..g.below(6) {
         let from = fac(g.below(factions));
         let to = g.chance(70).then(|| fac(g.below(factions)));
-        let label = to.as_ref().map_or_else(|| "book".to_owned(), ToString::to_string);
+        let label = to
+            .as_ref()
+            .map_or_else(|| "book".to_owned(), ToString::to_string);
         state.put_market_order(MarketOrder {
             id: MarketOrderId::new(format!("order-{n}-to-{label}")),
             hub_system: sys(g.below(systems)),
@@ -551,7 +622,10 @@ fn expected_visible(world: &World, me: &FactionId) -> BTreeSet<SystemId> {
             t.treaty_type == TreatyType::Alliance && t.status == TreatyStatus::Active;
         if active_alliance && t.parties.contains(me) {
             for s in state.systems.values() {
-                if s.owner.as_ref().is_some_and(|o| o != me && t.parties.contains(o)) {
+                if s.owner
+                    .as_ref()
+                    .is_some_and(|o| o != me && t.parties.contains(o))
+                {
                     visible.insert(s.id.clone());
                 }
             }
@@ -577,13 +651,9 @@ fn generated_states_never_leak_another_factions_secrets() {
         let world = generate(case);
         let state = &world.state;
         for me in state.factions.keys() {
-            let view = WorldViewBuilder::build(
-                state,
-                &world.adjacency,
-                me,
-                world.inbox.for_recipient(me),
-            )
-            .unwrap();
+            let view =
+                WorldViewBuilder::build(state, &world.adjacency, me, world.inbox.for_recipient(me))
+                    .unwrap();
             let text = serde_json::to_string(&view).unwrap();
             let value: Value = serde_json::from_str(&text).unwrap();
             views += 1;
@@ -655,12 +725,20 @@ fn generated_states_never_leak_another_factions_secrets() {
 
             // -- neighbours carry exactly the fog-limited keys.
             for n in value["neighbours"].as_array().unwrap() {
-                let keys: BTreeSet<&str> = n.as_object().unwrap().keys().map(String::as_str).collect();
+                let keys: BTreeSet<&str> =
+                    n.as_object().unwrap().keys().map(String::as_str).collect();
                 assert_eq!(
                     keys,
                     BTreeSet::from([
-                        "systemId", "owner", "roughStrength", "lastSeenTick", "explored",
-                        "colonisablePlanets", "reachableViaFleet", "neutral", "colonisable",
+                        "systemId",
+                        "owner",
+                        "roughStrength",
+                        "lastSeenTick",
+                        "explored",
+                        "colonisablePlanets",
+                        "reachableViaFleet",
+                        "neutral",
+                        "colonisable",
                     ])
                 );
             }
@@ -678,8 +756,20 @@ fn generated_states_never_leak_another_factions_secrets() {
                 if order.addressee.as_ref() != Some(me) {
                     assert_absent(&text, order.id.as_str(), "private offer", case, me);
                 }
-                assert_absent(&text, &format!("{}", order.quantity.trunc()), "order size", case, me);
-                assert_absent(&text, &format!("{}", order.price.trunc()), "order price", case, me);
+                assert_absent(
+                    &text,
+                    &format!("{}", order.quantity.trunc()),
+                    "order size",
+                    case,
+                    me,
+                );
+                assert_absent(
+                    &text,
+                    &format!("{}", order.price.trunc()),
+                    "order price",
+                    case,
+                    me,
+                );
             }
             for route in state.routes.keys() {
                 assert_absent(&text, route.as_str(), "route", case, me);

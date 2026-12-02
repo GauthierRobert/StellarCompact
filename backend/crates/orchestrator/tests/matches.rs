@@ -18,7 +18,7 @@ use common::fixtures::{alpha, beta, fid, gamma};
 use common::reference::Reference;
 use common::scenarios::{self, Scenario, aggressor, victim, victim_home};
 
-const GALAXY_SEED: i64 = 0x57E1_1A2C_0FFEE;
+const GALAXY_SEED: i64 = 0x0005_7E11_A2C0_FFEE;
 const TICK_LIMIT: usize = 12;
 
 fn galaxy() -> Scenario {
@@ -63,7 +63,12 @@ fn replay_hashes(record: &MatchRecord, scenario: &Scenario) -> Vec<String> {
 
 fn build_replay(record: &MatchRecord) -> Result<MatchReplay, ReplayError> {
     let scenario = galaxy();
-    MatchReplay::build(record, scenario.initial, &Scenario::profile(), &scenario.network)
+    MatchReplay::build(
+        record,
+        scenario.initial,
+        &Scenario::profile(),
+        &scenario.network,
+    )
 }
 
 // ------------------------------------------ scenario construction vs the JVM
@@ -81,7 +86,11 @@ fn rust_built_scenarios_equal_the_jvm_built_ones() {
         ),
         (
             "galaxy3_scripted",
-            scenarios::galaxy_chain(0x3A9E_27C0_FFEE3, 4, &seats(&["alpha", "beta", "gamma"])),
+            scenarios::galaxy_chain(
+                0x0003_A9E2_7C0F_FEE3,
+                4,
+                &seats(&["alpha", "beta", "gamma"]),
+            ),
         ),
         (
             "frontier3_scripted",
@@ -89,19 +98,29 @@ fn rust_built_scenarios_equal_the_jvm_built_ones() {
         ),
         (
             "frontier4_mixed",
-            scenarios::frontier(0x7A11_E57F_0CA1, 5, &seats(&["alpha", "beta", "delta", "gamma"])),
+            scenarios::frontier(
+                0x7A11_E57F_0CA1,
+                5,
+                &seats(&["alpha", "beta", "delta", "gamma"]),
+            ),
         ),
         (
             "frontier3_mixed",
             scenarios::frontier(0x1234_ABCD_9876, 4, &seats(&["alpha", "beta", "gamma"])),
         ),
-        ("duel_aggressive", scenarios::duel(0xC0F_FEEB_A771_E5)),
+        ("duel_aggressive", scenarios::duel(0x000C_0FFE_EBA7_71E5)),
     ];
     for (name, scenario) in cases {
         let reference = Reference::load(name);
-        assert_eq!(scenario.initial, reference.header.initial_state, "{name}: initial state");
+        assert_eq!(
+            scenario.initial, reference.header.initial_state,
+            "{name}: initial state"
+        );
         assert_eq!(scenario.lane_calls, reference.header.lanes, "{name}: lanes");
-        assert_eq!(scenario.adjacency_map, reference.header.adjacency, "{name}: adjacency");
+        assert_eq!(
+            scenario.adjacency_map, reference.header.adjacency,
+            "{name}: adjacency"
+        );
     }
 }
 
@@ -110,7 +129,11 @@ fn rust_built_scenarios_equal_the_jvm_built_ones() {
 #[test]
 fn a_small_galaxy_runs_headlessly_to_a_victory_or_tick_limit() {
     let record = fresh_run();
-    assert_eq!(record.outcome, Outcome::TickLimit, "a peaceful match runs out the budget");
+    assert_eq!(
+        record.outcome,
+        Outcome::TickLimit,
+        "a peaceful match runs out the budget"
+    );
     assert_eq!(record.tick_count(), TICK_LIMIT);
     assert_eq!(record.game_seed, GALAXY_SEED);
     assert_eq!(record.profile_name, "small-default");
@@ -134,7 +157,10 @@ fn replaying_the_recorded_log_reproduces_every_tick_hash_exactly() {
 fn two_independent_live_runs_produce_identical_logs_and_hashes() {
     let (a, b) = (fresh_run(), fresh_run());
     assert_eq!(a, b);
-    assert_eq!(serde_json::to_string(&a).unwrap(), serde_json::to_string(&b).unwrap());
+    assert_eq!(
+        serde_json::to_string(&a).unwrap(),
+        serde_json::to_string(&b).unwrap()
+    );
 }
 
 #[test]
@@ -168,12 +194,22 @@ fn a_match_can_be_continued_from_its_final_state_with_the_same_bots() {
     let mut bots = scripted(&[alpha(), beta()]);
     let profile = Scenario::profile();
     let go = |state: GameState, bots: &mut Vec<Box<dyn Sovereign>>, ticks| {
-        HeadlessMatchRunner::run(state, bots, &profile, &scenario.network, &scenario.adjacency, ticks)
-            .unwrap()
+        HeadlessMatchRunner::run(
+            state,
+            bots,
+            &profile,
+            &scenario.network,
+            &scenario.adjacency,
+            ticks,
+        )
+        .unwrap()
     };
     let first = go(scenario.initial.clone(), &mut bots, 5);
     let second = go(first.final_state.clone(), &mut bots, TICK_LIMIT - 5);
-    let stitched: Vec<&str> = first.per_tick_hashes().chain(second.per_tick_hashes()).collect();
+    let stitched: Vec<&str> = first
+        .per_tick_hashes()
+        .chain(second.per_tick_hashes())
+        .collect();
     assert_eq!(stitched, hashes(&whole));
     assert_eq!(second.final_state, whole.final_state);
 }
@@ -207,10 +243,23 @@ fn bad_seatings_are_typed_errors() {
 fn the_record_wire_shape_is_stable() {
     let record = fresh_run();
     let value = serde_json::to_value(&record).unwrap();
-    let keys: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, ["finalState", "gameSeed", "outcome", "profileName", "ticks"]);
+    let keys: Vec<&str> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        ["finalState", "gameSeed", "outcome", "profileName", "ticks"]
+    );
     assert_eq!(value["outcome"], "TICK_LIMIT");
-    let tick: Vec<&str> = value["ticks"][0].as_object().unwrap().keys().map(String::as_str).collect();
+    let tick: Vec<&str> = value["ticks"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
     assert_eq!(tick, ["actions", "events", "stateHash", "tick"]);
     let back: MatchRecord = serde_json::from_value(value).unwrap();
     assert_eq!(back, record);
@@ -228,7 +277,10 @@ fn replay_timeline_reproduces_every_recorded_tick_hash_exactly() {
         assert_eq!(frame.tick, rec.tick);
         assert_eq!(frame.state_hash, rec.state_hash, "tick {}", rec.tick);
         assert_eq!(frame.events, rec.events, "tick {}", rec.tick);
-        assert_eq!(frame.state.tick, rec.tick, "a frame is the post-resolution snapshot");
+        assert_eq!(
+            frame.state.tick, rec.tick,
+            "a frame is the post-resolution snapshot"
+        );
     }
 }
 
@@ -238,7 +290,10 @@ fn seeking_to_a_tick_yields_exactly_that_ticks_state_and_events() {
     for expected in replay.frames() {
         let got = replay.seek(expected.tick).unwrap();
         assert_eq!(got, expected);
-        assert!(std::ptr::eq(got, expected), "seek returns the cached frame, no re-resolution");
+        assert!(
+            std::ptr::eq(got, expected),
+            "seek returns the cached frame, no re-resolution"
+        );
     }
 }
 
@@ -246,10 +301,13 @@ fn seeking_to_a_tick_yields_exactly_that_ticks_state_and_events() {
 fn seek_is_order_independent_forward_equals_backward() {
     let replay = build_replay(&fresh_run()).unwrap();
     let (first, last) = (replay.first_tick().unwrap(), replay.last_tick().unwrap());
-    let forward: Vec<&str> =
-        (first..=last).map(|t| replay.seek(t).unwrap().state_hash.as_str()).collect();
-    let mut backward: Vec<&str> =
-        (first..=last).rev().map(|t| replay.seek(t).unwrap().state_hash.as_str()).collect();
+    let forward: Vec<&str> = (first..=last)
+        .map(|t| replay.seek(t).unwrap().state_hash.as_str())
+        .collect();
+    let mut backward: Vec<&str> = (first..=last)
+        .rev()
+        .map(|t| replay.seek(t).unwrap().state_hash.as_str())
+        .collect();
     backward.reverse();
     assert_eq!(forward, backward);
 }
@@ -267,7 +325,10 @@ fn seek_out_of_range_clamps_to_the_nearest_end() {
 #[test]
 fn two_independent_replay_builds_are_identical() {
     let record = fresh_run();
-    assert_eq!(build_replay(&record).unwrap(), build_replay(&record).unwrap());
+    assert_eq!(
+        build_replay(&record).unwrap(),
+        build_replay(&record).unwrap()
+    );
 }
 
 #[test]
@@ -284,7 +345,12 @@ fn build_fails_loudly_when_the_recorded_witness_is_corrupted() {
     assert!(expected.to_string().contains("diverged at tick 3"));
     let scenario = galaxy();
     assert_eq!(
-        HeadlessMatchRunner::replay(&bad, scenario.initial, &Scenario::profile(), &scenario.network),
+        HeadlessMatchRunner::replay(
+            &bad,
+            scenario.initial,
+            &Scenario::profile(),
+            &scenario.network
+        ),
         Err(expected)
     );
 }
@@ -316,7 +382,7 @@ fn an_empty_record_replays_to_an_empty_timeline() {
 
 // ------------------------------------------------------- AggressiveMatchTest
 
-const DUEL_SEED: i64 = 0xC0F_FEEB_A771_E5;
+const DUEL_SEED: i64 = 0x000C_0FFE_EBA7_71E5;
 
 fn duel_bots() -> Vec<Box<dyn Sovereign>> {
     vec![
@@ -337,8 +403,17 @@ fn event_counts(record: &MatchRecord) -> BTreeMap<&'static str, usize> {
 fn aggressor_drives_war_battle_capture_and_a_victory_outcome() {
     let record = run(&scenarios::duel(DUEL_SEED), duel_bots(), 30);
     let events = event_counts(&record);
-    for kind in ["WarDeclared", "BattleResolved", "SystemCaptured", "FactionEliminated", "VictoryAchieved"] {
-        assert!(events.get(kind).copied().unwrap_or(0) >= 1, "{kind} missing: {events:?}");
+    for kind in [
+        "WarDeclared",
+        "BattleResolved",
+        "SystemCaptured",
+        "FactionEliminated",
+        "VictoryAchieved",
+    ] {
+        assert!(
+            events.get(kind).copied().unwrap_or(0) >= 1,
+            "{kind} missing: {events:?}"
+        );
     }
     assert_eq!(record.outcome, Outcome::Victory);
     assert_eq!(record.final_state.status, GameStatus::Concluded);
@@ -348,11 +423,16 @@ fn aggressor_drives_war_battle_capture_and_a_victory_outcome() {
         record.ticks.last().unwrap().tick,
         "a concluded match is not advanced past its final tick"
     );
-    assert_eq!(record.final_state.systems[&victim_home()].owner, Some(aggressor()));
+    assert_eq!(
+        record.final_state.systems[&victim_home()].owner,
+        Some(aggressor())
+    );
     let war = record
         .event_log()
         .find_map(|e| match e {
-            PublicEvent::WarDeclared { declarer, target, .. } => Some((declarer, target)),
+            PublicEvent::WarDeclared {
+                declarer, target, ..
+            } => Some((declarer, target)),
             _ => None,
         })
         .unwrap();
@@ -373,11 +453,17 @@ fn the_combat_match_is_fully_deterministic_via_replay() {
 #[test]
 fn a_one_hour_three_agent_match_replays_exactly() {
     let seats = [alpha(), beta(), gamma()];
-    let scenario = scenarios::galaxy_chain(0x3A9E_27C0_FFEE3, 4, &seats);
+    let scenario = scenarios::galaxy_chain(0x0003_A9E2_7C0F_FEE3, 4, &seats);
     let record = run(&scenario, scripted(&seats), 720);
     assert_eq!(replay_hashes(&record, &scenario), hashes(&record));
     assert!(record.tick_count() > 200 && record.tick_count() <= 720);
-    assert!(record.action_log().filter(|batch| !batch.is_empty()).count() > 0);
+    assert!(
+        record
+            .action_log()
+            .filter(|batch| !batch.is_empty())
+            .count()
+            > 0
+    );
 
     // The first 200 ticks are the JVM reference match `galaxy3_scripted`.
     let reference = Reference::load("galaxy3_scripted");

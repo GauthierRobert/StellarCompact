@@ -232,7 +232,11 @@ fn en_route(fleet: &Fleet) -> bool {
 }
 
 /// The lowest-id fleet of `observer` parked (not en route) at `system`.
-fn idle_own_fleet_at(state: &GameState, observer: &FactionId, system: &SystemId) -> Option<FleetId> {
+fn idle_own_fleet_at(
+    state: &GameState,
+    observer: &FactionId,
+    system: &SystemId,
+) -> Option<FleetId> {
     // `fleets` iterates in ascending id order, so the first match is the lowest id.
     state
         .fleets

@@ -123,7 +123,10 @@ impl ScriptedSovereign {
     ///
     /// # Errors
     /// If the value is negative or NaN.
-    pub fn with_min_minerals_to_build(mut self, minerals: f64) -> Result<Self, SovereignConfigError> {
+    pub fn with_min_minerals_to_build(
+        mut self,
+        minerals: f64,
+    ) -> Result<Self, SovereignConfigError> {
         self.min_minerals_to_build = non_negative(
             minerals,
             "ScriptedSovereign.minMineralsToBuild must be >= 0",
@@ -274,8 +277,7 @@ impl Sovereign for ScriptedSovereign {
 
     fn decide(&mut self, view: &WorldView) -> AgentResponse {
         let reconciled = self.reconcile(view);
-        let (action, phase, keeps_target) =
-            self.choose(view, reconciled.colonise_target.as_ref());
+        let (action, phase, keeps_target) = self.choose(view, reconciled.colonise_target.as_ref());
         self.plan = PlanMemory {
             colonise_target: reconciled.colonise_target.filter(|_| keeps_target),
             phase,
@@ -355,7 +357,13 @@ fn choose_colonise(view: &WorldView, committed: Option<&SystemId>) -> Option<Act
             view.neighbours
                 .iter()
                 .filter(|n| n.is_colonisable())
-                .reduce(|best, n| if n.system_id < best.system_id { n } else { best })
+                .reduce(|best, n| {
+                    if n.system_id < best.system_id {
+                        n
+                    } else {
+                        best
+                    }
+                })
         })?;
     let planet = neutral.colonisable_planets.iter().min()?;
     let via_fleet = neutral.reachable_via_fleet.as_ref()?;

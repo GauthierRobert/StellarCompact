@@ -138,7 +138,8 @@ fn bots_restored_from_a_snapshot_continue_identically() {
                 let mut fresh = reference.bots();
                 fresh.sort_by(|a, b| a.faction_id().cmp(b.faction_id()));
                 for (bot, snapshot) in fresh.iter_mut().zip(&loaded) {
-                    bot.restore(snapshot).expect("snapshot fits a bot of the same kind");
+                    bot.restore(snapshot)
+                        .expect("snapshot fits a bot of the same kind");
                 }
                 bots = fresh;
             }
@@ -173,8 +174,11 @@ fn headless_matches_reproduce_the_jvm_hashes_end_to_end() {
     let mut ticks = 0usize;
     for name in SCENARIOS {
         let reference = Reference::load(name);
-        let (profile, network, adjacency) =
-            (reference.profile(), reference.network(), reference.adjacency());
+        let (profile, network, adjacency) = (
+            reference.profile(),
+            reference.network(),
+            reference.adjacency(),
+        );
         let mut bots = reference.bots();
         let record = HeadlessMatchRunner::run(
             reference.header.initial_state.clone(),
@@ -199,7 +203,11 @@ fn headless_matches_reproduce_the_jvm_hashes_end_to_end() {
             );
             ticks += 1;
         }
-        assert_eq!(outcome_name(record.outcome), reference.end.outcome, "{name}");
+        assert_eq!(
+            outcome_name(record.outcome),
+            reference.end.outcome,
+            "{name}"
+        );
         assert_eq!(record.final_state, reference.end.final_state, "{name}");
         assert_eq!(
             sha256_hex(&record.final_state),
@@ -218,7 +226,11 @@ fn headless_matches_reproduce_the_jvm_hashes_end_to_end() {
             &network,
         )
         .expect("replay reproduces the match");
-        let jvm_hashes: Vec<&str> = reference.ticks.iter().map(|t| t.state_hash.as_str()).collect();
+        let jvm_hashes: Vec<&str> = reference
+            .ticks
+            .iter()
+            .map(|t| t.state_hash.as_str())
+            .collect();
         assert_eq!(replayed, jvm_hashes, "{name}: replay hashes");
 
         let replay = MatchReplay::build(
@@ -275,7 +287,11 @@ async fn the_tick_orchestrator_reproduces_the_jvm_hashes() {
             assert!(result.holds.is_empty(), "{at}: {:?}", result.holds);
             assert_eq!(result.submitted, jvm.batch, "{at}: batch");
             assert_eq!(sha256_hex(&result.resolved_state), jvm.state_hash, "{at}");
-            assert_eq!(serde_json::to_value(&result.events).unwrap(), jvm.events, "{at}");
+            assert_eq!(
+                serde_json::to_value(&result.events).unwrap(),
+                jvm.events,
+                "{at}"
+            );
             state = result.resolved_state.with_tick(jvm.tick + 1);
         }
     }

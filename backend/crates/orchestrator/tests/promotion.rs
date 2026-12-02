@@ -41,7 +41,11 @@ fn round_trips_across_the_full_64_bit_range() {
         -987_654_321,
     ] {
         let id = sys_for(star);
-        assert_eq!(SystemAddress::to_star_id(&id), Ok(StarId::new(star)), "{star}");
+        assert_eq!(
+            SystemAddress::to_star_id(&id),
+            Ok(StarId::new(star)),
+            "{star}"
+        );
     }
 }
 
@@ -57,12 +61,34 @@ fn encoding_is_stable_and_prefixed() {
 #[test]
 fn rejects_foreign_ids() {
     let reject = |text: &str| SystemAddress::to_star_id(&SystemId::new(text));
-    assert_eq!(reject("sysOwn"), Err(AddressError::MissingPrefix(SystemId::new("sysOwn"))));
-    for body in ["sys-notanumber", "sys-", "sys--1", "sys-1.5", "sys- 1", "sys-18446744073709551616"] {
-        assert_eq!(reject(body), Err(AddressError::NotAStarId(SystemId::new(body))), "{body}");
+    assert_eq!(
+        reject("sysOwn"),
+        Err(AddressError::MissingPrefix(SystemId::new("sysOwn")))
+    );
+    for body in [
+        "sys-notanumber",
+        "sys-",
+        "sys--1",
+        "sys-1.5",
+        "sys- 1",
+        "sys-18446744073709551616",
+    ] {
+        assert_eq!(
+            reject(body),
+            Err(AddressError::NotAStarId(SystemId::new(body))),
+            "{body}"
+        );
     }
-    assert!(service().promote(SEED, &SystemId::new("neutral-near-alpha"), &owner()).is_err());
-    assert!(service().promote_into(empty_state(), &SystemId::new("home"), &owner()).is_err());
+    assert!(
+        service()
+            .promote(SEED, &SystemId::new("neutral-near-alpha"), &owner())
+            .is_err()
+    );
+    assert!(
+        service()
+            .promote_into(empty_state(), &SystemId::new("home"), &owner())
+            .is_err()
+    );
 }
 
 // ------------------------------------------------------ PromotionServiceTest
@@ -80,7 +106,9 @@ fn promote_is_deterministic_per_seed_and_id() {
 #[test]
 fn materialisation_matches_the_galaxy_generator() {
     let star = StarId::new(123_456_789);
-    let active = service().promote(SEED, &SystemAddress::to_system_id(star), &owner()).unwrap();
+    let active = service()
+        .promote(SEED, &SystemAddress::to_system_id(star), &owner())
+        .unwrap();
     let source = stellar_galaxy::system::generate(GameSeed::new(SEED), star);
 
     assert_eq!(active.planets.len(), source.planet_count());
@@ -89,7 +117,11 @@ fn materialisation_matches_the_galaxy_generator() {
     assert_eq!(active.population, 0);
     assert!(active.validate().is_ok());
     for (src, mat) in source.planets.iter().zip(&active.planets) {
-        assert_eq!(mat.biome.name(), src.biome().name(), "biomes map one-to-one by name");
+        assert_eq!(
+            mat.biome.name(),
+            src.biome().name(),
+            "biomes map one-to-one by name"
+        );
         assert_eq!(i64::from(mat.slots_total), i64::from(src.total_slots()));
         assert!(mat.buildings.is_empty(), "promotion places no buildings");
         assert_eq!(mat.population, 0);
@@ -108,22 +140,33 @@ fn every_galaxy_biome_has_an_engine_counterpart() {
             seen.insert(src.biome().name());
         }
     }
-    assert_eq!(seen.len(), stellar_galaxy::system::Biome::ALL.len(), "{seen:?}");
+    assert_eq!(
+        seen.len(),
+        stellar_galaxy::system::Biome::ALL.len(),
+        "{seen:?}"
+    );
 }
 
 #[test]
 fn promote_into_inserts_the_system() {
     let id = sys_for(42);
     let before = empty_state();
-    let after = service().promote_into(before.clone(), &id, &owner()).unwrap();
+    let after = service()
+        .promote_into(before.clone(), &id, &owner())
+        .unwrap();
     assert!(!before.systems.contains_key(&id));
-    assert_eq!(after.systems.get(&id), Some(&service().promote(SEED, &id, &owner()).unwrap()));
+    assert_eq!(
+        after.systems.get(&id),
+        Some(&service().promote(SEED, &id, &owner()).unwrap())
+    );
 }
 
 #[test]
 fn demote_removes_cleanly_and_round_trips_to_identical() {
     let id = sys_for(0x0123_4567_89AB_CDEF);
-    let promoted = service().promote_into(empty_state(), &id, &owner()).unwrap();
+    let promoted = service()
+        .promote_into(empty_state(), &id, &owner())
+        .unwrap();
     let first = promoted.systems[&id].clone();
     let demoted = service().demote(promoted, &id);
     assert!(demoted.systems.is_empty(), "no orphan rows remain");
@@ -140,7 +183,9 @@ fn demote_of_absent_system_is_a_no_op() {
 #[test]
 fn demote_leaves_other_active_systems_untouched() {
     let (keep, drop) = (sys_for(11), sys_for(22));
-    let state = service().promote_into(empty_state(), &keep, &owner()).unwrap();
+    let state = service()
+        .promote_into(empty_state(), &keep, &owner())
+        .unwrap();
     let state = service().promote_into(state, &drop, &owner()).unwrap();
     assert_eq!(state.systems.len(), 2);
     let kept = state.systems[&keep].clone();

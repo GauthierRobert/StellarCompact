@@ -69,7 +69,10 @@ fn rich_state_leads_the_bot_to_build() {
     let response = decide(&rich_two_faction_state());
     assert!(matches!(
         single(&response),
-        Action::Build { building_type: BuildingType::Shipyard, .. }
+        Action::Build {
+            building_type: BuildingType::Shipyard,
+            ..
+        }
     ));
     assert!(response.messages.is_empty(), "the scripted bot is silent");
 }
@@ -97,7 +100,10 @@ fn colonises_a_reachable_neutral_when_the_frontier_is_exhausted() {
     let action = single(&response);
     assert_eq!(
         action,
-        &Action::Colonize { planet: planet_n1(), via_fleet: fleet_a() },
+        &Action::Colonize {
+            planet: planet_n1(),
+            via_fleet: fleet_a()
+        },
         "lowest-id planet, with the parked fleet"
     );
     assert!(is_valid(&state, &alpha(), action));
@@ -107,7 +113,11 @@ fn assert_builds(state: &GameState, expected: BuildingType) {
     let response = decide(state);
     assert_eq!(
         single(&response),
-        &Action::Build { planet: planet_a(), slot: 0, building_type: expected },
+        &Action::Build {
+            planet: planet_a(),
+            slot: 0,
+            building_type: expected
+        },
         "lowest-id planet, lowest free slot"
     );
 }
@@ -184,7 +194,11 @@ fn commits_to_an_expansion_target_and_records_the_phase() {
     let mut bot = ScriptedSovereign::new(alpha());
     let response = bot.decide(&project(&two_colonisable_neutrals_state(), &alpha()));
     assert!(matches!(response.actions[0], Action::Colonize { .. }));
-    assert_eq!(bot.plan().colonise_target, Some(sys_neutral()), "lowest-id neutral");
+    assert_eq!(
+        bot.plan().colonise_target,
+        Some(sys_neutral()),
+        "lowest-id neutral"
+    );
     assert_eq!(bot.plan().phase, Phase::Colonise);
 }
 
@@ -198,7 +212,11 @@ fn follows_through_on_the_same_colonise_target_across_ticks() {
             matches!(single(&response), Action::Colonize { planet, .. } if *planet == planet_n1()),
             "tick {tick}"
         );
-        assert_eq!(bot.plan().colonise_target, Some(sys_neutral()), "tick {tick}");
+        assert_eq!(
+            bot.plan().colonise_target,
+            Some(sys_neutral()),
+            "tick {tick}"
+        );
     }
 }
 
@@ -235,10 +253,16 @@ fn plan_driven_decisions_are_deterministic_across_runs_and_fresh_instances() {
 fn plan_memory_snapshots_to_json_and_restores_into_a_fresh_bot() {
     let view = project(&two_colonisable_neutrals_state(), &alpha());
     let mut bot = ScriptedSovereign::new(alpha());
-    assert_eq!(bot.snapshot(), json!({"coloniseTarget": null, "phase": "FORTIFY"}));
+    assert_eq!(
+        bot.snapshot(),
+        json!({"coloniseTarget": null, "phase": "FORTIFY"})
+    );
     bot.decide(&view);
     let snapshot = bot.snapshot();
-    assert_eq!(snapshot, json!({"coloniseTarget": "sysN", "phase": "COLONISE"}));
+    assert_eq!(
+        snapshot,
+        json!({"coloniseTarget": "sysN", "phase": "COLONISE"})
+    );
 
     let mut resumed = ScriptedSovereign::new(alpha());
     resumed.restore(&snapshot).unwrap();
@@ -255,7 +279,10 @@ fn a_whole_bot_round_trips_through_serde() {
     let mut bot = ScriptedSovereign::new(alpha())
         .with_min_minerals_to_build(75.0)
         .unwrap();
-    bot.set_plan(PlanMemory { colonise_target: Some(sys_neutral2()), phase: Phase::Fortify });
+    bot.set_plan(PlanMemory {
+        colonise_target: Some(sys_neutral2()),
+        phase: Phase::Fortify,
+    });
     let text = serde_json::to_string(&bot).unwrap();
     let back: ScriptedSovereign = serde_json::from_str(&text).unwrap();
     assert_eq!(back.faction_id(), &alpha());
@@ -286,12 +313,32 @@ fn a_malformed_snapshot_is_rejected_and_leaves_the_plan_alone() {
 
 #[test]
 fn bot_thresholds_must_be_sane_numbers() {
-    assert!(ScriptedSovereign::new(alpha()).with_min_minerals_to_build(-1.0).is_err());
-    assert!(ScriptedSovereign::new(alpha()).with_min_minerals_to_build(f64::NAN).is_err());
-    assert!(ScriptedSovereign::new(alpha()).with_pressure_floors(-0.1, 1.0).is_err());
-    assert!(ScriptedSovereign::new(alpha()).with_ship_economy(10.0, "  ").is_err());
+    assert!(
+        ScriptedSovereign::new(alpha())
+            .with_min_minerals_to_build(-1.0)
+            .is_err()
+    );
+    assert!(
+        ScriptedSovereign::new(alpha())
+            .with_min_minerals_to_build(f64::NAN)
+            .is_err()
+    );
+    assert!(
+        ScriptedSovereign::new(alpha())
+            .with_pressure_floors(-0.1, 1.0)
+            .is_err()
+    );
+    assert!(
+        ScriptedSovereign::new(alpha())
+            .with_ship_economy(10.0, "  ")
+            .is_err()
+    );
     assert!(AggressiveScriptedSovereign::with_thresholds(alpha(), -1.0, 1.0).is_err());
-    assert!(ScriptedSovereign::new(alpha()).with_ship_economy(10.0, "hauler").is_ok());
+    assert!(
+        ScriptedSovereign::new(alpha())
+            .with_ship_economy(10.0, "hauler")
+            .is_ok()
+    );
 }
 
 // --------------------------------------------- AggressiveScriptedSovereign
@@ -321,7 +368,13 @@ fn war_chest() -> ResourceBundle {
 }
 
 fn combat_fleet(id: FleetId, owner: FactionId, at: SystemId, spec: &str, count: i32) -> Fleet {
-    Fleet::stationed(id, owner, at, FleetStance::Aggressive, vec![Ship::new(spec, count)])
+    Fleet::stationed(
+        id,
+        owner,
+        at,
+        FleetStance::Aggressive,
+        vec![Ship::new(spec, count)],
+    )
 }
 
 fn at_tick_zero(mut state: GameState) -> GameState {
@@ -335,7 +388,11 @@ fn war_scenario() -> GameState {
         vec![faction(alpha(), war_chest()), faction(enemy(), war_chest())],
         vec![
             owned_system(alpha_home(), alpha(), vec![empty_planet(alpha_planet(), 3)]),
-            owned_system(enemy_sys(), enemy(), vec![empty_planet(pid("planetEnemy"), 2)]),
+            owned_system(
+                enemy_sys(),
+                enemy(),
+                vec![empty_planet(pid("planetEnemy"), 2)],
+            ),
         ],
         vec![
             combat_fleet(alpha_fleet(), alpha(), alpha_home(), "corvette", 8),
@@ -353,23 +410,34 @@ fn aggressive(state: &GameState) -> AgentResponse {
 }
 
 fn attack(response: &AgentResponse) -> Option<&Action> {
-    response.actions.iter().find(|a| matches!(a, Action::Attack { .. }))
+    response
+        .actions
+        .iter()
+        .find(|a| matches!(a, Action::Attack { .. }))
 }
 
 fn declare_war(response: &AgentResponse) -> Option<&Action> {
-    response.actions.iter().find(|a| matches!(a, Action::DeclareWar { .. }))
+    response
+        .actions
+        .iter()
+        .find(|a| matches!(a, Action::DeclareWar { .. }))
 }
 
 #[test]
 fn escalation_ladder_declares_war_and_attacks_a_revealed_rival() {
     let response = aggressive(&war_scenario());
     assert!(response.messages.is_empty(), "silent in negotiation");
-    assert_eq!(declare_war(&response), Some(&Action::DeclareWar { target: enemy() }));
+    assert_eq!(
+        declare_war(&response),
+        Some(&Action::DeclareWar { target: enemy() })
+    );
     assert_eq!(
         attack(&response),
         Some(&Action::Attack {
             fleet: alpha_fleet(),
-            target: AttackTarget::System { system: enemy_sys() },
+            target: AttackTarget::System {
+                system: enemy_sys()
+            },
         })
     );
 }
@@ -409,11 +477,18 @@ fn an_active_non_aggression_treaty_suppresses_war_and_attack() {
 
 #[test]
 fn validity_of_each_ladder_action_depends_only_on_the_war_state() {
-    for state in [war_scenario(), war_scenario().with_war(alpha(), enemy(), 0).unwrap()] {
+    for state in [
+        war_scenario(),
+        war_scenario().with_war(alpha(), enemy(), 0).unwrap(),
+    ] {
         let at_war = !state.wars.is_empty();
         for action in &aggressive(&state).actions {
             let expected = !matches!(action, Action::Attack { .. }) || at_war;
-            assert_eq!(is_valid(&state, &alpha(), action), expected, "{action:?} at_war={at_war}");
+            assert_eq!(
+                is_valid(&state, &alpha(), action),
+                expected,
+                "{action:?} at_war={at_war}"
+            );
         }
     }
 }
@@ -428,7 +503,11 @@ fn the_aggressive_bot_is_deterministic() {
 fn holds_when_there_is_no_rival_and_nothing_to_build() {
     let state = at_tick_zero(state(
         vec![faction(alpha(), poor())],
-        vec![owned_system(alpha_home(), alpha(), vec![full_planet(alpha_planet())])],
+        vec![owned_system(
+            alpha_home(),
+            alpha(),
+            vec![full_planet(alpha_planet())],
+        )],
         vec![],
     ));
     let view = WorldViewBuilder::build(&state, &SystemAdjacency::none(), &alpha(), &[]).unwrap();
@@ -443,7 +522,12 @@ fn a_rich_bot_with_a_shipyard_builds_a_warship() {
         Biome::Terran,
         2,
         100,
-        vec![Building::new(0, BuildingType::Shipyard, BuildingStatus::Active, 0)],
+        vec![Building::new(
+            0,
+            BuildingType::Shipyard,
+            BuildingStatus::Active,
+            0,
+        )],
     );
     let state = at_tick_zero(state(
         vec![faction(alpha(), war_chest())],
@@ -467,7 +551,10 @@ fn run_hand_rolled_match() -> GameState {
     let profile = profile();
     let network = LaneNetwork::empty();
     let mut state = rich_two_faction_state();
-    let mut bots = [ScriptedSovereign::new(alpha()), ScriptedSovereign::new(beta())];
+    let mut bots = [
+        ScriptedSovereign::new(alpha()),
+        ScriptedSovereign::new(beta()),
+    ];
     for _ in 0..TICKS {
         let mut submitted = Vec::new();
         for bot in &mut bots {

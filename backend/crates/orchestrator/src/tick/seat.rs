@@ -47,8 +47,11 @@ pub trait Seat: Send {
     fn faction_id(&self) -> &FactionId;
 
     /// Decides for one phase.
-    async fn decide(&mut self, ctx: &TickContext, call: PhaseCall)
-    -> Result<SeatDecision, SeatError>;
+    async fn decide(
+        &mut self,
+        ctx: &TickContext,
+        call: PhaseCall,
+    ) -> Result<SeatDecision, SeatError>;
 
     /// The seat's memory between ticks as JSON (`null` if it has none).
     fn snapshot(&self) -> serde_json::Value {

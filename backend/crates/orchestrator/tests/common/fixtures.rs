@@ -220,7 +220,11 @@ pub fn rich_two_faction_state() -> GameState {
 pub fn idle_state() -> GameState {
     alone(
         rich(),
-        vec![owned_system(sys_a(), alpha(), vec![full_planet(planet_a())])],
+        vec![owned_system(
+            sys_a(),
+            alpha(),
+            vec![full_planet(planet_a())],
+        )],
         vec![],
     )
 }
@@ -276,15 +280,27 @@ pub fn neutral_taken_by_rival_state() -> GameState {
 }
 
 pub fn energy_starved_build_state() -> GameState {
-    alone(bundle(0.0, 100.0, 1000.0, 0.0, 0.0), vec![alpha_home()], vec![])
+    alone(
+        bundle(0.0, 100.0, 1000.0, 0.0, 0.0),
+        vec![alpha_home()],
+        vec![],
+    )
 }
 
 pub fn food_starved_build_state() -> GameState {
-    alone(bundle(1000.0, 100.0, 0.0, 0.0, 0.0), vec![alpha_home()], vec![])
+    alone(
+        bundle(1000.0, 100.0, 0.0, 0.0, 0.0),
+        vec![alpha_home()],
+        vec![],
+    )
 }
 
 pub fn comfortable_build_state() -> GameState {
-    alone(bundle(1000.0, 100.0, 1000.0, 0.0, 0.0), vec![alpha_home()], vec![])
+    alone(
+        bundle(1000.0, 100.0, 1000.0, 0.0, 0.0),
+        vec![alpha_home()],
+        vec![],
+    )
 }
 
 const fn mineral_rich() -> ResourceBundle {
@@ -309,7 +325,10 @@ pub fn mineral_rich_with_shipyard_and_neutral_state() -> GameState {
 pub fn shipyard_with_fleet_parked_at_colonisable_neutral() -> GameState {
     alone(
         mineral_rich(),
-        vec![shipyard_system(sys_a(), alpha(), planet_a()), two_planet_neutral()],
+        vec![
+            shipyard_system(sys_a(), alpha(), planet_a()),
+            two_planet_neutral(),
+        ],
         vec![fleet_at(fleet_a(), alpha(), sys_neutral())],
     )
 }
@@ -337,7 +356,13 @@ fn fog_faction(id: FactionId, all: f64, reputation: f64) -> Faction {
     faction(id, bundle(all, all, all, all, all)).with_reputation(reputation)
 }
 
-fn treaty(id: TreatyId, kind: TreatyType, a: FactionId, b: FactionId, status: TreatyStatus) -> Treaty {
+fn treaty(
+    id: TreatyId,
+    kind: TreatyType,
+    a: FactionId,
+    b: FactionId,
+    status: TreatyStatus,
+) -> Treaty {
     Treaty {
         id,
         treaty_type: kind,
@@ -381,7 +406,12 @@ pub fn fog_scenario() -> GameState {
         Biome::Terran,
         4,
         9999,
-        vec![Building::new(0, BuildingType::Shipyard, BuildingStatus::Active, 0)],
+        vec![Building::new(
+            0,
+            BuildingType::Shipyard,
+            BuildingStatus::Active,
+            0,
+        )],
     );
     state(
         vec![
@@ -391,7 +421,13 @@ pub fn fog_scenario() -> GameState {
         ],
         vec![
             owned_system(sys_own(), alpha(), vec![empty_planet(pid("planetOwn"), 3)]),
-            system(sys_ally(), (2, 2), Some(gamma()), vec![empty_planet(pid("planetAlly"), 2)], 50),
+            system(
+                sys_ally(),
+                (2, 2),
+                Some(gamma()),
+                vec![empty_planet(pid("planetAlly"), 2)],
+                50,
+            ),
             system(
                 sys_adj_enemy(),
                 (2, 2),
@@ -399,12 +435,24 @@ pub fn fog_scenario() -> GameState {
                 vec![empty_planet(pid("planetAdj"), 2)],
                 70,
             ),
-            system(sys_hidden_enemy(), (2, 2), Some(enemy()), vec![secret_planet], 12345),
+            system(
+                sys_hidden_enemy(),
+                (2, 2),
+                Some(enemy()),
+                vec![secret_planet],
+                12345,
+            ),
         ],
         vec![
             fleet_of(fleet_own(), alpha(), sys_own(), "cruiser", 3),
             fleet_of(fleet_enemy_adj(), enemy(), sys_adj_enemy(), "cruiser", 9),
-            fleet_of(fleet_enemy_hidden(), enemy(), sys_hidden_enemy(), "cruiser", 50),
+            fleet_of(
+                fleet_enemy_hidden(),
+                enemy(),
+                sys_hidden_enemy(),
+                "cruiser",
+                50,
+            ),
         ],
     )
     .with_treaty(treaty(

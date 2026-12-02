@@ -94,7 +94,10 @@ pub fn metrics_handle() -> PrometheusHandle {
 }
 
 /// Periodic recorder maintenance (histogram draining); runs until `shutdown`.
-pub fn spawn_metrics_upkeep(handle: PrometheusHandle, shutdown: CancellationToken) -> tokio::task::JoinHandle<()> {
+pub fn spawn_metrics_upkeep(
+    handle: PrometheusHandle,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         loop {
@@ -151,8 +154,15 @@ pub(crate) async fn track_http(request: Request, next: Next) -> Response {
     if let Some(ProblemMarker(problem)) = response.extensions_mut().remove::<ProblemMarker>()
         && problem.instance.is_none()
     {
-        response = problem.with_instance(path).into_response();
-        response.extensions_mut().remove::<ProblemMarker>();
+        // Re-render the body with `instance`; keep every header inner layers added.
+        let mut stamped = problem.with_instance(path).into_response();
+        stamped.extensions_mut().remove::<ProblemMarker>();
+        for (name, value) in response.headers() {
+            if name != header::CONTENT_LENGTH && name != header::CONTENT_TYPE {
+                stamped.headers_mut().insert(name.clone(), value.clone());
+            }
+        }
+        response = stamped;
     }
 
     let status = response.status().as_u16().to_string();

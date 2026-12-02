@@ -247,7 +247,7 @@ mod tests {
     #[test]
     fn captured_watts_match_reference_values_exactly() {
         let techs = ["planetaryUnification", "stellarMastery"];
-        let cases = [
+        let cases: [(BuildingType, f64, f64, i32); 3] = [
             (BuildingType::DysonSwarm, 1.500_000_000_023_519_9e26, 2.017_609_125_906_249, 2),
             (BuildingType::BlackHoleTap, 2.0e36, 3.030_102_999_566_398, 3),
             (BuildingType::SolarArray, 3.023_999_999_999_999_5e15, 0.948_058_178_682_916_8, 0),

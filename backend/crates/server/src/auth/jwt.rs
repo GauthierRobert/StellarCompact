@@ -75,7 +75,12 @@ impl fmt::Debug for JwtService {
 impl JwtService {
     /// Builds the service. `secret` strength is enforced by `Settings::validate`.
     #[must_use]
-    pub fn new(secret: &Secret, issuer: impl Into<String>, ttl: Duration, clock: Arc<dyn Clock>) -> Self {
+    pub fn new(
+        secret: &Secret,
+        issuer: impl Into<String>,
+        ttl: Duration,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         let issuer = issuer.into();
         let mut validation = Validation::new(Algorithm::HS256);
         // Expiry is checked against the injected clock below, not the process clock.
@@ -149,7 +154,12 @@ mod tests {
     const NOW: u64 = 1_800_000_000;
 
     fn service(secret: &str, issuer: &str, clock: Arc<ManualClock>) -> JwtService {
-        JwtService::new(&Secret::new(secret), issuer, Duration::from_secs(3600), clock)
+        JwtService::new(
+            &Secret::new(secret),
+            issuer,
+            Duration::from_secs(3600),
+            clock,
+        )
     }
 
     #[test]
@@ -190,7 +200,11 @@ mod tests {
         let jwt = service(SECRET, "iss-a", clock.clone());
         let token = jwt.mint("alice").unwrap().token;
 
-        let other_key = service("another-secret-another-secret-9876543210", "iss-a", clock.clone());
+        let other_key = service(
+            "another-secret-another-secret-9876543210",
+            "iss-a",
+            clock.clone(),
+        );
         assert_eq!(other_key.verify(&token), Err(JwtError::Invalid));
 
         let other_issuer = service(SECRET, "iss-b", clock);

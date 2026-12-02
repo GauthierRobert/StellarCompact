@@ -5,6 +5,7 @@
 //! machine-readable [`RejectionReason`] and a human-readable message, which the
 //! orchestrator feeds back to the agent for its single retry.
 
+/// The action validator (rule checks against the current state).
 pub mod validator;
 
 use serde::Serialize;

@@ -180,12 +180,20 @@ struct Session {
 }
 
 /// Runs one session to completion. Always returns; never panics on peer input.
-pub(crate) async fn run(socket: WebSocket, registration: HubSession, info: SessionInfo, deps: SessionDeps) {
+pub(crate) async fn run(
+    socket: WebSocket,
+    registration: HubSession,
+    info: SessionInfo,
+    deps: SessionDeps,
+) {
     let limits = Limits {
         max_frame_bytes: deps.settings.max_frame_bytes,
         ..Limits::default()
     };
-    let bucket = TokenBucket::new(deps.settings.inbound_frames_per_second, deps.settings.inbound_burst);
+    let bucket = TokenBucket::new(
+        deps.settings.inbound_frames_per_second,
+        deps.settings.inbound_burst,
+    );
     let mut session = Session {
         socket,
         kick: registration.kick_token(),
@@ -316,7 +324,9 @@ impl Session {
         match (self.connected, frame.command) {
             (false, Command::Connect | Command::Stomp) => self.on_connect(&frame).await,
             (false, _) => Err(End::Protocol("the first frame must be CONNECT".to_owned())),
-            (true, Command::Connect | Command::Stomp) => Err(End::Protocol("already connected".to_owned())),
+            (true, Command::Connect | Command::Stomp) => {
+                Err(End::Protocol("already connected".to_owned()))
+            }
             (true, Command::Subscribe) => self.on_subscribe(&frame).await,
             (true, Command::Unsubscribe) => self.on_unsubscribe(&frame).await,
             (true, Command::Send) => self.on_send(frame).await,
@@ -327,22 +337,27 @@ impl Session {
                 Err(End::Disconnect)
             }
             (true, Command::Connected | Command::Message | Command::Receipt | Command::Error) => {
-                Err(End::Protocol(format!("unexpected {} frame from client", frame.command)))
+                Err(End::Protocol(format!(
+                    "unexpected {} frame from client",
+                    frame.command
+                )))
             }
         }
     }
 
     async fn on_connect(&mut self, frame: &Frame) -> Result<(), End> {
         let Some(version) = negotiate_version(frame.get("accept-version")) else {
-            return Err(End::Protocol("unsupported protocol version; supported: 1.0,1.1,1.2".to_owned()));
+            return Err(End::Protocol(
+                "unsupported protocol version; supported: 1.0,1.1,1.2".to_owned(),
+            ));
         };
         let (client_can_send, client_wants) = match frame.get("heart-beat") {
-            Some(value) => {
-                parse_heartbeat(value).ok_or_else(|| End::Protocol("malformed heart-beat header".to_owned()))?
-            }
+            Some(value) => parse_heartbeat(value)
+                .ok_or_else(|| End::Protocol("malformed heart-beat header".to_owned()))?,
             None => (0, 0),
         };
-        let server_ms = u64::try_from(self.deps.settings.heartbeat.as_millis()).unwrap_or(MAX_HEARTBEAT_MS);
+        let server_ms =
+            u64::try_from(self.deps.settings.heartbeat.as_millis()).unwrap_or(MAX_HEARTBEAT_MS);
         let send_interval = negotiate_interval(server_ms, client_wants);
         self.client_heartbeat = negotiate_interval(client_can_send, server_ms);
 
@@ -369,13 +384,25 @@ impl Session {
 
     async fn on_subscribe(&mut self, frame: &Frame) -> Result<(), End> {
         let (Some(id), Some(destination)) = (frame.get("id"), frame.get("destination")) else {
-            return Err(End::Protocol("SUBSCRIBE requires id and destination headers".to_owned()));
+            return Err(End::Protocol(
+                "SUBSCRIBE requires id and destination headers".to_owned(),
+            ));
         };
-        if id.is_empty() || id.len() > MAX_SUBSCRIPTION_ID_BYTES || destination.len() > MAX_DESTINATION_BYTES {
-            return Err(End::Protocol("SUBSCRIBE id or destination too long".to_owned()));
+        if id.is_empty()
+            || id.len() > MAX_SUBSCRIPTION_ID_BYTES
+            || destination.len() > MAX_DESTINATION_BYTES
+        {
+            return Err(End::Protocol(
+                "SUBSCRIBE id or destination too long".to_owned(),
+            ));
         }
         // Default deny: nothing is routed unless the authorizer says so.
-        let denial = match self.deps.authorizer.authorize(&self.info, destination).await {
+        let denial = match self
+            .deps
+            .authorizer
+            .authorize(&self.info, destination)
+            .await
+        {
             Decision::Allow => match self.registration.subscribe(id, destination) {
                 Ok(()) => None,
                 Err(SubscribeError::LimitReached) => {
@@ -384,7 +411,9 @@ impl Session {
                 Err(SubscribeError::DuplicateId) => {
                     return Err(End::Protocol("duplicate subscription id".to_owned()));
                 }
-                Err(SubscribeError::NoPrincipal) => Some("user destinations require an authenticated session"),
+                Err(SubscribeError::NoPrincipal) => {
+                    Some("user destinations require an authenticated session")
+                }
             },
             Decision::Deny(reason) => Some(reason),
         };
@@ -404,7 +433,9 @@ impl Session {
 
     async fn on_unsubscribe(&mut self, frame: &Frame) -> Result<(), End> {
         let Some(id) = frame.get("id") else {
-            return Err(End::Protocol("UNSUBSCRIBE requires an id header".to_owned()));
+            return Err(End::Protocol(
+                "UNSUBSCRIBE requires an id header".to_owned(),
+            ));
         };
         // An unknown id is not an error: the SUBSCRIBE may have been denied (silently).
         self.registration.unsubscribe(id);
@@ -413,7 +444,9 @@ impl Session {
 
     async fn on_send(&mut self, frame: Frame) -> Result<(), End> {
         let Some(destination) = frame.get("destination") else {
-            return Err(End::Protocol("SEND requires a destination header".to_owned()));
+            return Err(End::Protocol(
+                "SEND requires a destination header".to_owned(),
+            ));
         };
         if destination.len() > MAX_DESTINATION_BYTES {
             return Err(End::Protocol("SEND destination too long".to_owned()));
@@ -424,7 +457,9 @@ impl Session {
             .is_some_and(|rest| rest.starts_with('/'));
         if !is_app {
             tracing::warn!(destination, "DENY send to non-application destination");
-            return self.soft_reject(&frame, "destination is not writable").await;
+            return self
+                .soft_reject(&frame, "destination is not writable")
+                .await;
         }
         let outcome = self
             .deps
@@ -474,10 +509,21 @@ impl Session {
             End::PeerGone | End::WriteTimeout => None,
             End::Protocol(message) => Some((Some(message.clone()), close_code::PROTOCOL)),
             End::Policy(message) => Some((Some((*message).to_owned()), close_code::POLICY)),
-            End::ConnectTimeout => Some((Some("CONNECT not received in time".to_owned()), close_code::POLICY)),
-            End::HeartbeatTimeout => Some((Some("heart-beat timeout".to_owned()), close_code::POLICY)),
-            End::Shutdown => Some((Some("server shutting down".to_owned()), close_code::GOING_AWAY)),
-            End::Kicked => Some((Some("slow consumer".to_owned()), close_code::TRY_AGAIN_LATER)),
+            End::ConnectTimeout => Some((
+                Some("CONNECT not received in time".to_owned()),
+                close_code::POLICY,
+            )),
+            End::HeartbeatTimeout => {
+                Some((Some("heart-beat timeout".to_owned()), close_code::POLICY))
+            }
+            End::Shutdown => Some((
+                Some("server shutting down".to_owned()),
+                close_code::GOING_AWAY,
+            )),
+            End::Kicked => Some((
+                Some("slow consumer".to_owned()),
+                close_code::TRY_AGAIN_LATER,
+            )),
         };
         if let Some((error, code)) = farewell {
             let socket = &mut self.socket;
@@ -505,7 +551,9 @@ impl Session {
             End::Disconnect | End::PeerGone | End::Shutdown => {
                 tracing::debug!(reason = end.label(), "live-stream session closed");
             }
-            other => tracing::info!(reason = other.label(), detail = ?other, "live-stream session closed"),
+            other => {
+                tracing::info!(reason = other.label(), detail = ?other, "live-stream session closed")
+            }
         }
         self.deps.app_messages.on_disconnect(&self.info);
         // Dropping `registration` removes every route to this session.
@@ -527,8 +575,14 @@ mod tests {
 
     #[test]
     fn heartbeat_negotiation_follows_the_spec() {
-        assert_eq!(negotiate_interval(10_000, 5_000), Some(Duration::from_secs(10)));
-        assert_eq!(negotiate_interval(1_000, 5_000), Some(Duration::from_secs(5)));
+        assert_eq!(
+            negotiate_interval(10_000, 5_000),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            negotiate_interval(1_000, 5_000),
+            Some(Duration::from_secs(5))
+        );
         assert_eq!(negotiate_interval(0, 5_000), None);
         assert_eq!(negotiate_interval(5_000, 0), None);
         assert_eq!(

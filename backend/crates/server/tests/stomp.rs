@@ -36,7 +36,9 @@ fn json(text: &str) -> Bytes {
 #[tokio::test]
 async fn connect_negotiates_subprotocol_version_and_heartbeat() {
     let server = TestServer::start().await;
-    let mut client = StompClient::open(&server.ws_url("gameId=game-A")).await.unwrap();
+    let mut client = StompClient::open(&server.ws_url("gameId=game-A"))
+        .await
+        .unwrap();
     assert_eq!(client.subprotocol.as_deref(), Some("v12.stomp"));
 
     let connected = client.stomp_connect("0,0").await;
@@ -46,15 +48,21 @@ async fn connect_negotiates_subprotocol_version_and_heartbeat() {
     assert!(connected.get("session").is_some());
     assert_eq!(connected.get("user-name"), None, "anonymous spectator");
 
-    server.eventually("one session", |s| s.hub.stats().sessions == 1).await;
+    server
+        .eventually("one session", |s| s.hub.stats().sessions == 1)
+        .await;
     drop(client);
-    server.eventually("session gone", |s| s.hub.stats().sessions == 0).await;
+    server
+        .eventually("session gone", |s| s.hub.stats().sessions == 0)
+        .await;
 }
 
 #[tokio::test]
 async fn older_subprotocol_and_version_are_negotiated() {
     let server = TestServer::start().await;
-    let mut client = StompClient::open_with(&server.ws_url(""), "v11.stomp").await.unwrap();
+    let mut client = StompClient::open_with(&server.ws_url(""), "v11.stomp")
+        .await
+        .unwrap();
     assert_eq!(client.subprotocol.as_deref(), Some("v11.stomp"));
     client
         .send(&Frame::new(Command::Stomp).header("accept-version", "1.1"))
@@ -99,19 +107,22 @@ async fn no_heartbeats_when_the_client_opts_out() {
     let server = TestServer::start_with(|s| s.stomp.heartbeat = Duration::from_millis(30)).await;
     let mut client = StompClient::open(&server.ws_url("")).await.unwrap();
     client.stomp_connect("0,0").await;
-    assert!(client.next(QUIET).await.is_none(), "neither heart-beats nor a timeout");
+    assert!(
+        client.next(QUIET).await.is_none(),
+        "neither heart-beats nor a timeout"
+    );
 }
 
 #[tokio::test]
 async fn missed_client_heartbeats_close_the_session() {
-    let server = TestServer::start_with(|s| s.stomp.heartbeat = Duration::from_millis(100)).await;
+    let server = TestServer::start_with(|s| s.stomp.heartbeat = Duration::from_millis(300)).await;
     let mut client = StompClient::open(&server.ws_url("")).await.unwrap();
-    // The client promises a heart-beat every 100 ms, wants none back…
-    client.stomp_connect("100,0").await;
+    // The client promises a heart-beat every 300 ms, wants none back…
+    client.stomp_connect("300,0").await;
 
-    // …keeps its promise for a while: the session stays up well past the 2x deadline…
-    for _ in 0..6 {
-        tokio::time::sleep(Duration::from_millis(60)).await;
+    // …keeps its promise for a while: the session stays up well past the 2x (600 ms) deadline…
+    for _ in 0..9 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
         client.send_raw(b"\n".to_vec()).await;
     }
     client.sync().await;
@@ -124,16 +135,22 @@ async fn missed_client_heartbeats_close_the_session() {
     assert_eq!(frames[0].get("message"), Some("heart-beat timeout"));
     assert_eq!(code, Some(1008));
     assert!(started.elapsed() < Duration::from_secs(2));
-    server.eventually("session gone", |s| s.hub.stats().sessions == 0).await;
+    server
+        .eventually("session gone", |s| s.hub.stats().sessions == 0)
+        .await;
 }
 
 #[tokio::test]
 async fn client_must_connect_within_the_window() {
-    let server = TestServer::start_with(|s| s.stomp.connect_timeout = Duration::from_millis(100)).await;
+    let server =
+        TestServer::start_with(|s| s.stomp.connect_timeout = Duration::from_millis(100)).await;
     let mut client = StompClient::open(&server.ws_url("")).await.unwrap();
     let (frames, code) = client.drain_until_closed().await;
     assert_eq!(frames[0].command, Command::Error);
-    assert_eq!(frames[0].get("message"), Some("CONNECT not received in time"));
+    assert_eq!(
+        frames[0].get("message"),
+        Some("CONNECT not received in time")
+    );
     assert_eq!(code, Some(1008));
 }
 
@@ -169,11 +186,17 @@ async fn bad_token_is_rejected_at_the_upgrade_with_401() {
     other.auth.jwt_secret = Some(stellar_server::config::Secret::new(
         "a-completely-different-secret-0123456789abcdef",
     ));
-    let forged = AppState::new(other).unwrap().jwt.mint("alice").unwrap().token;
-    let error = StompClient::open(&server.ws_url(&format!("principal=alice&access_token={forged}")))
-        .await
-        .err()
-        .expect("upgrade refused");
+    let forged = AppState::new(other)
+        .unwrap()
+        .jwt
+        .mint("alice")
+        .unwrap()
+        .token;
+    let error =
+        StompClient::open(&server.ws_url(&format!("principal=alice&access_token={forged}")))
+            .await
+            .err()
+            .expect("upgrade refused");
     assert_eq!(handshake_status(&error), Some(401));
     assert_eq!(server.state.hub.stats().sessions, 0);
 }
@@ -182,15 +205,23 @@ async fn bad_token_is_rejected_at_the_upgrade_with_401() {
 async fn expired_token_is_rejected_at_the_upgrade() {
     let mut settings = test_settings();
     settings.auth.ttl = Duration::from_secs(60);
-    let clock = Arc::new(stellar_server::clock::ManualClock::at_unix_seconds(1_800_000_000));
-    let state = AppState::builder(settings).clock(clock.clone()).build().unwrap();
+    let clock = Arc::new(stellar_server::clock::ManualClock::at_unix_seconds(
+        1_800_000_000,
+    ));
+    let state = AppState::builder(settings)
+        .clock(clock.clone())
+        .build()
+        .unwrap();
     let server = TestServer::start_state(state).await;
     let token = server.token("alice");
 
     let mut ok = StompClient::open(&server.ws_url(&format!("access_token={token}")))
         .await
         .unwrap();
-    assert_eq!(ok.stomp_connect("0,0").await.get("user-name"), Some("alice"));
+    assert_eq!(
+        ok.stomp_connect("0,0").await.get("user-name"),
+        Some("alice")
+    );
 
     clock.advance(Duration::from_secs(61));
     let error = StompClient::open(&server.ws_url(&format!("access_token={token}")))
@@ -204,12 +235,18 @@ async fn expired_token_is_rejected_at_the_upgrade() {
 async fn principal_comes_from_the_token_never_from_the_query() {
     let server = TestServer::start().await;
     let token = server.token("alice");
-    let mut client = StompClient::open(&server.ws_url(&format!("principal=mallory&access_token={token}")))
+    let mut client =
+        StompClient::open(&server.ws_url(&format!("principal=mallory&access_token={token}")))
+            .await
+            .unwrap();
+    assert_eq!(
+        client.stomp_connect("0,0").await.get("user-name"),
+        Some("alice")
+    );
+
+    let mut forged = StompClient::open(&server.ws_url("principal=alice"))
         .await
         .unwrap();
-    assert_eq!(client.stomp_connect("0,0").await.get("user-name"), Some("alice"));
-
-    let mut forged = StompClient::open(&server.ws_url("principal=alice")).await.unwrap();
     assert_eq!(
         forged.stomp_connect("0,0").await.get("user-name"),
         None,
@@ -232,10 +269,15 @@ async fn session_capacity_is_enforced_at_the_upgrade() {
     let server = TestServer::start_with(|s| s.stomp.max_sessions = 2).await;
     let _a = StompClient::connect(&server.ws_url("")).await;
     let b = StompClient::connect(&server.ws_url("")).await;
-    let error = StompClient::open(&server.ws_url("")).await.err().expect("refused");
+    let error = StompClient::open(&server.ws_url(""))
+        .await
+        .err()
+        .expect("refused");
     assert_eq!(handshake_status(&error), Some(503));
     drop(b);
-    server.eventually("slot freed", |s| s.hub.stats().sessions == 1).await;
+    server
+        .eventually("slot freed", |s| s.hub.stats().sessions == 1)
+        .await;
     let _c = StompClient::connect(&server.ws_url("")).await;
 }
 
@@ -298,10 +340,11 @@ async fn messages_keep_their_order() {
     let mut client = StompClient::connect(&server.ws_url("")).await;
     client.subscribe_ok("e", &events).await;
     for i in 0..100 {
-        let outcome = server
-            .state
-            .hub
-            .publish_with(&events, json(&format!(r#"{{"tick":{i}}}"#)), Delivery::Reliable);
+        let outcome = server.state.hub.publish_with(
+            &events,
+            json(&format!(r#"{{"tick":{i}}}"#)),
+            Delivery::Reliable,
+        );
         assert_eq!(outcome.delivered, 1);
     }
     for i in 0..100 {
@@ -333,19 +376,31 @@ async fn unknown_destinations_are_denied_by_default() {
 #[tokio::test]
 async fn owner_view_reaches_only_the_verified_owner() {
     let server = TestServer::start().await;
-    server.state.ownership.bind("alice", GAME, "faction-1").unwrap();
-    server.state.ownership.bind("bob", GAME, "faction-2").unwrap();
+    server
+        .state
+        .ownership
+        .bind("alice", GAME, "faction-1")
+        .unwrap();
+    server
+        .state
+        .ownership
+        .bind("bob", GAME, "faction-2")
+        .unwrap();
     let view = topics::faction_view_subscription("faction-1");
     let events = topics::events(GAME);
     let alice_token = server.token("alice");
     let bob_token = server.token("bob");
 
     // The owner, in the right game.
-    let mut alice = StompClient::connect(&server.ws_url(&format!("gameId={GAME}&access_token={alice_token}"))).await;
+    let mut alice =
+        StompClient::connect(&server.ws_url(&format!("gameId={GAME}&access_token={alice_token}")))
+            .await;
     alice.subscribe_ok("view", &view).await;
 
     // A different authenticated player in the same game.
-    let mut bob = StompClient::connect(&server.ws_url(&format!("gameId={GAME}&access_token={bob_token}"))).await;
+    let mut bob =
+        StompClient::connect(&server.ws_url(&format!("gameId={GAME}&access_token={bob_token}")))
+            .await;
     bob.subscribe_denied("view", &view).await;
 
     // An anonymous spectator.
@@ -353,13 +408,17 @@ async fn owner_view_reaches_only_the_verified_owner() {
     anonymous.subscribe_denied("view", &view).await;
 
     // An anonymous session claiming to be alice through the legacy query parameter.
-    let mut forged = StompClient::connect(&server.ws_url(&format!("principal=alice&gameId={GAME}"))).await;
+    let mut forged =
+        StompClient::connect(&server.ws_url(&format!("principal=alice&gameId={GAME}"))).await;
     forged.subscribe_denied("view", &view).await;
 
     // Alice herself, but with a session pinned to another game (or to none).
-    let mut cross_game = StompClient::connect(&server.ws_url(&format!("gameId=game-B&access_token={alice_token}"))).await;
+    let mut cross_game =
+        StompClient::connect(&server.ws_url(&format!("gameId=game-B&access_token={alice_token}")))
+            .await;
     cross_game.subscribe_denied("view", &view).await;
-    let mut no_game = StompClient::connect(&server.ws_url(&format!("access_token={alice_token}"))).await;
+    let mut no_game =
+        StompClient::connect(&server.ws_url(&format!("access_token={alice_token}"))).await;
     no_game.subscribe_denied("view", &view).await;
 
     // A faction nobody owns.
@@ -368,11 +427,20 @@ async fn owner_view_reaches_only_the_verified_owner() {
         .await;
 
     // Everyone may still watch the public record.
-    let mut others = [&mut bob, &mut anonymous, &mut forged, &mut cross_game, &mut no_game];
+    let mut others = [
+        &mut bob,
+        &mut anonymous,
+        &mut forged,
+        &mut cross_game,
+        &mut no_game,
+    ];
     for client in &mut others {
         client.subscribe_ok("events", &events).await;
     }
-    assert_eq!(server.state.hub.stats().subscriptions, 1 + others.len() as u64);
+    assert_eq!(
+        server.state.hub.stats().subscriptions,
+        1 + others.len() as u64
+    );
 
     // Publish alice's private view: exactly one delivery, to alice.
     let secret = r#"{"factionId":"faction-1","treasury":1234}"#;
@@ -392,7 +460,14 @@ async fn owner_view_reaches_only_the_verified_owner() {
     assert_eq!(server.state.hub.publish(&view, json("{}")).delivered, 0);
 
     // A public event then proves the others are alive and received *only* that.
-    assert_eq!(server.state.hub.publish(&events, json(r#"{"type":"WarDeclared"}"#)).delivered, others.len());
+    assert_eq!(
+        server
+            .state
+            .hub
+            .publish(&events, json(r#"{"type":"WarDeclared"}"#))
+            .delivered,
+        others.len()
+    );
     for client in &mut others {
         let message = client.expect_frame().await;
         assert_eq!(message.get("destination"), Some(events.as_str()));
@@ -405,14 +480,18 @@ async fn owner_view_reaches_only_the_verified_owner() {
 #[tokio::test]
 async fn denied_subscribe_without_receipt_is_dropped_silently() {
     let server = TestServer::start().await;
-    server.state.ownership.bind("alice", GAME, "faction-1").unwrap();
+    server
+        .state
+        .ownership
+        .bind("alice", GAME, "faction-1")
+        .unwrap();
     let token = server.token("bob");
-    let mut bob = StompClient::connect(&server.ws_url(&format!("gameId={GAME}&access_token={token}"))).await;
-    bob.send(
-        &Frame::new(Command::Subscribe)
-            .header("id", "view")
-            .header("destination", topics::faction_view_subscription("faction-1")),
-    )
+    let mut bob =
+        StompClient::connect(&server.ws_url(&format!("gameId={GAME}&access_token={token}"))).await;
+    bob.send(&Frame::new(Command::Subscribe).header("id", "view").header(
+        "destination",
+        topics::faction_view_subscription("faction-1"),
+    ))
     .await;
     // No ERROR, no close: the next round-trip is answered normally…
     bob.sync().await;
@@ -431,14 +510,20 @@ async fn denied_subscribe_without_receipt_is_dropped_silently() {
 async fn ownership_is_checked_at_subscribe_time_and_scoped_per_game() {
     let server = TestServer::start().await;
     // alice owns faction-1 in game-B only.
-    server.state.ownership.bind("alice", "game-B", "faction-1").unwrap();
+    server
+        .state
+        .ownership
+        .bind("alice", "game-B", "faction-1")
+        .unwrap();
     let token = server.token("alice");
     let view = topics::faction_view_subscription("faction-1");
 
-    let mut in_a = StompClient::connect(&server.ws_url(&format!("gameId={GAME}&access_token={token}"))).await;
+    let mut in_a =
+        StompClient::connect(&server.ws_url(&format!("gameId={GAME}&access_token={token}"))).await;
     in_a.subscribe_denied("view", &view).await;
 
-    let mut in_b = StompClient::connect(&server.ws_url(&format!("gameId=game-B&access_token={token}"))).await;
+    let mut in_b =
+        StompClient::connect(&server.ws_url(&format!("gameId=game-B&access_token={token}"))).await;
     in_b.subscribe_ok("view", &view).await;
 
     // Both of alice's sessions share the principal, but only the admitted one has a route.
@@ -494,7 +579,9 @@ async fn garbage_and_malformed_frames_are_a_protocol_error() {
         client.send_raw(payload.to_vec()).await;
         expect_error_and_close(&mut client, 1002).await;
     }
-    server.eventually("sessions gone", |s| s.hub.stats().sessions == 0).await;
+    server
+        .eventually("sessions gone", |s| s.hub.stats().sessions == 0)
+        .await;
 }
 
 #[tokio::test]
@@ -533,7 +620,9 @@ async fn subscription_cap_is_enforced() {
         .await;
     let error = expect_error_and_close(&mut client, 1008).await;
     assert_eq!(error.get("message"), Some("subscription limit reached"));
-    server.eventually("routes released", |s| s.hub.stats().subscriptions == 0).await;
+    server
+        .eventually("routes released", |s| s.hub.stats().subscriptions == 0)
+        .await;
 }
 
 #[tokio::test]
@@ -545,7 +634,9 @@ async fn inbound_rate_limit_is_enforced() {
     .await;
     let mut client = StompClient::connect(&server.ws_url("")).await;
     for _ in 0..20 {
-        client.send(&Frame::new(Command::Ack).header("id", "1")).await;
+        client
+            .send(&Frame::new(Command::Ack).header("id", "1"))
+            .await;
     }
     let error = expect_error_and_close(&mut client, 1008).await;
     assert_eq!(error.get("message"), Some("inbound rate limit exceeded"));
@@ -560,7 +651,9 @@ async fn oversized_inbound_frames_end_the_session() {
         .body(vec![b'x'; 8192]);
     client.send(&big).await;
     let (_frames, _code) = client.drain_until_closed().await;
-    server.eventually("session gone", |s| s.hub.stats().sessions == 0).await;
+    server
+        .eventually("session gone", |s| s.hub.stats().sessions == 0)
+        .await;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -575,7 +668,12 @@ struct RecordingHandler {
 
 #[async_trait]
 impl AppMessageHandler for RecordingHandler {
-    async fn handle(&self, session: &SessionInfo, destination: &str, body: Bytes) -> Result<(), AppMessageError> {
+    async fn handle(
+        &self,
+        session: &SessionInfo,
+        destination: &str,
+        body: Bytes,
+    ) -> Result<(), AppMessageError> {
         if body.is_empty() {
             return Err(AppMessageError("empty body".to_owned()));
         }
@@ -600,7 +698,8 @@ async fn send_frames_reach_the_app_handler_and_never_the_broker() {
         .unwrap();
     let server = TestServer::start_state(state).await;
     let token = server.token("alice");
-    let mut client = StompClient::connect(&server.ws_url(&format!("gameId={GAME}&access_token={token}"))).await;
+    let mut client =
+        StompClient::connect(&server.ws_url(&format!("gameId={GAME}&access_token={token}"))).await;
     let mut watcher = StompClient::connect(&server.ws_url("")).await;
     watcher.subscribe_ok("t", &topics::ticks(GAME)).await;
 
@@ -615,7 +714,10 @@ async fn send_frames_reach_the_app_handler_and_never_the_broker() {
         )
         .await;
     let receipt = client.expect_frame().await;
-    assert_eq!((receipt.command, receipt.get("receipt-id")), (Command::Receipt, Some("s1")));
+    assert_eq!(
+        (receipt.command, receipt.get("receipt-id")),
+        (Command::Receipt, Some("s1"))
+    );
     {
         let seen = handler.seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
@@ -634,7 +736,10 @@ async fn send_frames_reach_the_app_handler_and_never_the_broker() {
         )
         .await;
     let error = client.expect_frame().await;
-    assert_eq!((error.command, error.get("receipt-id")), (Command::Error, Some("s2")));
+    assert_eq!(
+        (error.command, error.get("receipt-id")),
+        (Command::Error, Some("s2"))
+    );
 
     // A client can never publish to a broker destination.
     client
@@ -646,7 +751,10 @@ async fn send_frames_reach_the_app_handler_and_never_the_broker() {
         )
         .await;
     let error = client.expect_frame().await;
-    assert_eq!((error.command, error.get("receipt-id")), (Command::Error, Some("s3")));
+    assert_eq!(
+        (error.command, error.get("receipt-id")),
+        (Command::Error, Some("s3"))
+    );
     assert_eq!(error.get("message"), Some("destination is not writable"));
     client.sync().await;
     watcher.expect_silence().await;
@@ -656,7 +764,10 @@ async fn send_frames_reach_the_app_handler_and_never_the_broker() {
     drop(watcher);
     let deadline = Instant::now() + WAIT;
     while handler.disconnected.load(Ordering::SeqCst) < 2 {
-        assert!(Instant::now() < deadline, "on_disconnect is called for every session");
+        assert!(
+            Instant::now() < deadline,
+            "on_disconnect is called for every session"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -692,7 +803,10 @@ async fn slow_consumer_is_dropped_then_kicked_without_blocking_the_publisher() {
         let outcome = server.state.hub.publish(&overlay, payload.clone());
         slowest_publish = slowest_publish.max(started.elapsed());
         published += 1;
-        assert!(outcome.delivered >= 1, "the healthy subscriber always gets its copy");
+        assert!(
+            outcome.delivered >= 1,
+            "the healthy subscriber always gets its copy"
+        );
         // Pace on the healthy reader so only the stalled one falls behind.
         let message = fast.expect_frame().await;
         assert_eq!(message.body.len(), payload.len());
@@ -700,7 +814,10 @@ async fn slow_consumer_is_dropped_then_kicked_without_blocking_the_publisher() {
 
     let stats = server.state.hub.stats();
     assert_eq!(stats.sessions_kicked, 1);
-    assert!(stats.messages_dropped >= 8, "messages were dropped before the kick: {stats:?}");
+    assert!(
+        stats.messages_dropped >= 8,
+        "messages were dropped before the kick: {stats:?}"
+    );
     assert!(
         slowest_publish < Duration::from_millis(250),
         "publish must never wait for a subscriber (slowest: {slowest_publish:?})"
@@ -712,7 +829,14 @@ async fn slow_consumer_is_dropped_then_kicked_without_blocking_the_publisher() {
             s.hub.stats().sessions == 1 && s.hub.subscriber_count(&topics::overlay(GAME)) == 1
         })
         .await;
-    assert_eq!(server.state.hub.publish(&overlay, json(r#"{"asOfTick":1}"#)).delivered, 1);
+    assert_eq!(
+        server
+            .state
+            .hub
+            .publish(&overlay, json(r#"{"asOfTick":1}"#))
+            .delivered,
+        1
+    );
     assert_eq!(&fast.expect_frame().await.body[..], br#"{"asOfTick":1}"#);
     drop(slow);
 }
@@ -733,12 +857,21 @@ async fn reliable_publish_disconnects_a_subscriber_that_would_miss_it() {
     let mut published = 0;
     while server.state.hub.stats().sessions_kicked == 0 {
         assert!(published < 5_000, "never kicked");
-        server.state.hub.publish_with(&events, payload.clone(), Delivery::Reliable);
+        server
+            .state
+            .hub
+            .publish_with(&events, payload.clone(), Delivery::Reliable);
         published += 1;
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    assert_eq!(server.state.hub.stats().messages_dropped, 1, "kicked on the very first miss");
-    server.eventually("session removed", |s| s.hub.stats().sessions == 0).await;
+    assert_eq!(
+        server.state.hub.stats().messages_dropped,
+        1,
+        "kicked on the very first miss"
+    );
+    server
+        .eventually("session removed", |s| s.hub.stats().sessions == 0)
+        .await;
     drop(slow);
 }
 
@@ -753,7 +886,10 @@ async fn graceful_shutdown_notifies_sessions_and_drains() {
 
     let started = Instant::now();
     server.shutdown().await.expect("clean shutdown");
-    assert!(started.elapsed() < Duration::from_secs(2), "drain does not wait for the grace period");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "drain does not wait for the grace period"
+    );
 
     for client in [&mut a, &mut b] {
         let (frames, code) = client.drain_until_closed().await;
@@ -763,6 +899,12 @@ async fn graceful_shutdown_notifies_sessions_and_drains() {
         assert_eq!(code, Some(1001));
     }
     let stats = hub.stats();
-    assert_eq!((stats.sessions, stats.subscriptions, stats.topics), (0, 0, 0));
-    assert!(tokio::net::TcpStream::connect(addr).await.is_err(), "the listener is closed");
+    assert_eq!(
+        (stats.sessions, stats.subscriptions, stats.topics),
+        (0, 0, 0)
+    );
+    assert!(
+        tokio::net::TcpStream::connect(addr).await.is_err(),
+        "the listener is closed"
+    );
 }

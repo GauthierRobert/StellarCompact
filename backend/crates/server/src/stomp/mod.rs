@@ -30,10 +30,7 @@ mod session;
 pub mod topics;
 
 use axum::{
-    extract::{
-        State, WebSocketUpgrade,
-        ws::rejection::WebSocketUpgradeRejection,
-    },
+    extract::{State, WebSocketUpgrade, ws::rejection::WebSocketUpgradeRejection},
     response::Response,
 };
 use http::HeaderMap;
@@ -44,14 +41,12 @@ pub use authz::{
     AppMessageError, AppMessageHandler, Decision, DefaultSubscriptionPolicy, NoopAppMessageHandler,
     SessionInfo, SubscriptionAuthorizer,
 };
-pub use hub::{Delivery, Hub, HubConfig, HubFull, HubSession, HubStats, KickReason, PublishOutcome, SubscribeError};
-
-use crate::{
-    app::AppState,
-    auth::bearer_token,
-    error::ApiError,
-    extract::ApiQuery,
+pub use hub::{
+    Delivery, Hub, HubConfig, HubFull, HubSession, HubStats, KickReason, PublishOutcome,
+    SubscribeError,
 };
+
+use crate::{app::AppState, auth::bearer_token, error::ApiError, extract::ApiQuery};
 
 /// WebSocket subprotocols accepted, in server preference order.
 pub const SUBPROTOCOLS: [&str; 3] = ["v12.stomp", "v11.stomp", "v10.stomp"];
@@ -74,7 +69,11 @@ pub(crate) async fn upgrade(
 ) -> Result<Response, ApiError> {
     // 1. Identity. A presented token that does not verify is fatal — never a silent downgrade
     //    to "anonymous", and never a fallback to an unverified name.
-    let query_token = query.access_token.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let query_token = query
+        .access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
     let token = match query_token {
         Some(token) => Some(token),
         None => bearer_token(&headers)?,
@@ -83,7 +82,8 @@ pub(crate) async fn upgrade(
         Some(token) => match state.jwt.verify(token) {
             Ok(claims) => Some(claims.sub),
             Err(error) => {
-                metrics::counter!("stomp_handshakes_rejected_total", "reason" => "bad_token").increment(1);
+                metrics::counter!("stomp_handshakes_rejected_total", "reason" => "bad_token")
+                    .increment(1);
                 tracing::warn!(%error, "rejecting live-stream handshake: token did not verify");
                 return Err(crate::auth::unauthorized_for(error));
             }
@@ -96,7 +96,9 @@ pub(crate) async fn upgrade(
     if let Some(game_id) = &game_id
         && !topics::is_valid_id(game_id)
     {
-        return Err(ApiError::bad_request("gameId must be 1-64 characters of [A-Za-z0-9_.-]"));
+        return Err(ApiError::bad_request(
+            "gameId must be 1-64 characters of [A-Za-z0-9_.-]",
+        ));
     }
 
     // 3. Transport.
@@ -133,5 +135,7 @@ pub(crate) async fn upgrade(
         .protocols(SUBPROTOCOLS)
         .max_message_size(max)
         .max_frame_size(max)
-        .on_upgrade(move |socket| tracker.track_future(session::run(socket, registration, info, deps).instrument(span))))
+        .on_upgrade(move |socket| {
+            tracker.track_future(session::run(socket, registration, info, deps).instrument(span))
+        }))
 }

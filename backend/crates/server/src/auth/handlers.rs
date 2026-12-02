@@ -74,7 +74,11 @@ async fn login(
         // Indistinguishable from a route that does not exist.
         return Err(ApiError::not_found("no such resource"));
     }
-    let username = request.username.as_deref().map(str::trim).unwrap_or_default();
+    let username = request
+        .username
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default();
     if !is_valid_username(username) {
         return Err(ApiError::bad_request(
             "username must match ^[A-Za-z0-9_.-]{1,32}$ (letters, digits, _ . -; 1-32 chars)",
@@ -91,7 +95,9 @@ async fn login(
     }))
 }
 
-async fn me(RequirePrincipal(principal): RequirePrincipal) -> Result<ApiJson<MeResponse>, ApiError> {
+async fn me(
+    RequirePrincipal(principal): RequirePrincipal,
+) -> Result<ApiJson<MeResponse>, ApiError> {
     // `me` reports a *verified* identity; the unverified dev stand-in header does not count.
     if principal.source != PrincipalSource::Jwt {
         return Err(ApiError::unauthorized("a bearer token is required"));

@@ -261,13 +261,20 @@ mod tests {
             (ApiError::unauthorized("x"), 401, "Unauthorized"),
             (ApiError::forbidden("x"), 403, "Forbidden"),
             (ApiError::conflict("x"), 409, "Conflict"),
-            (ApiError::PayloadTooLarge("x".into()), 413, "Payload Too Large"),
+            (
+                ApiError::PayloadTooLarge("x".into()),
+                413,
+                "Payload Too Large",
+            ),
             (ApiError::unavailable("x"), 503, "Service Unavailable"),
             (ApiError::internal("boom"), 500, "Internal Server Error"),
         ];
         for (error, status, title) in cases {
             let p = error.problem();
-            assert_eq!((p.status, p.title, p.type_uri), (status, title, "about:blank"));
+            assert_eq!(
+                (p.status, p.title, p.type_uri),
+                (status, title, "about:blank")
+            );
         }
     }
 
@@ -289,7 +296,9 @@ mod tests {
             serde_json::json!({"type":"about:blank","title":"Not Found","status":404,"detail":"no such game"})
         );
         let json = serde_json::to_value(
-            ApiError::not_found("x").problem().with_instance("/api/games/1"),
+            ApiError::not_found("x")
+                .problem()
+                .with_instance("/api/games/1"),
         )
         .unwrap();
         assert_eq!(json["instance"], "/api/games/1");

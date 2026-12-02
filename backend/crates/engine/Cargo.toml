@@ -18,7 +18,10 @@ testkit = []
 
 [dependencies]
 serde = { workspace = true }
-serde_json = { workspace = true }
+# `float_roundtrip`: correctly-rounded float parsing. Without it serde_json may be
+# one ulp off (e.g. on `1.5e26` in the balance profiles), which would break
+# bit-exact parity of everything computed from parsed numbers.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror = { workspace = true }
 libm = { workspace = true }
 sha2 = { workspace = true }

@@ -55,11 +55,17 @@ pub fn bearer_token(headers: &HeaderMap) -> Result<Option<&str>, ApiError> {
 pub(crate) fn unauthorized_for(error: JwtError) -> ApiError {
     match error {
         JwtError::Expired => ApiError::unauthorized("the access token has expired"),
-        JwtError::Invalid | JwtError::Signing => ApiError::unauthorized("the access token is invalid"),
+        JwtError::Invalid | JwtError::Signing => {
+            ApiError::unauthorized("the access token is invalid")
+        }
     }
 }
 
-fn resolve(headers: &HeaderMap, jwt: &JwtService, dev_login: bool) -> Result<Option<Principal>, ApiError> {
+fn resolve(
+    headers: &HeaderMap,
+    jwt: &JwtService,
+    dev_login: bool,
+) -> Result<Option<Principal>, ApiError> {
     if let Some(token) = bearer_token(headers)? {
         // A presented token must verify: a bad token is never silently downgraded.
         let claims = jwt.verify(token).map_err(unauthorized_for)?;
@@ -167,7 +173,10 @@ mod tests {
             Some("abc")
         );
         for bad in ["Basic abc", "Bearer", "Bearer ", "abc"] {
-            assert!(bearer_token(&headers(&[("authorization", bad)])).is_err(), "{bad}");
+            assert!(
+                bearer_token(&headers(&[("authorization", bad)])).is_err(),
+                "{bad}"
+            );
         }
     }
 
@@ -196,9 +205,15 @@ mod tests {
         let jwt = jwt();
         let h = headers(&[("x-owner-token", " alice ")]);
         let p = resolve(&h, &jwt, true).unwrap().unwrap();
-        assert_eq!((p.name.as_str(), p.source), ("alice", PrincipalSource::OwnerToken));
+        assert_eq!(
+            (p.name.as_str(), p.source),
+            ("alice", PrincipalSource::OwnerToken)
+        );
         assert_eq!(resolve(&h, &jwt, false).unwrap(), None);
-        assert_eq!(resolve(&headers(&[("x-owner-token", "  ")]), &jwt, true).unwrap(), None);
+        assert_eq!(
+            resolve(&headers(&[("x-owner-token", "  ")]), &jwt, true).unwrap(),
+            None
+        );
         assert_eq!(resolve(&headers(&[]), &jwt, true).unwrap(), None);
     }
 }

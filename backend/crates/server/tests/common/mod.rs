@@ -81,7 +81,10 @@ impl TestServer {
     pub async fn eventually(&self, what: &str, predicate: impl Fn(&AppState) -> bool) {
         let deadline = tokio::time::Instant::now() + WAIT;
         while !predicate(&self.state) {
-            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for: {what}");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for: {what}"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
@@ -161,8 +164,14 @@ impl StompClient {
     pub async fn next(&mut self, within: Duration) -> Option<Incoming> {
         loop {
             if !self.pending.is_empty() {
-                match decode(&self.pending, &Limits { max_frame_bytes: 64 << 20, ..Limits::default() })
-                    .expect("server sends valid STOMP")
+                match decode(
+                    &self.pending,
+                    &Limits {
+                        max_frame_bytes: 64 << 20,
+                        ..Limits::default()
+                    },
+                )
+                .expect("server sends valid STOMP")
                 {
                     Decoded::Heartbeat { consumed } => {
                         self.pending.drain(..consumed);
@@ -183,7 +192,9 @@ impl StompClient {
             match message {
                 Message::Text(text) => self.pending.extend_from_slice(text.as_bytes()),
                 Message::Binary(bytes) => self.pending.extend_from_slice(&bytes),
-                Message::Close(frame) => return Some(Incoming::Closed(frame.map(|f| f.code.into()))),
+                Message::Close(frame) => {
+                    return Some(Incoming::Closed(frame.map(|f| f.code.into())));
+                }
                 _ => {}
             }
         }
@@ -201,7 +212,9 @@ impl StompClient {
     }
 
     pub async fn expect_frame(&mut self) -> Frame {
-        self.next_frame(WAIT).await.expect("a frame from the server")
+        self.next_frame(WAIT)
+            .await
+            .expect("a frame from the server")
     }
 
     /// Asserts the server sends nothing (but heart-beats) for a short while.
@@ -240,7 +253,11 @@ impl StompClient {
         )
         .await;
         let answer = self.expect_frame().await;
-        assert_eq!(answer.get("receipt-id"), Some(receipt.as_str()), "{answer:?}");
+        assert_eq!(
+            answer.get("receipt-id"),
+            Some(receipt.as_str()),
+            "{answer:?}"
+        );
         answer
     }
 

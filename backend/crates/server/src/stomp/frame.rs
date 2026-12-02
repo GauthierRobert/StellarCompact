@@ -548,11 +548,26 @@ mod tests {
 
     #[test]
     fn malformed_input_is_rejected() {
-        assert_eq!(decode(b"BOGUS\n\n\0", &limits()), Err(FrameError::UnknownCommand));
-        assert_eq!(decode(b"connect\n\n\0", &limits()), Err(FrameError::UnknownCommand));
-        assert_eq!(decode(b"SEND\nno-colon\n\n\0", &limits()), Err(FrameError::MalformedHeader));
-        assert_eq!(decode(b"SEND\n:empty-name\n\n\0", &limits()), Err(FrameError::MalformedHeader));
-        assert_eq!(decode(b"SEND\nk:\xff\xfe\n\n\0", &limits()), Err(FrameError::InvalidUtf8));
+        assert_eq!(
+            decode(b"BOGUS\n\n\0", &limits()),
+            Err(FrameError::UnknownCommand)
+        );
+        assert_eq!(
+            decode(b"connect\n\n\0", &limits()),
+            Err(FrameError::UnknownCommand)
+        );
+        assert_eq!(
+            decode(b"SEND\nno-colon\n\n\0", &limits()),
+            Err(FrameError::MalformedHeader)
+        );
+        assert_eq!(
+            decode(b"SEND\n:empty-name\n\n\0", &limits()),
+            Err(FrameError::MalformedHeader)
+        );
+        assert_eq!(
+            decode(b"SEND\nk:\xff\xfe\n\n\0", &limits()),
+            Err(FrameError::InvalidUtf8)
+        );
     }
 
     #[test]
@@ -578,9 +593,17 @@ mod tests {
         assert_eq!(decode(&[b'A'; 40], &small), Err(FrameError::LineTooLong));
         let mut big = b"SEND\n\n".to_vec();
         big.extend(std::iter::repeat_n(b'x', 100));
-        assert_eq!(decode(&big, &small), Err(FrameError::TooLarge), "unterminated body");
+        assert_eq!(
+            decode(&big, &small),
+            Err(FrameError::TooLarge),
+            "unterminated body"
+        );
         big.push(0);
-        assert_eq!(decode(&big, &small), Err(FrameError::TooLarge), "terminated body");
+        assert_eq!(
+            decode(&big, &small),
+            Err(FrameError::TooLarge),
+            "terminated body"
+        );
         assert_eq!(
             decode(b"SEND\ncontent-length:65\n\n", &small),
             Err(FrameError::TooLarge),
@@ -737,7 +760,9 @@ mod tests {
                 // `content-length` is owned by `body()`.
                 frame = frame.header(name, text(&mut rng, 0));
             }
-            let body: Vec<u8> = (0..rng.below(40)).map(|_| (rng.next() & 0xff) as u8).collect();
+            let body: Vec<u8> = (0..rng.below(40))
+                .map(|_| (rng.next() & 0xff) as u8)
+                .collect();
             frame = frame.body(body);
             assert_eq!(one(&frame.encode()), frame);
         }

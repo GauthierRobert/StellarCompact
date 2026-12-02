@@ -130,8 +130,14 @@ mod tests {
         assert_eq!(ticks("g1"), "/topic/games/g1/ticks");
         assert_eq!(events("g1"), "/topic/games/g1/events");
         assert_eq!(overlay("g1"), "/topic/games/g1/overlay");
-        assert_eq!(faction_view_user_destination("f1"), "/queue/faction/f1/view");
-        assert_eq!(faction_view_subscription("f1"), "/user/queue/faction/f1/view");
+        assert_eq!(
+            faction_view_user_destination("f1"),
+            "/queue/faction/f1/view"
+        );
+        assert_eq!(
+            faction_view_subscription("f1"),
+            "/user/queue/faction/f1/view"
+        );
         assert_eq!(spectate_destination("g1"), "/app/games/g1/spectate");
     }
 
@@ -139,19 +145,30 @@ mod tests {
     fn parse_round_trips_builders() {
         assert_eq!(
             parse(&ticks("g1")),
-            Some(Destination::GameTopic { game_id: "g1", kind: GameTopicKind::Ticks })
+            Some(Destination::GameTopic {
+                game_id: "g1",
+                kind: GameTopicKind::Ticks
+            })
         );
         assert_eq!(
             parse(&events("g1")),
-            Some(Destination::GameTopic { game_id: "g1", kind: GameTopicKind::Events })
+            Some(Destination::GameTopic {
+                game_id: "g1",
+                kind: GameTopicKind::Events
+            })
         );
         assert_eq!(
             parse(&overlay("g1")),
-            Some(Destination::GameTopic { game_id: "g1", kind: GameTopicKind::Overlay })
+            Some(Destination::GameTopic {
+                game_id: "g1",
+                kind: GameTopicKind::Overlay
+            })
         );
         assert_eq!(
             parse(&faction_view_subscription("faction-1")),
-            Some(Destination::FactionView { faction_id: "faction-1" })
+            Some(Destination::FactionView {
+                faction_id: "faction-1"
+            })
         );
         assert_eq!(
             parse(&spectate_destination("g1")),

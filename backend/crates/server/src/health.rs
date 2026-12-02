@@ -45,7 +45,11 @@ impl Readiness {
     /// Runs every check (each bounded by a timeout); returns `(name, result)` in registration
     /// order.
     pub async fn evaluate(&self) -> Vec<(String, Result<(), String>)> {
-        let checks = self.checks.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let checks = self
+            .checks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut results = Vec::with_capacity(checks.len());
         for (name, check) in checks {
             let result = match tokio::time::timeout(CHECK_TIMEOUT, check.check()).await {
@@ -100,6 +104,9 @@ pub(crate) async fn readyz(State(state): State<AppState>) -> Result<ApiJson<Stat
         }))
     } else {
         // Check names only: failure reasons may contain internals and stay in the logs.
-        Err(ApiError::unavailable(format!("not ready: {}", failing.join(", "))))
+        Err(ApiError::unavailable(format!(
+            "not ready: {}",
+            failing.join(", ")
+        )))
     }
 }

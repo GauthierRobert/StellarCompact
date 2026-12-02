@@ -514,7 +514,9 @@ impl Settings {
             .iter()
             .any(|o| o != "*" && http::HeaderValue::from_str(o).is_err())
         {
-            return invalid("server.cors_allowed_origins contains a value that is not a valid origin");
+            return invalid(
+                "server.cors_allowed_origins contains a value that is not a valid origin",
+            );
         }
         if self.database.max_connections == 0 {
             return invalid("database.max_connections must be at least 1");
@@ -548,7 +550,9 @@ impl Settings {
             return invalid("stomp.* limits must all be at least 1");
         }
         if s.connect_timeout.is_zero() || s.write_timeout.is_zero() {
-            return invalid("stomp.connect_timeout and stomp.write_timeout must be greater than zero");
+            return invalid(
+                "stomp.connect_timeout and stomp.write_timeout must be greater than zero",
+            );
         }
         Ok(())
     }
@@ -608,7 +612,10 @@ mod tests {
                 ("STELLAR_AUTH__TTL", "30m"),
                 ("STELLAR_AUTH__DEV_LOGIN", "true"),
                 ("STELLAR_AGENT__MODELS__LARGE", "huge"),
-                ("STELLAR_SERVER__CORS_ALLOWED_ORIGINS", "[\"http://localhost:4200\"]"),
+                (
+                    "STELLAR_SERVER__CORS_ALLOWED_ORIGINS",
+                    "[\"http://localhost:4200\"]",
+                ),
                 ("STELLAR_TICK__NEGOTIATION_ROUNDS", "3"),
                 ("STELLAR_DEMO__SEED", "7"),
                 ("STELLAR_CONFIG", "/ignored"),

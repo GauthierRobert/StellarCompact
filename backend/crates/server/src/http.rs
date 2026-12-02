@@ -178,8 +178,10 @@ async fn guard(State(state): State<AppState>, request: Request, next: Next) -> R
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok());
     if declared.is_some_and(|len| len > server.max_body_bytes as u64) {
-        return ApiError::PayloadTooLarge("the request body exceeds the configured limit".to_owned())
-            .into_response();
+        return ApiError::PayloadTooLarge(
+            "the request body exceeds the configured limit".to_owned(),
+        )
+        .into_response();
     }
     match tokio::time::timeout(server.request_timeout, next.run(request)).await {
         Ok(response) => response,
@@ -195,13 +197,29 @@ async fn method_not_allowed() -> ApiError {
     ApiError::MethodNotAllowed
 }
 
-/// The built Angular app: real files first, `index.html` for everything else (client-side
-/// routing), with cache headers suited to content-hashed bundles.
+/// The built Angular app: real files first; client-side routes (paths whose last segment has
+/// no file extension) fall back to `index.html`; a missing *file* is a plain 404 so a stale
+/// bundle URL can never be answered — and cached — with HTML.
 fn static_site(dir: &Path) -> Router {
-    let files = ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html")));
+    let spa_fallback = Router::new()
+        .fallback_service(ServeFile::new(dir.join("index.html")))
+        .layer(middleware::from_fn(spa_routes_only));
     Router::new()
-        .fallback_service(files)
+        .fallback_service(ServeDir::new(dir).fallback(spa_fallback))
         .layer(middleware::from_fn(static_cache_control))
+}
+
+async fn spa_routes_only(request: Request, next: Next) -> Response {
+    let looks_like_a_file = request
+        .uri()
+        .path()
+        .rsplit('/')
+        .next()
+        .is_some_and(|segment| segment.contains('.'));
+    if looks_like_a_file {
+        return ApiError::not_found("no such resource").into_response();
+    }
+    next.run(request).await
 }
 
 async fn static_cache_control(request: Request, next: Next) -> Response {
@@ -211,15 +229,17 @@ async fn static_cache_control(request: Request, next: Next) -> Response {
         response.status(),
         StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::NOT_MODIFIED
     );
-    let value = if hashed && cacheable {
-        "public, max-age=31536000, immutable"
-    } else {
+    if hashed && cacheable {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
+    } else if !response.headers().contains_key(header::CACHE_CONTROL) {
         // index.html (and anything un-hashed) must be revalidated so deploys take effect.
-        "no-cache"
-    };
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static(value));
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    }
     response
 }
 
@@ -236,7 +256,9 @@ fn is_hashed_asset(path: &str) -> bool {
     };
     hash.len() >= 8
         && hash.bytes().all(|b| b.is_ascii_alphanumeric())
-        && hash.bytes().any(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+        && hash
+            .bytes()
+            .any(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
 }
 
 /// Resolves when the process is asked to stop (SIGINT or SIGTERM).
@@ -289,7 +311,11 @@ pub async fn serve(settings: Settings) -> Result<(), ServeError> {
 ///
 /// # Errors
 /// [`ServeError::Io`] if the accept loop fails.
-pub async fn serve_on(listener: TcpListener, state: AppState, router: Router) -> Result<(), ServeError> {
+pub async fn serve_on(
+    listener: TcpListener,
+    state: AppState,
+    router: Router,
+) -> Result<(), ServeError> {
     let shutdown = state.shutdown.clone();
     let grace = state.settings.server.shutdown_grace;
     let upkeep = telemetry::spawn_metrics_upkeep(state.metrics.clone(), shutdown.clone());
@@ -299,9 +325,12 @@ pub async fn serve_on(listener: TcpListener, state: AppState, router: Router) ->
 
     let sessions = state.sessions.clone();
     let drain = async {
-        axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
-            .with_graceful_shutdown(shutdown.clone().cancelled_owned())
-            .await?;
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+        .await?;
         sessions.close();
         sessions.wait().await;
         Ok::<(), std::io::Error>(())

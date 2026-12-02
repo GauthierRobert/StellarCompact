@@ -74,7 +74,9 @@ impl DefaultSubscriptionPolicy {
                     None => Decision::Deny("faction has no registered owner in this game"),
                 }
             }
-            Some(Destination::Spectate { .. }) | None => Decision::Deny("destination is not subscribable"),
+            Some(Destination::Spectate { .. }) | None => {
+                Decision::Deny("destination is not subscribable")
+            }
         }
     }
 }
@@ -101,7 +103,12 @@ pub trait AppMessageHandler: Send + Sync + fmt::Debug {
     /// # Errors
     /// An [`AppMessageError`] rejects the message: it is dropped, and the client is told only
     /// if it asked for a receipt.
-    async fn handle(&self, session: &SessionInfo, destination: &str, body: Bytes) -> Result<(), AppMessageError>;
+    async fn handle(
+        &self,
+        session: &SessionInfo,
+        destination: &str,
+        body: Bytes,
+    ) -> Result<(), AppMessageError>;
 
     /// The session ended (for any reason); drop per-session state keyed by `session.id`.
     fn on_disconnect(&self, _session: &SessionInfo) {}
@@ -113,7 +120,12 @@ pub struct NoopAppMessageHandler;
 
 #[async_trait]
 impl AppMessageHandler for NoopAppMessageHandler {
-    async fn handle(&self, _session: &SessionInfo, _destination: &str, _body: Bytes) -> Result<(), AppMessageError> {
+    async fn handle(
+        &self,
+        _session: &SessionInfo,
+        _destination: &str,
+        _body: Bytes,
+    ) -> Result<(), AppMessageError> {
         Ok(())
     }
 }
@@ -151,7 +163,10 @@ mod tests {
         let (registry, policy) = policy();
         registry.bind("alice", GAME, "faction-1").unwrap();
         assert_eq!(
-            policy.decide(&session(Some("alice"), Some(GAME)), "/user/queue/faction/faction-1/view"),
+            policy.decide(
+                &session(Some("alice"), Some(GAME)),
+                "/user/queue/faction/faction-1/view"
+            ),
             Decision::Allow
         );
     }
@@ -171,8 +186,14 @@ mod tests {
     fn unauthenticated_principal_is_denied() {
         let (registry, policy) = policy();
         registry.bind("alice", GAME, "faction-1").unwrap();
-        assert!(denied(&policy.decide(&session(None, Some(GAME)), "/user/queue/faction/faction-1/view")));
-        assert!(denied(&policy.decide(&session(Some(""), Some(GAME)), "/user/queue/faction/faction-1/view")));
+        assert!(denied(&policy.decide(
+            &session(None, Some(GAME)),
+            "/user/queue/faction/faction-1/view"
+        )));
+        assert!(denied(&policy.decide(
+            &session(Some(""), Some(GAME)),
+            "/user/queue/faction/faction-1/view"
+        )));
     }
 
     #[test]
@@ -183,7 +204,10 @@ mod tests {
             &session(Some("alice"), Some("game-B")),
             "/user/queue/faction/faction-1/view"
         )));
-        assert!(denied(&policy.decide(&session(Some("alice"), None), "/user/queue/faction/faction-1/view")));
+        assert!(denied(&policy.decide(
+            &session(Some("alice"), None),
+            "/user/queue/faction/faction-1/view"
+        )));
     }
 
     #[test]
@@ -200,8 +224,14 @@ mod tests {
         let (_registry, policy) = policy();
         for kind in ["ticks", "events", "overlay"] {
             let destination = format!("/topic/games/{GAME}/{kind}");
-            assert_eq!(policy.decide(&session(None, Some(GAME)), &destination), Decision::Allow);
-            assert_eq!(policy.decide(&session(None, None), &destination), Decision::Allow);
+            assert_eq!(
+                policy.decide(&session(None, Some(GAME)), &destination),
+                Decision::Allow
+            );
+            assert_eq!(
+                policy.decide(&session(None, None), &destination),
+                Decision::Allow
+            );
         }
     }
 
@@ -211,8 +241,14 @@ mod tests {
         registry.bind("alice", GAME, "faction-1").unwrap();
         // The Java interceptor gated this form; here it is not a subscribable destination at
         // all — for the attacker *and* for the owner.
-        assert!(denied(&policy.decide(&session(Some("bob"), Some(GAME)), "/queue/faction/faction-1/view")));
-        assert!(denied(&policy.decide(&session(Some("alice"), Some(GAME)), "/queue/faction/faction-1/view")));
+        assert!(denied(&policy.decide(
+            &session(Some("bob"), Some(GAME)),
+            "/queue/faction/faction-1/view"
+        )));
+        assert!(denied(&policy.decide(
+            &session(Some("alice"), Some(GAME)),
+            "/queue/faction/faction-1/view"
+        )));
     }
 
     #[test]
@@ -230,7 +266,10 @@ mod tests {
             "/queue/anything",
             "/topic/games/game-A/ticks/../../x",
         ] {
-            assert!(denied(&policy.decide(&alice, destination)), "{destination:?}");
+            assert!(
+                denied(&policy.decide(&alice, destination)),
+                "{destination:?}"
+            );
         }
     }
 }

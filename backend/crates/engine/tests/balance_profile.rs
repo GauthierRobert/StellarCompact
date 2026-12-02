@@ -1,0 +1,291 @@
+//! Balance profiles: the shipped profiles load, validate and hash exactly as in
+//! the original JVM engine; broken profiles are refused with a message naming
+//! the problem.
+
+use stellar_engine::config::{
+    BalanceError, BalanceProfile, LARGE_PERSISTENT_JSON, Progression, ResourceBundle,
+    SMALL_DEFAULT_JSON,
+};
+use stellar_engine::hash::sha256_hex;
+use stellar_engine::testkit;
+
+fn small() -> BalanceProfile {
+    BalanceProfile::small_default()
+}
+
+fn large() -> BalanceProfile {
+    BalanceProfile::large_persistent()
+}
+
+fn invalid_message(json: &str) -> String {
+    match BalanceProfile::from_json(json) {
+        Err(BalanceError::Invalid(message)) => message,
+        other => panic!("expected an Invalid error, got {other:?}"),
+    }
+}
+
+#[test]
+fn both_shipped_profiles_load_and_validate() {
+    for json in [SMALL_DEFAULT_JSON, LARGE_PERSISTENT_JSON] {
+        let profile = BalanceProfile::from_json(json).unwrap();
+        // Loading already validated; re-validating documents the contract.
+        assert_eq!(profile.validate(), Ok(()));
+    }
+    for name in BalanceProfile::EMBEDDED_NAMES {
+        assert_eq!(BalanceProfile::embedded(name).unwrap().name, name);
+    }
+    assert_eq!(
+        BalanceProfile::embedded("nope"),
+        Err(BalanceError::UnknownProfile("nope".to_owned()))
+    );
+}
+
+/// Hashes of the parsed profiles recorded from the JVM engine: every number in
+/// both files is read, defaulted and normalised identically.
+#[test]
+fn parsed_profiles_hash_like_the_reference() {
+    assert_eq!(
+        sha256_hex(&small()),
+        "6f049a7addb4c83a7f59c021aa1f4363d4e200579cd4aa49244c4aa851abde95"
+    );
+    assert_eq!(
+        sha256_hex(&large()),
+        "18bc5060542df1d410ce7911f104733701447ee865bfa607004ec31f2b8e4a41"
+    );
+}
+
+#[test]
+fn profiles_round_trip_through_json() {
+    for profile in [small(), large()] {
+        let json = serde_json::to_string(&profile).unwrap();
+        let again = BalanceProfile::from_json(&json).unwrap();
+        assert_eq!(again, profile);
+        assert_eq!(sha256_hex(&again), sha256_hex(&profile));
+        let via_serde: BalanceProfile = serde_json::from_str(&json).unwrap();
+        assert_eq!(via_serde, profile);
+    }
+}
+
+#[test]
+fn profiles_load_from_a_path() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/balance/small-default.json");
+    assert_eq!(BalanceProfile::from_path(path).unwrap(), small());
+    let missing = BalanceProfile::from_path(concat!(env!("CARGO_MANIFEST_DIR"), "/balance/nope.json"));
+    assert!(matches!(missing, Err(BalanceError::Io { .. })));
+}
+
+#[test]
+fn profiles_carry_name_and_positive_version() {
+    assert_eq!(small().name, "small-default");
+    assert_eq!(large().name, "large-persistent");
+    assert!(small().version > 0);
+    assert!(large().version > 0);
+}
+
+#[test]
+fn small_ticks_in_seconds_large_in_minutes() {
+    let (small, large) = (small(), large());
+    assert!(small.tick.interval_ms < large.tick.interval_ms);
+    assert!(large.tick.interval_ms >= 60_000);
+    assert!(large.victory.economic.influence_target > small.victory.economic.influence_target);
+    assert!(large.victory.survival.tick_limit > small.victory.survival.tick_limit);
+}
+
+#[test]
+fn every_tunable_group_is_present_and_sane() {
+    for p in [small(), large()] {
+        assert!(p.resources.biome_yields.len() >= 5);
+        assert!(p.resources.upkeep.contains_key("cruiser"));
+        assert!(p.resources.deficit_attrition_rate > 0.0);
+
+        assert!(p.population.growth_per_food_surplus > 0.0);
+        assert!(p.population.cap_by_building.contains_key("farm"));
+
+        assert_eq!(p.market.match_policy, "priceTimePriority");
+        assert!(p.market.route_influence_per_volume > 0.0);
+        assert_eq!(p.market.currency, "ENERGY");
+
+        assert!(p.construction.build_times.contains_key("shipyard"));
+        assert!(p.construction.build_times.contains_key("terraformerStep"));
+        assert!(p.construction.costs.contains_key("mine"));
+
+        assert!(p.combat.tier_multipliers.contains_key("capital"));
+        assert_eq!(p.combat.variance_band.len(), 2);
+        assert!(p.combat.defense_platform_bonus >= 1.0);
+        assert!(p.combat.occupation_loyalty_penalty >= 0.0);
+        assert!(p.combat.war_exhaustion_per_loss > 0.0);
+
+        assert!(p.tech.costs.contains_key("capitalDoctrine"));
+        assert!(p.tech.times.contains_key("capitalDoctrine"));
+        assert!(p.tech.multipliers.contains_key("improvedExtraction"));
+
+        let reputation = p.diplomacy.reputation;
+        assert!(reputation.gain_honour_treaty > 0.0);
+        assert!(reputation.penalty_break_treaty > 0.0);
+        assert!(reputation.penalty_unprovoked_war > 0.0);
+        assert!(reputation.espionage_detected_penalty > 0.0);
+        assert!(p.diplomacy.treaty_enforcement.contains_key("alliance"));
+
+        assert!(p.victory.domination.system_pct > 0.0);
+        assert!(p.victory.economic.influence_target > 0.0);
+        assert!(p.victory.economic.or_top_for_ticks > 0);
+        assert!(p.victory.diplomatic.alliance_majority_pct > 0.0);
+        assert!(p.victory.survival.tick_limit > 0);
+        assert!(p.victory.wonder.stages > 0);
+        assert!(p.victory.wonder.hold_ticks > 0);
+        assert!(p.victory.score_weights.systems > 0.0);
+
+        assert!(p.tick.interval_ms > 0);
+        assert!(p.tick.negotiation_rounds > 0);
+        assert!(p.tick.phase_timeout_ms > 0);
+    }
+}
+
+#[test]
+fn blank_json_is_rejected() {
+    assert_eq!(BalanceProfile::from_json("  "), Err(BalanceError::Blank));
+    assert_eq!(BalanceProfile::from_json(""), Err(BalanceError::Blank));
+    assert!(matches!(BalanceProfile::from_json("{"), Err(BalanceError::Parse(_))));
+}
+
+#[test]
+fn unknown_properties_are_rejected() {
+    let top_level = SMALL_DEFAULT_JSON.replacen('{', "{ \"bogusKey\": 1,", 1);
+    assert!(matches!(BalanceProfile::from_json(&top_level), Err(BalanceError::Parse(_))));
+
+    let nested = SMALL_DEFAULT_JSON.replacen("\"tick\": {", "\"tick\": { \"bogusKey\": 1,", 1);
+    assert_ne!(nested, SMALL_DEFAULT_JSON);
+    let Err(BalanceError::Parse(message)) = BalanceProfile::from_json(&nested) else {
+        panic!("a nested unknown key must be a parse error");
+    };
+    assert!(message.contains("bogusKey"), "{message}");
+}
+
+/// A syntactically valid profile whose `combat` group is null.
+const NO_COMBAT: &str = r#"{
+  "name": "broken",
+  "version": 1,
+  "resources": { "biomeYields": { "terran": { "energy":1,"minerals":1,"food":1,"tech":0,"influence":0 } },
+    "upkeep": { "mine": { "energy":1,"minerals":0,"food":0,"tech":0,"influence":0 } },
+    "deficitAttritionRate": 0.1 },
+  "population": { "growthPerFoodSurplus": 0.2, "capByBuilding": { "farm": 1 } },
+  "market": { "matchPolicy": "priceTimePriority", "routeInfluencePerVolume": 0.5, "currency": "ENERGY" },
+  "construction": { "buildTimes": { "mine": 1 },
+    "costs": { "mine": { "energy":0,"minerals":1,"food":0,"tech":0,"influence":0 } } },
+  "combat": null,
+  "tech": { "costs": { "x": 1 }, "times": { "x": 1 }, "multipliers": { "x": 1 } },
+  "diplomacy": { "reputation": { "gainHonourTreaty":1,"penaltyBreakTreaty":1,
+    "penaltyUnprovokedWar":1,"espionageDetectedPenalty":1 },
+    "treatyEnforcement": { "alliance": 1 } },
+  "victory": { "domination": { "systemPct": 0.5 },
+    "economic": { "influenceTarget": 1, "orTopForTicks": 1 },
+    "diplomatic": { "allianceMajorityPct": 0.5 },
+    "survival": { "tickLimit": 1 },
+    "wonder": { "stages": 1, "holdTicks": 1 },
+    "scoreWeights": { "systems":1,"influence":1,"economy":1,"tech":1,
+      "reputation":1,"military":1,"centrality":1 } },
+  "tick": { "intervalMs": 1000, "negotiationRounds": 1, "phaseTimeoutMs": 1000 }
+}"#;
+
+#[test]
+fn a_missing_group_is_named_in_the_error() {
+    assert_eq!(invalid_message(NO_COMBAT), "missing required group: combat");
+
+    // The same document with a combat group is a complete minimal profile.
+    let combat = r#""combat": { "tierMultipliers": { "scout": 1 }, "varianceBand": [0.1, 0.2],
+        "defensePlatformBonus": 1.5, "occupationLoyaltyPenalty": 0.5, "warExhaustionPerLoss": 1 }"#;
+    let fixed = NO_COMBAT.replace("\"combat\": null", combat);
+    let profile = BalanceProfile::from_json(&fixed).unwrap();
+    assert_eq!(profile.name, "broken");
+    // Omitted additive numbers take their inert values.
+    assert_eq!(profile.combat.terrain_defense_mod, 1.0);
+    assert_eq!(profile.combat.loss_fraction_loser, 1.0);
+    assert_eq!(profile.movement.energy_cost_per_lane_tick, 0.0);
+    assert_eq!(profile.progression, Progression::default());
+    assert_eq!(profile.progression.size_class, "SMALL");
+
+    let no_tick = fixed.replacen("\"tick\"", "\"movement\"", 1);
+    assert!(matches!(BalanceProfile::from_json(&no_tick), Err(BalanceError::Parse(_))));
+    let no_victory_part = fixed.replace(r#""survival": { "tickLimit": 1 },"#, "");
+    assert_eq!(invalid_message(&no_victory_part), "missing required group: victory.survival");
+}
+
+#[test]
+fn out_of_range_values_are_named_in_the_error() {
+    let edit = |from: &str, to: &str| {
+        let edited = SMALL_DEFAULT_JSON.replacen(from, to, 1);
+        assert_ne!(edited, SMALL_DEFAULT_JSON, "pattern not found: {from}");
+        invalid_message(&edited)
+    };
+    assert!(
+        edit("\"deficitAttritionRate\": 0.10", "\"deficitAttritionRate\": 0.0")
+            .contains("deficitAttritionRate")
+    );
+    assert_eq!(
+        edit("\"currency\": \"ENERGY\"", "\"currency\": \"influence\""),
+        "market.currency must be a physical resource (ENERGY|MINERALS|FOOD|TECH), was 'influence'"
+    );
+    assert_eq!(edit("\"name\": \"small-default\"", "\"name\": \" \""), "name must be non-blank");
+}
+
+#[test]
+fn validate_checks_profiles_built_in_code() {
+    let mut profile = small();
+    profile.combat.variance_band = vec![0.9, 0.1];
+    assert_eq!(
+        profile.validate(),
+        Err(BalanceError::Invalid("combat.varianceBand must satisfy 0 <= lo < hi <= 1".to_owned()))
+    );
+    profile.combat.variance_band = vec![0.1];
+    assert_eq!(
+        profile.validate(),
+        Err(BalanceError::Invalid("combat.varianceBand must be [lo, hi]".to_owned()))
+    );
+
+    let mut profile = small();
+    profile.tech.times.insert("warp".to_owned(), 0);
+    assert_eq!(
+        profile.validate(),
+        Err(BalanceError::Invalid("tech.times.warp must be > 0".to_owned()))
+    );
+
+    // The hand-authored fixture profile is intentionally minimal, not shippable.
+    assert!(testkit::validation::profile().validate().is_err());
+}
+
+// ---- progression group ----
+
+#[test]
+fn shipped_profiles_configure_the_progression_funnel() {
+    let small = small().progression;
+    assert_eq!(small.size_class, "SMALL");
+    assert_eq!(small.seat_threshold_score, 0.0);
+    assert_eq!(small.reputation_carry_weight, 0.0);
+
+    let large = large().progression;
+    assert_eq!(large.size_class, "LARGE");
+    assert!(large.seat_threshold_score > 0.0);
+    assert!(large.reputation_carry_weight > 0.0);
+    assert!(large.starter_stockpile.minerals > 0.0);
+}
+
+#[test]
+fn progression_is_normalised_on_construction() {
+    let stockpile = ResourceBundle::ZERO;
+    assert_eq!(Progression::new("large", 10.0, false, 0.5, stockpile).size_class, "LARGE");
+    assert_eq!(Progression::new(" ", 10.0, false, 0.5, stockpile).size_class, "SMALL");
+    assert_eq!(Progression::new("SMALL", 0.0, true, 5.0, stockpile).reputation_carry_weight, 1.0);
+    assert_eq!(Progression::new("SMALL", 0.0, true, -1.0, stockpile).reputation_carry_weight, 0.0);
+    // The record keeps an unknown class; the loader is what refuses it.
+    assert_eq!(Progression::new("MEDIUM", 0.0, true, 0.0, stockpile).size_class, "MEDIUM");
+}
+
+#[test]
+fn the_loader_refuses_an_unknown_size_class() {
+    let edited = SMALL_DEFAULT_JSON.replacen("\"sizeClass\": \"SMALL\"", "\"sizeClass\": \"HUGE\"", 1);
+    assert_ne!(edited, SMALL_DEFAULT_JSON);
+    assert_eq!(
+        invalid_message(&edited),
+        "progression.sizeClass must be SMALL or LARGE, was 'HUGE'"
+    );
+}

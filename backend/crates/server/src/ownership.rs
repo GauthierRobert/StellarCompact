@@ -4,11 +4,7 @@
 //! A seat nobody owns (a bot) has no entry and therefore no private view is ever published
 //! or subscribable for it.
 
-use std::{
-    collections::BTreeMap,
-    fmt,
-    sync::RwLock,
-};
+use std::{collections::BTreeMap, fmt, sync::RwLock};
 
 /// The read-only lookup the STOMP subscription gate depends on.
 pub trait OwnershipLookup: Send + Sync + fmt::Debug {
@@ -133,8 +129,14 @@ mod tests {
         assert_eq!(r.owner_of("game-A", "faction-1").as_deref(), Some("alice"));
         assert!(r.owns("alice", "game-A", "faction-1"));
         assert!(!r.owns("bob", "game-A", "faction-1"));
-        assert!(!r.owns("alice", "game-B", "faction-1"), "ownership is per game");
-        assert!(!r.owns("alice", "game-A", "faction-2"), "unbound seat: default deny");
+        assert!(
+            !r.owns("alice", "game-B", "faction-1"),
+            "ownership is per game"
+        );
+        assert!(
+            !r.owns("alice", "game-A", "faction-2"),
+            "unbound seat: default deny"
+        );
         assert!(!r.owns("", "game-A", "faction-1"));
         assert_eq!(r.owner_of("game-A", "faction-9"), None);
     }

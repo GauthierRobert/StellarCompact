@@ -236,7 +236,9 @@ impl Hub {
         let max = self.inner.config.max_sessions as u64;
         self.inner
             .sessions
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max).then_some(n + 1))
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < max).then_some(n + 1)
+            })
             .map_err(|_| HubFull)?;
         self.publish_gauges();
         let (tx, rx) = mpsc::channel(self.inner.config.session_queue_capacity.max(1));
@@ -265,7 +267,12 @@ impl Hub {
     }
 
     /// Publishes to a public destination with an explicit overflow policy. Never blocks.
-    pub fn publish_with(&self, destination: &str, payload: Bytes, delivery: Delivery) -> PublishOutcome {
+    pub fn publish_with(
+        &self,
+        destination: &str,
+        payload: Bytes,
+        delivery: Delivery,
+    ) -> PublishOutcome {
         let routes = self.routes();
         let Some(subscribers) = routes.topics.get(destination) else {
             return PublishOutcome::default();
@@ -276,7 +283,12 @@ impl Hub {
     /// Publishes to one user's queue (`destination` is user-relative, e.g.
     /// `/queue/faction/{id}/view`) with [`Delivery::BestEffort`]. Only sessions registered
     /// with exactly `principal` that subscribed to `/user` + `destination` receive it.
-    pub fn publish_to_user(&self, principal: &str, destination: &str, payload: Bytes) -> PublishOutcome {
+    pub fn publish_to_user(
+        &self,
+        principal: &str,
+        destination: &str,
+        payload: Bytes,
+    ) -> PublishOutcome {
         self.publish_to_user_with(principal, destination, payload, Delivery::BestEffort)
     }
 
@@ -334,7 +346,9 @@ impl Hub {
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     outcome.dropped += 1;
                     let strikes = session.consecutive_drops.fetch_add(1, Ordering::Relaxed) + 1;
-                    if delivery == Delivery::Reliable || strikes >= self.inner.config.max_consecutive_drops {
+                    if delivery == Delivery::Reliable
+                        || strikes >= self.inner.config.max_consecutive_drops
+                    {
                         self.kick(session, KickReason::SlowConsumer);
                     }
                 }
@@ -400,7 +414,8 @@ impl Hub {
     #[allow(clippy::cast_precision_loss)]
     fn publish_gauges(&self) {
         metrics::gauge!("stomp_sessions").set(self.inner.sessions.load(Ordering::Relaxed) as f64);
-        metrics::gauge!("stomp_subscriptions").set(self.inner.subscriptions.load(Ordering::Relaxed) as f64);
+        metrics::gauge!("stomp_subscriptions")
+            .set(self.inner.subscriptions.load(Ordering::Relaxed) as f64);
     }
 }
 
@@ -473,7 +488,11 @@ impl HubSession {
             .filter(|rest| rest.starts_with('/'));
         let route = match user_relative {
             Some(relative) => {
-                let principal = self.shared.principal.as_deref().ok_or(SubscribeError::NoPrincipal)?;
+                let principal = self
+                    .shared
+                    .principal
+                    .as_deref()
+                    .ok_or(SubscribeError::NoPrincipal)?;
                 self.hub
                     .routes_mut()
                     .users
@@ -576,7 +595,10 @@ impl Drop for HubSession {
                 self.remove_route(&mut routes, route, None);
             }
         }
-        self.hub.inner.subscriptions.fetch_sub(count, Ordering::Relaxed);
+        self.hub
+            .inner
+            .subscriptions
+            .fetch_sub(count, Ordering::Relaxed);
         self.hub.inner.sessions.fetch_sub(1, Ordering::Relaxed);
         self.hub.publish_gauges();
     }
@@ -613,7 +635,13 @@ mod tests {
         b.subscribe("other", "/topic/games/g2/ticks").unwrap();
 
         let outcome = hub.publish("/topic/games/g1/ticks", json(r#"{"tick":1}"#));
-        assert_eq!(outcome, PublishOutcome { delivered: 2, dropped: 0 });
+        assert_eq!(
+            outcome,
+            PublishOutcome {
+                delivered: 2,
+                dropped: 0
+            }
+        );
 
         let text = next_text(&mut a).unwrap();
         assert_eq!(
@@ -622,9 +650,19 @@ mod tests {
              content-type:application/json\ncontent-length:10\n\n{\"tick\":1}\0"
         );
         let text = next_text(&mut b).unwrap();
-        assert!(text.starts_with("MESSAGE\nsubscription:s\\c1\n"), "id is header-escaped: {text}");
-        assert!(next_text(&mut b).is_none(), "the g2 subscription got nothing");
-        assert_eq!(hub.publish("/topic/games/g1", json("{}")).delivered, 0, "no prefix matching");
+        assert!(
+            text.starts_with("MESSAGE\nsubscription:s\\c1\n"),
+            "id is header-escaped: {text}"
+        );
+        assert!(
+            next_text(&mut b).is_none(),
+            "the g2 subscription got nothing"
+        );
+        assert_eq!(
+            hub.publish("/topic/games/g1", json("{}")).delivered,
+            0,
+            "no prefix matching"
+        );
     }
 
     #[test]
@@ -635,7 +673,9 @@ mod tests {
         a.subscribe("x:y", "/topic/t").unwrap();
         hub.publish("/topic/t", json(r#"{"k":"é"}"#));
         let text = next_text(&mut a).unwrap();
-        let Decoded::Frame { frame, consumed } = decode(text.as_bytes(), &Limits::default()).unwrap() else {
+        let Decoded::Frame { frame, consumed } =
+            decode(text.as_bytes(), &Limits::default()).unwrap()
+        else {
             panic!("not a frame");
         };
         assert_eq!(consumed, text.len());
@@ -653,7 +693,9 @@ mod tests {
         let mut bob = hub.register(Some("bob")).unwrap();
         let mut anon = hub.register(None).unwrap();
         alice.subscribe("v", "/user/queue/faction/f1/view").unwrap();
-        alice2.subscribe("v", "/user/queue/faction/f1/view").unwrap();
+        alice2
+            .subscribe("v", "/user/queue/faction/f1/view")
+            .unwrap();
         // Even a (hypothetically un-gated) subscription by bob lands in *bob's* routing table.
         bob.subscribe("v", "/user/queue/faction/f1/view").unwrap();
         assert_eq!(
@@ -666,11 +708,18 @@ mod tests {
         let outcome = hub.publish_to_user("alice", "/queue/faction/f1/view", json("{}"));
         assert_eq!(outcome.delivered, 2);
         let text = next_text(&mut alice).unwrap();
-        assert!(text.contains("\ndestination:/user/queue/faction/f1/view\n"), "{text}");
+        assert!(
+            text.contains("\ndestination:/user/queue/faction/f1/view\n"),
+            "{text}"
+        );
         assert!(next_text(&mut alice2).is_some());
         assert!(next_text(&mut bob).is_none());
         assert!(next_text(&mut anon).is_none());
-        assert_eq!(hub.publish_to_user("carol", "/queue/faction/f1/view", json("{}")).delivered, 0);
+        assert_eq!(
+            hub.publish_to_user("carol", "/queue/faction/f1/view", json("{}"))
+                .delivered,
+            0
+        );
     }
 
     #[test]
@@ -678,8 +727,15 @@ mod tests {
         let hub = hub(8, 4);
         let mut alice = hub.register(Some("alice")).unwrap();
         alice.subscribe("v", "/user/queue/faction/f1/view").unwrap();
-        assert_eq!(hub.publish("/user/queue/faction/f1/view", json("{}")).delivered, 0);
-        assert_eq!(hub.publish("/queue/faction/f1/view", json("{}")).delivered, 0);
+        assert_eq!(
+            hub.publish("/user/queue/faction/f1/view", json("{}"))
+                .delivered,
+            0
+        );
+        assert_eq!(
+            hub.publish("/queue/faction/f1/view", json("{}")).delivered,
+            0
+        );
         assert!(next_text(&mut alice).is_none());
     }
 
@@ -702,7 +758,10 @@ mod tests {
         assert_eq!(hub.subscriber_count("/topic/t"), 1);
         drop(a);
         let stats = hub.stats();
-        assert_eq!((stats.sessions, stats.subscriptions, stats.topics), (0, 0, 0));
+        assert_eq!(
+            (stats.sessions, stats.subscriptions, stats.topics),
+            (0, 0, 0)
+        );
         assert!(hub.routes().topics.is_empty());
         assert!(hub.routes().users.is_empty());
     }
@@ -712,10 +771,16 @@ mod tests {
         let hub = hub(8, 4);
         let mut a = hub.register(None).unwrap();
         a.subscribe("1", "/topic/a").unwrap();
-        assert_eq!(a.subscribe("1", "/topic/b"), Err(SubscribeError::DuplicateId));
+        assert_eq!(
+            a.subscribe("1", "/topic/b"),
+            Err(SubscribeError::DuplicateId)
+        );
         a.subscribe("2", "/topic/b").unwrap();
         a.subscribe("3", "/topic/c").unwrap();
-        assert_eq!(a.subscribe("4", "/topic/d"), Err(SubscribeError::LimitReached));
+        assert_eq!(
+            a.subscribe("4", "/topic/d"),
+            Err(SubscribeError::LimitReached)
+        );
         assert_eq!(a.subscription_count(), 3);
     }
 
@@ -737,15 +802,29 @@ mod tests {
         fast.subscribe("f", "/topic/t").unwrap();
 
         for i in 0..2 {
-            assert_eq!(hub.publish("/topic/t", json("{}")).delivered, 2, "publish {i}");
+            assert_eq!(
+                hub.publish("/topic/t", json("{}")).delivered,
+                2,
+                "publish {i}"
+            );
             assert!(next_text(&mut fast).is_some());
         }
         // The slow queue (capacity 2) is now full.
         for strike in 1..=3 {
             let outcome = hub.publish("/topic/t", json("{}"));
-            assert_eq!(outcome, PublishOutcome { delivered: 1, dropped: 1 });
+            assert_eq!(
+                outcome,
+                PublishOutcome {
+                    delivered: 1,
+                    dropped: 1
+                }
+            );
             assert!(next_text(&mut fast).is_some());
-            assert_eq!(slow.kick_token().is_cancelled(), strike == 3, "strike {strike}");
+            assert_eq!(
+                slow.kick_token().is_cancelled(),
+                strike == 3,
+                "strike {strike}"
+            );
         }
         assert_eq!(slow.kick_reason(), Some(KickReason::SlowConsumer));
         assert_eq!(fast.kick_reason(), None);
@@ -774,8 +853,16 @@ mod tests {
             s.subscribe("s", "/topic/e").unwrap();
             s
         };
-        assert_eq!(hub.publish_with("/topic/e", json("{}"), Delivery::Reliable).delivered, 1);
-        assert_eq!(hub.publish_with("/topic/e", json("{}"), Delivery::Reliable).dropped, 1);
+        assert_eq!(
+            hub.publish_with("/topic/e", json("{}"), Delivery::Reliable)
+                .delivered,
+            1
+        );
+        assert_eq!(
+            hub.publish_with("/topic/e", json("{}"), Delivery::Reliable)
+                .dropped,
+            1
+        );
         assert!(s.kick_token().is_cancelled());
     }
 

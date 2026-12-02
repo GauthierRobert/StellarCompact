@@ -161,7 +161,9 @@ impl AppStateBuilder {
             hub,
             ownership,
             authorizer,
-            app_messages: self.app_messages.unwrap_or_else(|| Arc::new(NoopAppMessageHandler)),
+            app_messages: self
+                .app_messages
+                .unwrap_or_else(|| Arc::new(NoopAppMessageHandler)),
             readiness: Readiness::default(),
             shutdown: self.shutdown.unwrap_or_default(),
             sessions: TaskTracker::new(),

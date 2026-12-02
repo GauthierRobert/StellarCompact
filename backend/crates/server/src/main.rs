@@ -25,7 +25,9 @@ async fn main() -> ExitCode {
     // `Settings` redacts every secret in its Debug output.
     tracing::debug!(?settings, "configuration loaded");
     if settings.auth.dev_login {
-        tracing::warn!("auth.dev_login is ON: username-only login and X-Owner-Token are accepted — never use in production");
+        tracing::warn!(
+            "auth.dev_login is ON: username-only login and X-Owner-Token are accepted — never use in production"
+        );
     }
     match http::serve(settings).await {
         Ok(()) => ExitCode::SUCCESS,

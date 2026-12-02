@@ -5,20 +5,32 @@ Implemented by board card **E6-04** (`com.stellarcompact.api.ws`).
 
 ## Handshake & identity
 
-The STOMP endpoint is `/ws` (SockJS fallback enabled). The session identity is pinned
-**at the HTTP handshake**, never per-frame, and is trusted thereafter:
+The STOMP endpoint is `/ws` (raw WebSocket; subprotocols `v12.stomp`/`v11.stomp`/`v10.stomp`).
+The session identity is pinned **at the HTTP handshake**, never per-frame, and is trusted
+thereafter:
 
 ```
-ws://…/ws?principal={name}&gameId={gameId}
+ws://…/ws?access_token={jwt}&gameId={gameId}
 ```
 
-- `principal` → the session `Principal` (server-held; used for owner-view routing/authorization).
-- `gameId`    → pinned into the session attributes; scopes ownership so faction-1 in game A
-                ≠ faction-1 in game B.
+- `access_token` → a JWT from `POST /api/auth/login` (see `rest-api.md`). When present it MUST
+                verify (signature, issuer, expiry) or the upgrade is refused with **401**; its
+                `sub` becomes the session principal (owner-view routing/authorization).
+                Non-browser clients may send `Authorization: Bearer <jwt>` instead.
+- no token   → anonymous spectator (public topics only).
+- `principal` → **ignored**. (It was the unauthenticated stand-in of the first implementation;
+                clients may still send it, it never grants identity.)
+- `gameId`    → pinned into the session; scopes ownership so faction-1 in game A
+                ≠ faction-1 in game B. Must be 1–64 chars of `[A-Za-z0-9_.-]` (else 400).
 
-This is the intentionally thin authentication stand-in. A later auth card replaces the
-query-param read with a verified session token / OAuth principal at the same handshake
-seam; the authorization decision below does not change.
+Server behaviour (Rust server, `crates/server/src/stomp`): STOMP 1.2 subset — CONNECT/STOMP,
+SUBSCRIBE, UNSUBSCRIBE, SEND (to `/app/**` only), DISCONNECT, `receipt` headers, heart-beats
+(server default `10000,10000`; a client that misses its negotiated heart-beat by 2× is closed).
+SUBSCRIBE is **default deny**: only the destinations listed below exist. A denied SUBSCRIBE is
+dropped silently; if it carried a `receipt` header it is answered with an `ERROR` frame carrying
+that `receipt-id` (the session stays open). Protocol violations and exceeded limits get an
+`ERROR` frame followed by a close. A client that cannot keep up has coalescible messages
+dropped and is disconnected if it stays behind (it reconnects and resyncs over REST).
 
 ## Topics (server → client)
 

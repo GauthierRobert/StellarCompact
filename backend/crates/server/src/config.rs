@@ -1,0 +1,709 @@
+//! Typed server configuration.
+//!
+//! Layering (later wins):
+//!
+//! 1. built-in defaults ([`Settings::default`]),
+//! 2. an optional TOML file — the path in `STELLAR_CONFIG` (must exist when set), otherwise
+//!    `config/default.toml` relative to the working directory when present,
+//! 3. environment variables `STELLAR_*` with `__` as the nesting separator
+//!    (`STELLAR_AUTH__JWT_SECRET` → `auth.jwt_secret`).
+//!
+//! Durations are humantime strings (`"5s"`, `"12h"`, `"250ms"`). Secrets are wrapped in
+//! [`Secret`], which never prints its content.
+
+use std::{fmt, net::SocketAddr, path::PathBuf, time::Duration};
+
+use figment::{
+    Figment,
+    providers::{Env, Format, Toml},
+};
+use serde::Deserialize;
+
+/// The well-known development JWT secret (identical to the former Spring default). It is only
+/// ever used when `auth.dev_login = true` and no secret is configured.
+pub const DEV_JWT_SECRET: &str = "dev-only-insecure-stellar-compact-jwt-secret-change-me";
+
+/// Minimum HS256 key length (bytes) accepted outside dev mode.
+pub const MIN_JWT_SECRET_BYTES: usize = 32;
+
+/// Environment variable naming an explicit TOML config file.
+pub const CONFIG_PATH_ENV: &str = "STELLAR_CONFIG";
+
+/// Environment prefix for overrides.
+pub const ENV_PREFIX: &str = "STELLAR_";
+
+const DEFAULT_CONFIG_FILE: &str = "config/default.toml";
+
+/// A configuration value that must never be logged. `Debug` prints `[REDACTED]`.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    /// Wraps a secret value.
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// The secret content. Call sites must never log the result.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// Configuration failures (loading or validation). The process must not start on any of these.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// The layered sources could not be read or did not match the typed schema.
+    #[error("configuration could not be loaded: {0}")]
+    Load(String),
+    /// The configuration parsed but is not acceptable.
+    #[error("invalid configuration: {0}")]
+    Invalid(String),
+}
+
+/// Root settings object.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    /// HTTP listener and middleware limits.
+    pub server: ServerSettings,
+    /// JWT / dev login.
+    pub auth: AuthSettings,
+    /// PostgreSQL (absent ⇒ in-memory store).
+    pub database: DatabaseSettings,
+    /// Tick cadence and per-phase deadlines.
+    pub tick: TickSettings,
+    /// LLM provider (pure configuration — provider neutrality).
+    pub agent: AgentSettings,
+    /// Optional self-starting demo match.
+    pub demo: DemoSettings,
+    /// Tile cache.
+    pub tiles: TileSettings,
+    /// Logging.
+    pub log: LogSettings,
+    /// STOMP-over-WebSocket limits.
+    pub stomp: StompSettings,
+}
+
+/// `server.*`
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerSettings {
+    /// Listen address.
+    pub bind: SocketAddr,
+    /// Exact origins allowed by CORS; `"*"` allows any origin; empty disables CORS.
+    pub cors_allowed_origins: Vec<String>,
+    /// Directory of the built Angular app (served with SPA fallback) when set.
+    pub static_dir: Option<PathBuf>,
+    /// Per-request handler deadline.
+    #[serde(with = "humantime_serde")]
+    pub request_timeout: Duration,
+    /// Maximum accepted request body size.
+    pub max_body_bytes: usize,
+    /// How long shutdown waits for in-flight requests and live sessions to drain.
+    #[serde(with = "humantime_serde")]
+    pub shutdown_grace: Duration,
+}
+
+impl Default for ServerSettings {
+    fn default() -> Self {
+        Self {
+            bind: SocketAddr::from(([0, 0, 0, 0], 8080)),
+            cors_allowed_origins: Vec::new(),
+            static_dir: None,
+            request_timeout: Duration::from_secs(30),
+            max_body_bytes: 1024 * 1024,
+            shutdown_grace: Duration::from_secs(10),
+        }
+    }
+}
+
+/// `auth.*`
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuthSettings {
+    /// HS256 signing secret. Required (≥ 32 bytes, not the dev placeholder) unless `dev_login`.
+    pub jwt_secret: Option<Secret>,
+    /// `iss` claim minted and required.
+    pub issuer: String,
+    /// Token lifetime.
+    #[serde(with = "humantime_serde")]
+    pub ttl: Duration,
+    /// Enables the username-only dev login and the `X-Owner-Token` stand-in.
+    pub dev_login: bool,
+}
+
+impl Default for AuthSettings {
+    fn default() -> Self {
+        Self {
+            jwt_secret: None,
+            issuer: "stellar-compact-dev".to_owned(),
+            ttl: Duration::from_secs(12 * 60 * 60),
+            dev_login: false,
+        }
+    }
+}
+
+impl AuthSettings {
+    /// The secret actually used for signing: the configured one, or the dev placeholder when
+    /// dev login is on. `None` means the configuration is not bootable (see
+    /// [`Settings::validate`]).
+    #[must_use]
+    pub fn effective_secret(&self) -> Option<Secret> {
+        match &self.jwt_secret {
+            Some(secret) if !secret.expose().is_empty() => Some(secret.clone()),
+            _ if self.dev_login => Some(Secret::new(DEV_JWT_SECRET)),
+            _ => None,
+        }
+    }
+}
+
+/// `database.*`
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DatabaseSettings {
+    /// PostgreSQL URL (may embed a password, hence [`Secret`]). Absent ⇒ in-memory store.
+    pub url: Option<Secret>,
+    /// Pool size.
+    pub max_connections: u32,
+}
+
+impl Default for DatabaseSettings {
+    fn default() -> Self {
+        Self {
+            url: None,
+            max_connections: 10,
+        }
+    }
+}
+
+/// `tick.*`
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TickSettings {
+    /// Wall-clock cadence between ticks.
+    #[serde(with = "humantime_serde")]
+    pub interval: Duration,
+    /// Shared deadline of the negotiation phase.
+    #[serde(with = "humantime_serde")]
+    pub negotiation_timeout: Duration,
+    /// Shared deadline of the action phase.
+    #[serde(with = "humantime_serde")]
+    pub action_timeout: Duration,
+    /// Negotiation rounds per tick.
+    pub negotiation_rounds: u32,
+}
+
+impl Default for TickSettings {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_secs(5),
+            negotiation_timeout: Duration::from_secs(3),
+            action_timeout: Duration::from_secs(8),
+            negotiation_rounds: 1,
+        }
+    }
+}
+
+/// Which chat-completion wire protocol to speak. Pure configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentProvider {
+    /// Local Ollama (default).
+    Ollama,
+    /// Any OpenAI-compatible endpoint.
+    Openai,
+}
+
+/// `agent.models.*` — model name per reasoning tier.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentModels {
+    /// Cheap/fast tier.
+    pub small: String,
+    /// Default tier.
+    pub medium: String,
+    /// Most capable tier.
+    pub large: String,
+}
+
+impl Default for AgentModels {
+    fn default() -> Self {
+        Self {
+            small: "llama3.2".to_owned(),
+            medium: "llama3.2".to_owned(),
+            large: "llama3.2".to_owned(),
+        }
+    }
+}
+
+/// `agent.*`
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentSettings {
+    /// Provider protocol.
+    pub provider: AgentProvider,
+    /// Provider base URL.
+    pub base_url: String,
+    /// Provider API key (optional; never logged).
+    pub api_key: Option<Secret>,
+    /// Model routing.
+    pub models: AgentModels,
+    /// Per-call HTTP deadline.
+    #[serde(with = "humantime_serde")]
+    pub request_timeout: Duration,
+    /// Sampling temperature.
+    pub temperature: f64,
+    /// Output token cap.
+    pub max_output_tokens: u32,
+}
+
+impl Default for AgentSettings {
+    fn default() -> Self {
+        Self {
+            provider: AgentProvider::Ollama,
+            base_url: "http://localhost:11434".to_owned(),
+            api_key: None,
+            models: AgentModels::default(),
+            request_timeout: Duration::from_secs(20),
+            temperature: 0.7,
+            max_output_tokens: 1024,
+        }
+    }
+}
+
+/// `demo.*`
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DemoSettings {
+    /// Start a demo match on boot.
+    pub autostart: bool,
+    /// Seats in the demo match.
+    pub faction_count: u32,
+    /// Balance profile name.
+    pub balance_profile: String,
+    /// Game seed.
+    pub seed: u64,
+}
+
+impl Default for DemoSettings {
+    fn default() -> Self {
+        Self {
+            autostart: false,
+            faction_count: 4,
+            balance_profile: "default".to_owned(),
+            seed: 42,
+        }
+    }
+}
+
+/// `tiles.*`
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TileSettings {
+    /// Maximum cached tiles (memory is `O(capacity)`, never `O(catalog)`).
+    pub cache_capacity: usize,
+}
+
+impl Default for TileSettings {
+    fn default() -> Self {
+        Self {
+            cache_capacity: 4096,
+        }
+    }
+}
+
+/// Log output format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    /// One JSON object per line (production).
+    Json,
+    /// Human-readable (development).
+    Pretty,
+}
+
+/// `log.*`
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LogSettings {
+    /// Output format.
+    pub format: LogFormat,
+    /// A `tracing` filter directive, e.g. `info` or `info,stellar_server=debug`.
+    /// `RUST_LOG`, when set, takes precedence.
+    pub level: String,
+}
+
+impl Default for LogSettings {
+    fn default() -> Self {
+        Self {
+            format: LogFormat::Json,
+            level: "info".to_owned(),
+        }
+    }
+}
+
+/// `stomp.*` — every bound of the live-stream transport.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StompSettings {
+    /// Server heart-beat: how often the server can send and wants to receive (0 disables).
+    #[serde(with = "humantime_serde")]
+    pub heartbeat: Duration,
+    /// The client must send CONNECT within this window after the upgrade.
+    #[serde(with = "humantime_serde")]
+    pub connect_timeout: Duration,
+    /// A single socket write may not take longer than this.
+    #[serde(with = "humantime_serde")]
+    pub write_timeout: Duration,
+    /// Maximum size of one inbound STOMP frame / WebSocket message.
+    pub max_frame_bytes: usize,
+    /// Maximum subscriptions per session.
+    pub max_subscriptions: usize,
+    /// Maximum concurrently connected sessions (further upgrades get 503).
+    pub max_sessions: usize,
+    /// Per-session outbound queue length (messages).
+    pub session_queue_capacity: usize,
+    /// A session whose queue overflowed this many consecutive times is disconnected.
+    pub max_consecutive_drops: u32,
+    /// Sustained inbound frames per second per session.
+    pub inbound_frames_per_second: u32,
+    /// Inbound frame burst allowance per session.
+    pub inbound_burst: u32,
+}
+
+impl Default for StompSettings {
+    fn default() -> Self {
+        Self {
+            heartbeat: Duration::from_secs(10),
+            connect_timeout: Duration::from_secs(10),
+            write_timeout: Duration::from_secs(10),
+            max_frame_bytes: 64 * 1024,
+            max_subscriptions: 64,
+            max_sessions: 10_000,
+            session_queue_capacity: 256,
+            max_consecutive_drops: 256,
+            inbound_frames_per_second: 20,
+            inbound_burst: 100,
+        }
+    }
+}
+
+impl Settings {
+    /// Loads the layered configuration from the process environment (see module docs).
+    ///
+    /// # Errors
+    /// [`ConfigError::Load`] when a source is unreadable or does not match the schema.
+    pub fn load() -> Result<Self, ConfigError> {
+        let explicit = std::env::var_os(CONFIG_PATH_ENV).map(PathBuf::from);
+        let file = match explicit {
+            Some(path) => {
+                if !path.is_file() {
+                    return Err(ConfigError::Load(format!(
+                        "{CONFIG_PATH_ENV} points to '{}', which is not a readable file",
+                        path.display()
+                    )));
+                }
+                Some(path)
+            }
+            None => {
+                let default = PathBuf::from(DEFAULT_CONFIG_FILE);
+                default.is_file().then_some(default)
+            }
+        };
+        let mut figment = Figment::new();
+        if let Some(path) = file {
+            figment = figment.merge(Toml::file_exact(path));
+        }
+        figment = figment.merge(Self::env_provider(Env::prefixed(ENV_PREFIX)));
+        Self::from_figment(&figment)
+    }
+
+    /// Loads from an in-memory TOML document plus explicit `(name, value)` environment pairs
+    /// (names include the `STELLAR_` prefix). Used by tests and tooling; the process
+    /// environment is not consulted.
+    ///
+    /// # Errors
+    /// [`ConfigError::Load`] when the sources do not match the schema.
+    pub fn from_sources(toml: &str, env: &[(&str, &str)]) -> Result<Self, ConfigError> {
+        let mut figment = Figment::new().merge(Toml::string(toml));
+        for (name, value) in env {
+            let Some(stripped) = strip_prefix_ignore_case(name, ENV_PREFIX) else {
+                continue;
+            };
+            if stripped.eq_ignore_ascii_case("CONFIG") {
+                continue;
+            }
+            // Same mapping the `Env` provider applies: lower-case, `__` nests, values are
+            // parsed leniently (bool / number / array / string).
+            let key = stripped.to_ascii_lowercase().replace("__", ".");
+            let parsed: figment::value::Value = value
+                .parse()
+                .unwrap_or_else(|_| figment::value::Value::from(*value));
+            figment = figment.merge((key, parsed));
+        }
+        Self::from_figment(&figment)
+    }
+
+    fn env_provider(env: Env) -> Env {
+        // STELLAR_CONFIG selects the file; it is not itself a setting.
+        env.ignore(&["CONFIG"]).split("__")
+    }
+
+    fn from_figment(figment: &Figment) -> Result<Self, ConfigError> {
+        figment
+            .extract::<Self>()
+            .map_err(|e| ConfigError::Load(e.to_string()))
+    }
+
+    /// Refuses configurations that must not boot.
+    ///
+    /// # Errors
+    /// [`ConfigError::Invalid`] describing the first problem found. The message never contains
+    /// a secret value.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let invalid = |msg: &str| Err(ConfigError::Invalid(msg.to_owned()));
+
+        if !self.auth.dev_login {
+            let secret = self
+                .auth
+                .jwt_secret
+                .as_ref()
+                .map(Secret::expose)
+                .unwrap_or_default();
+            if secret.is_empty() {
+                return invalid(
+                    "auth.jwt_secret (STELLAR_AUTH__JWT_SECRET) is required when auth.dev_login \
+                     is false; set a random secret of at least 32 bytes, or set \
+                     STELLAR_AUTH__DEV_LOGIN=true for local development",
+                );
+            }
+            if secret == DEV_JWT_SECRET {
+                return invalid(
+                    "auth.jwt_secret is the well-known development placeholder; refusing to \
+                     start with auth.dev_login=false",
+                );
+            }
+            if secret.len() < MIN_JWT_SECRET_BYTES {
+                return invalid("auth.jwt_secret must be at least 32 bytes long");
+            }
+        }
+        if self.auth.issuer.trim().is_empty() {
+            return invalid("auth.issuer must not be blank");
+        }
+        if self.auth.ttl.is_zero() {
+            return invalid("auth.ttl must be greater than zero");
+        }
+        if self.server.request_timeout.is_zero() {
+            return invalid("server.request_timeout must be greater than zero");
+        }
+        if self.server.max_body_bytes == 0 {
+            return invalid("server.max_body_bytes must be greater than zero");
+        }
+        if self
+            .server
+            .cors_allowed_origins
+            .iter()
+            .any(|o| o != "*" && http::HeaderValue::from_str(o).is_err())
+        {
+            return invalid("server.cors_allowed_origins contains a value that is not a valid origin");
+        }
+        if self.database.max_connections == 0 {
+            return invalid("database.max_connections must be at least 1");
+        }
+        if self.tick.interval.is_zero() {
+            return invalid("tick.interval must be greater than zero");
+        }
+        if self.agent.base_url.trim().is_empty() {
+            return invalid("agent.base_url must not be blank");
+        }
+        if !(0.0..=2.0).contains(&self.agent.temperature) {
+            return invalid("agent.temperature must be within 0.0..=2.0");
+        }
+        if self.demo.autostart && self.demo.faction_count < 2 {
+            return invalid("demo.faction_count must be at least 2 when demo.autostart is on");
+        }
+        if self.tiles.cache_capacity == 0 {
+            return invalid("tiles.cache_capacity must be at least 1");
+        }
+        let s = &self.stomp;
+        if s.max_frame_bytes < 1024 {
+            return invalid("stomp.max_frame_bytes must be at least 1024");
+        }
+        if s.max_subscriptions == 0
+            || s.max_sessions == 0
+            || s.session_queue_capacity == 0
+            || s.max_consecutive_drops == 0
+            || s.inbound_frames_per_second == 0
+            || s.inbound_burst == 0
+        {
+            return invalid("stomp.* limits must all be at least 1");
+        }
+        if s.connect_timeout.is_zero() || s.write_timeout.is_zero() {
+            return invalid("stomp.connect_timeout and stomp.write_timeout must be greater than zero");
+        }
+        Ok(())
+    }
+}
+
+fn strip_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = value.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &value[prefix.len()..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STRONG: &str = "0123456789abcdef0123456789abcdef-strong";
+
+    #[test]
+    fn defaults_are_as_documented() {
+        let s = Settings::default();
+        assert_eq!(s.server.bind.to_string(), "0.0.0.0:8080");
+        assert!(s.server.cors_allowed_origins.is_empty());
+        assert_eq!(s.auth.ttl, Duration::from_secs(12 * 3600));
+        assert!(!s.auth.dev_login);
+        assert_eq!(s.tick.interval, Duration::from_secs(5));
+        assert_eq!(s.tick.negotiation_timeout, Duration::from_secs(3));
+        assert_eq!(s.tick.action_timeout, Duration::from_secs(8));
+        assert_eq!(s.tick.negotiation_rounds, 1);
+        assert_eq!(s.agent.provider, AgentProvider::Ollama);
+        assert!(!s.demo.autostart);
+        assert_eq!(s.log.format, LogFormat::Json);
+    }
+
+    #[test]
+    fn shipped_default_toml_matches_builtin_defaults() {
+        let shipped = include_str!("../config/default.toml");
+        let parsed = Settings::from_sources(shipped, &[]).expect("default.toml parses");
+        assert_eq!(parsed, Settings::default());
+    }
+
+    #[test]
+    fn toml_then_env_layering() {
+        let toml = r#"
+            [server]
+            bind = "127.0.0.1:9000"
+            request_timeout = "45s"
+            [auth]
+            ttl = "1h"
+            [agent]
+            provider = "openai"
+            [agent.models]
+            small = "tiny"
+        "#;
+        let s = Settings::from_sources(
+            toml,
+            &[
+                ("STELLAR_AUTH__TTL", "30m"),
+                ("STELLAR_AUTH__DEV_LOGIN", "true"),
+                ("STELLAR_AGENT__MODELS__LARGE", "huge"),
+                ("STELLAR_SERVER__CORS_ALLOWED_ORIGINS", "[\"http://localhost:4200\"]"),
+                ("STELLAR_TICK__NEGOTIATION_ROUNDS", "3"),
+                ("STELLAR_DEMO__SEED", "7"),
+                ("STELLAR_CONFIG", "/ignored"),
+            ],
+        )
+        .expect("loads");
+        assert_eq!(s.server.bind.to_string(), "127.0.0.1:9000");
+        assert_eq!(s.server.request_timeout, Duration::from_secs(45));
+        assert_eq!(s.auth.ttl, Duration::from_secs(1800), "env overrides file");
+        assert!(s.auth.dev_login);
+        assert_eq!(s.agent.provider, AgentProvider::Openai);
+        assert_eq!(s.agent.models.small, "tiny");
+        assert_eq!(s.agent.models.large, "huge");
+        assert_eq!(s.agent.models.medium, AgentModels::default().medium);
+        assert_eq!(s.server.cors_allowed_origins, ["http://localhost:4200"]);
+        assert_eq!(s.tick.negotiation_rounds, 3);
+        assert_eq!(s.demo.seed, 7);
+    }
+
+    #[test]
+    fn unknown_keys_and_bad_values_are_rejected() {
+        assert!(Settings::from_sources("[server]\nbogus = 1", &[]).is_err());
+        assert!(Settings::from_sources("[tick]\ninterval = \"soon\"", &[]).is_err());
+        assert!(Settings::from_sources("[agent]\nprovider = \"skynet\"", &[]).is_err());
+        assert!(Settings::from_sources("", &[("STELLAR_LOG__FORMAT", "xml")]).is_err());
+    }
+
+    fn with_auth(dev_login: bool, secret: Option<&str>) -> Settings {
+        let mut s = Settings::default();
+        s.auth.dev_login = dev_login;
+        s.auth.jwt_secret = secret.map(Secret::new);
+        s
+    }
+
+    #[test]
+    fn production_requires_a_strong_non_placeholder_secret() {
+        assert!(with_auth(false, None).validate().is_err(), "missing");
+        assert!(with_auth(false, Some("")).validate().is_err(), "empty");
+        assert!(with_auth(false, Some("short")).validate().is_err(), "short");
+        assert!(
+            with_auth(false, Some(DEV_JWT_SECRET)).validate().is_err(),
+            "placeholder"
+        );
+        assert!(with_auth(false, Some(STRONG)).validate().is_ok());
+    }
+
+    #[test]
+    fn dev_login_boots_without_a_secret_using_the_placeholder() {
+        let s = with_auth(true, None);
+        assert!(s.validate().is_ok());
+        assert_eq!(
+            s.auth.effective_secret().expect("dev secret").expose(),
+            DEV_JWT_SECRET
+        );
+        assert!(with_auth(false, None).auth.effective_secret().is_none());
+        assert_eq!(
+            with_auth(true, Some(STRONG))
+                .auth
+                .effective_secret()
+                .expect("configured")
+                .expose(),
+            STRONG
+        );
+    }
+
+    #[test]
+    fn validation_error_never_echoes_the_secret() {
+        let err = with_auth(false, Some("hunter2-too-short"))
+            .validate()
+            .expect_err("short secret");
+        assert!(!err.to_string().contains("hunter2"));
+    }
+
+    #[test]
+    fn secrets_are_redacted_in_debug() {
+        let mut s = with_auth(false, Some(STRONG));
+        s.agent.api_key = Some(Secret::new("sk-very-secret"));
+        s.database.url = Some(Secret::new("postgres://u:pw-secret@db/x"));
+        let debug = format!("{s:?}");
+        assert!(!debug.contains(STRONG));
+        assert!(!debug.contains("sk-very-secret"));
+        assert!(!debug.contains("pw-secret"));
+        assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn other_invalid_values_are_refused() {
+        let mut s = with_auth(true, None);
+        s.stomp.max_subscriptions = 0;
+        assert!(s.validate().is_err());
+        let mut s = with_auth(true, None);
+        s.agent.temperature = 9.0;
+        assert!(s.validate().is_err());
+        let mut s = with_auth(true, None);
+        s.server.request_timeout = Duration::ZERO;
+        assert!(s.validate().is_err());
+    }
+}

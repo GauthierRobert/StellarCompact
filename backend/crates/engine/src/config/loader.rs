@@ -1,0 +1,525 @@
+//! Parsing, validation and the embedded profiles.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::Deserialize;
+
+use crate::compat::{is_blank, java_trim};
+
+use super::{
+    BalanceProfile, Combat, Construction, Diplomacy, Diplomatic, Domination, Economic, Espionage,
+    HomePlacement, Influence, Kardashev, Market, Movement, Population, Production, Progression,
+    Reputation, Resources, ScoreWeights, Season, Survival, Tech, Tick, Victory, VictoryKind,
+    Wonder,
+};
+
+/// The shipped `small-default` profile (seconds-scale ticks, open-entry funnel).
+pub const SMALL_DEFAULT_JSON: &str = include_str!("../../balance/small-default.json");
+
+/// The shipped `large-persistent` profile (minutes-scale ticks, gated campaign).
+pub const LARGE_PERSISTENT_JSON: &str = include_str!("../../balance/large-persistent.json");
+
+/// A balance profile could not be loaded.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BalanceError {
+    /// The JSON text was empty or whitespace.
+    #[error("balance profile JSON is null/blank")]
+    Blank,
+    /// The JSON was malformed, had an unknown key or a missing required field.
+    #[error("balance profile JSON is invalid: {0}")]
+    Parse(String),
+    /// The profile parsed but a group is missing or a value is out of range.
+    #[error("{0}")]
+    Invalid(String),
+    /// No embedded profile has this name.
+    #[error("unknown embedded balance profile '{0}'")]
+    UnknownProfile(String),
+    /// The profile file could not be read.
+    #[error("could not read balance profile {path}: {message}")]
+    Io {
+        /// Path that was read.
+        path: String,
+        /// The I/O error text.
+        message: String,
+    },
+}
+
+type Checked<T = ()> = Result<T, BalanceError>;
+
+fn require(ok: bool, message: impl FnOnce() -> String) -> Checked {
+    if ok {
+        Ok(())
+    } else {
+        Err(BalanceError::Invalid(message()))
+    }
+}
+
+fn check(ok: bool, message: &'static str) -> Checked {
+    require(ok, || message.to_owned())
+}
+
+fn req<T>(value: Option<T>, what: &str) -> Checked<T> {
+    value.ok_or_else(|| BalanceError::Invalid(format!("missing required group: {what}")))
+}
+
+fn prob(x: f64) -> bool {
+    (0.0..=1.0).contains(&x)
+}
+
+fn pct(x: f64) -> bool {
+    x > 0.0 && x <= 1.0
+}
+
+/// True iff `name` is one of the four tradeable physical resources (Influence is
+/// never market-traded).
+fn is_physical_resource(name: &str) -> bool {
+    let upper = java_trim(name).to_uppercase();
+    matches!(upper.as_str(), "ENERGY" | "MINERALS" | "FOOD" | "TECH")
+}
+
+// ---- wire shapes: groups whose presence is checked by validation, not parsing ----
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawProfile {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    version: i32,
+    #[serde(default)]
+    resources: Option<Resources>,
+    #[serde(default)]
+    population: Option<Population>,
+    #[serde(default)]
+    market: Option<Market>,
+    #[serde(default)]
+    construction: Option<Construction>,
+    #[serde(default)]
+    combat: Option<Combat>,
+    #[serde(default)]
+    movement: Option<Movement>,
+    #[serde(default)]
+    tech: Option<Tech>,
+    #[serde(default)]
+    diplomacy: Option<RawDiplomacy>,
+    #[serde(default)]
+    victory: Option<RawVictory>,
+    #[serde(default)]
+    tick: Option<Tick>,
+    #[serde(default)]
+    home_placement: Option<HomePlacement>,
+    #[serde(default)]
+    espionage: Option<Espionage>,
+    #[serde(default)]
+    influence: Option<Influence>,
+    #[serde(default)]
+    progression: Option<Progression>,
+    #[serde(default)]
+    season: Option<Season>,
+    #[serde(default)]
+    production: Option<Production>,
+    #[serde(default)]
+    kardashev: Option<Kardashev>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawDiplomacy {
+    #[serde(default)]
+    reputation: Option<Reputation>,
+    treaty_enforcement: BTreeMap<String, f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawVictory {
+    #[serde(default)]
+    active: Option<VictoryKind>,
+    #[serde(default)]
+    condition_enabled: bool,
+    #[serde(default)]
+    elimination_enabled: bool,
+    #[serde(default)]
+    domination: Option<Domination>,
+    #[serde(default)]
+    economic: Option<Economic>,
+    #[serde(default)]
+    diplomatic: Option<Diplomatic>,
+    #[serde(default)]
+    survival: Option<Survival>,
+    #[serde(default)]
+    wonder: Option<Wonder>,
+    #[serde(default)]
+    score_weights: Option<ScoreWeights>,
+    #[serde(default)]
+    hard_tick_limit: i32,
+}
+
+// ---- per-group range checks, shared by loading and `BalanceProfile::validate` ----
+
+fn check_identity(name: &str, version: i32) -> Checked {
+    check(!is_blank(name), "name must be non-blank")?;
+    check(version > 0, "version must be positive")
+}
+
+fn check_resources(r: &Resources) -> Checked {
+    check(!r.biome_yields.is_empty(), "resources.biomeYields must be non-empty")?;
+    check(!r.upkeep.is_empty(), "resources.upkeep must be non-empty")?;
+    check(
+        r.deficit_attrition_rate > 0.0 && r.deficit_attrition_rate <= 1.0,
+        "resources.deficitAttritionRate must be in (0,1]",
+    )
+}
+
+fn check_population(p: &Population) -> Checked {
+    check(p.growth_per_food_surplus > 0.0, "population.growthPerFoodSurplus must be > 0")?;
+    check(p.decline_per_food_deficit >= 0.0, "population.declinePerFoodDeficit must be >= 0")?;
+    check(p.production_per_pop >= 0.0, "population.productionPerPop must be >= 0")?;
+    check(p.base_cap >= 0, "population.baseCap must be >= 0")?;
+    check(!p.cap_by_building.is_empty(), "population.capByBuilding must be non-empty")
+}
+
+fn check_production(p: &Production) -> Checked {
+    check(p.mine_soft_cap_per_planet >= 0, "production.mineSoftCapPerPlanet must be >= 0")?;
+    check(prob(p.mine_taper_factor), "production.mineTaperFactor must be in [0,1]")?;
+    check(prob(p.energy_brownout_factor), "production.energyBrownoutFactor must be in [0,1]")
+}
+
+fn check_market(m: &Market) -> Checked {
+    check(!is_blank(&m.match_policy), "market.matchPolicy must be set")?;
+    check(m.route_influence_per_volume > 0.0, "market.routeInfluencePerVolume must be > 0")?;
+    check(!is_blank(&m.currency), "market.currency must be set")?;
+    require(is_physical_resource(&m.currency), || {
+        format!(
+            "market.currency must be a physical resource (ENERGY|MINERALS|FOOD|TECH), was '{}'",
+            m.currency
+        )
+    })
+}
+
+fn check_construction(c: &Construction) -> Checked {
+    check(!c.build_times.is_empty(), "construction.buildTimes must be non-empty")?;
+    check(!c.costs.is_empty(), "construction.costs must be non-empty")?;
+    c.build_times.iter().try_for_each(|(key, ticks)| {
+        require(*ticks > 0, || format!("construction.buildTimes.{key} must be > 0"))
+    })
+}
+
+fn check_combat(c: &Combat) -> Checked {
+    check(!c.tier_multipliers.is_empty(), "combat.tierMultipliers must be non-empty")?;
+    let &[lo, hi] = c.variance_band.as_slice() else {
+        return Err(BalanceError::Invalid("combat.varianceBand must be [lo, hi]".to_owned()));
+    };
+    check(
+        lo >= 0.0 && lo < hi && hi <= 1.0,
+        "combat.varianceBand must satisfy 0 <= lo < hi <= 1",
+    )?;
+    check(c.defense_platform_bonus >= 1.0, "combat.defensePlatformBonus must be >= 1")?;
+    check(prob(c.occupation_loyalty_penalty), "combat.occupationLoyaltyPenalty must be in [0,1]")?;
+    check(c.war_exhaustion_per_loss > 0.0, "combat.warExhaustionPerLoss must be > 0")
+}
+
+fn check_tech(t: &Tech) -> Checked {
+    check(!t.costs.is_empty(), "tech.costs must be non-empty")?;
+    check(!t.times.is_empty(), "tech.times must be non-empty")?;
+    check(!t.multipliers.is_empty(), "tech.multipliers must be non-empty")?;
+    t.times
+        .iter()
+        .try_for_each(|(key, ticks)| require(*ticks > 0, || format!("tech.times.{key} must be > 0")))
+}
+
+fn check_reputation(r: &Reputation) -> Checked {
+    check(r.gain_honour_treaty > 0.0, "diplomacy.reputation.gainHonourTreaty must be > 0")?;
+    check(r.penalty_break_treaty > 0.0, "diplomacy.reputation.penaltyBreakTreaty must be > 0")?;
+    check(r.penalty_unprovoked_war > 0.0, "diplomacy.reputation.penaltyUnprovokedWar must be > 0")?;
+    check(
+        r.espionage_detected_penalty > 0.0,
+        "diplomacy.reputation.espionageDetectedPenalty must be > 0",
+    )
+}
+
+fn check_treaty_enforcement(weights: &BTreeMap<String, f64>) -> Checked {
+    check(!weights.is_empty(), "diplomacy.treatyEnforcement must be non-empty")
+}
+
+fn check_domination(d: Domination) -> Checked {
+    check(pct(d.system_pct), "victory.domination.systemPct must be in (0,1]")
+}
+
+fn check_economic(e: Economic) -> Checked {
+    check(e.influence_target > 0.0, "victory.economic.influenceTarget must be > 0")?;
+    check(e.or_top_for_ticks > 0, "victory.economic.orTopForTicks must be > 0")
+}
+
+fn check_diplomatic(d: Diplomatic) -> Checked {
+    check(pct(d.alliance_majority_pct), "victory.diplomatic.allianceMajorityPct must be in (0,1]")
+}
+
+fn check_survival(s: Survival) -> Checked {
+    check(s.tick_limit > 0, "victory.survival.tickLimit must be > 0")
+}
+
+fn check_wonder(w: Wonder) -> Checked {
+    check(w.stages > 0, "victory.wonder.stages must be > 0")?;
+    check(w.hold_ticks > 0, "victory.wonder.holdTicks must be > 0")
+}
+
+fn check_hard_tick_limit(limit: i32) -> Checked {
+    check(limit >= 0, "victory.hardTickLimit must be >= 0 (0 disables it)")
+}
+
+fn check_tick(t: Tick) -> Checked {
+    check(t.interval_ms > 0, "tick.intervalMs must be > 0")?;
+    check(t.negotiation_rounds > 0, "tick.negotiationRounds must be > 0")?;
+    check(t.phase_timeout_ms > 0, "tick.phaseTimeoutMs must be > 0")
+}
+
+fn check_espionage(e: &Espionage) -> Checked {
+    e.success_base.iter().try_for_each(|(key, odds)| {
+        require(prob(*odds), || format!("espionage.successBase.{key} must be in [0,1]"))
+    })?;
+    e.detection_base.iter().try_for_each(|(key, odds)| {
+        require(prob(*odds), || format!("espionage.detectionBase.{key} must be in [0,1]"))
+    })?;
+    check(
+        e.counter_intel_success_penalty >= 0.0,
+        "espionage.counterIntelSuccessPenalty must be >= 0",
+    )?;
+    check(
+        e.counter_intel_detection_bonus >= 0.0,
+        "espionage.counterIntelDetectionBonus must be >= 0",
+    )?;
+    check(prob(e.steal_resource_fraction), "espionage.stealResourceFraction must be in [0,1]")?;
+    check(e.unrest_population_loss >= 0, "espionage.unrestPopulationLoss must be >= 0")?;
+    check(prob(e.unrest_loyalty_loss), "espionage.unrestLoyaltyLoss must be in [0,1]")
+}
+
+fn check_progression(p: &Progression) -> Checked {
+    require(p.size_class == "SMALL" || p.size_class == "LARGE", || {
+        format!("progression.sizeClass must be SMALL or LARGE, was '{}'", p.size_class)
+    })?;
+    check(p.seat_threshold_score >= 0.0, "progression.seatThresholdScore must be >= 0")?;
+    check(prob(p.reputation_carry_weight), "progression.reputationCarryWeight must be in [0,1]")
+}
+
+fn check_home_placement(h: &HomePlacement) -> Checked {
+    check(h.faction_count >= 1, "homePlacement.factionCount must be >= 1")?;
+    check(h.min_separation_hops >= 1, "homePlacement.minSeparationHops must be >= 1")?;
+    check(h.neighbourhood_hops >= 0, "homePlacement.neighbourhoodHops must be >= 0")?;
+    check(
+        prob(h.quality_tolerance_fraction),
+        "homePlacement.qualityToleranceFraction must be in [0,1]",
+    )?;
+    check(!is_blank(&h.home_biome), "homePlacement.homeBiome must be set")?;
+    check(h.min_home_planet_count >= 1, "homePlacement.minHomePlanetCount must be >= 1")?;
+    check(h.min_home_biome_yield >= 0.0, "homePlacement.minHomeBiomeYield must be >= 0")
+}
+
+impl TryFrom<RawProfile> for BalanceProfile {
+    type Error = BalanceError;
+
+    /// Normalises and validates group by group, in the documented order, so the
+    /// first problem reported is the same whichever way a profile is checked.
+    fn try_from(raw: RawProfile) -> Checked<Self> {
+        let name = raw.name.unwrap_or_default();
+        check_identity(&name, raw.version)?;
+
+        let resources = req(raw.resources, "resources")?;
+        check_resources(&resources)?;
+
+        let population = req(raw.population, "population")?;
+        check_population(&population)?;
+
+        let production = raw.production.unwrap_or_default().normalized();
+        check_production(&production)?;
+
+        let market = req(raw.market, "market")?.normalized();
+        check_market(&market)?;
+
+        let construction = req(raw.construction, "construction")?;
+        check_construction(&construction)?;
+
+        let combat = req(raw.combat, "combat")?.normalized();
+        check_combat(&combat)?;
+
+        let tech = req(raw.tech, "tech")?;
+        check_tech(&tech)?;
+
+        let raw_diplomacy = req(raw.diplomacy, "diplomacy")?;
+        let reputation = req(raw_diplomacy.reputation, "diplomacy.reputation")?;
+        check_reputation(&reputation)?;
+        check_treaty_enforcement(&raw_diplomacy.treaty_enforcement)?;
+        let diplomacy = Diplomacy::new(reputation, raw_diplomacy.treaty_enforcement);
+
+        let v = req(raw.victory, "victory")?;
+        let domination = req(v.domination, "victory.domination")?;
+        check_domination(domination)?;
+        let economic = req(v.economic, "victory.economic")?;
+        check_economic(economic)?;
+        let diplomatic = req(v.diplomatic, "victory.diplomatic")?;
+        check_diplomatic(diplomatic)?;
+        let survival = req(v.survival, "victory.survival")?;
+        check_survival(survival)?;
+        let wonder = req(v.wonder, "victory.wonder")?;
+        check_wonder(wonder)?;
+        let score_weights = req(v.score_weights, "victory.scoreWeights")?;
+        check_hard_tick_limit(v.hard_tick_limit)?;
+        let victory = Victory {
+            active: v.active.unwrap_or(VictoryKind::Survival),
+            condition_enabled: v.condition_enabled,
+            elimination_enabled: v.elimination_enabled,
+            domination,
+            economic,
+            diplomatic,
+            survival,
+            wonder,
+            score_weights,
+            hard_tick_limit: v.hard_tick_limit,
+        };
+
+        let tick = req(raw.tick, "tick")?;
+        check_tick(tick)?;
+
+        let espionage = raw.espionage.unwrap_or_default().normalized();
+        check_espionage(&espionage)?;
+
+        let progression = raw.progression.unwrap_or_default().normalized();
+        check_progression(&progression)?;
+
+        let home_placement = raw.home_placement.unwrap_or_default().normalized();
+        check_home_placement(&home_placement)?;
+
+        Ok(Self {
+            name,
+            version: raw.version,
+            resources,
+            population,
+            market,
+            construction,
+            combat,
+            movement: raw.movement.unwrap_or_default(),
+            tech,
+            diplomacy,
+            victory,
+            tick,
+            home_placement,
+            espionage,
+            influence: raw.influence.unwrap_or_default().normalized(),
+            progression,
+            season: raw.season.unwrap_or_default().normalized(),
+            production,
+            kardashev: raw.kardashev.unwrap_or_default().normalized(),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for BalanceProfile {
+    /// Deserialising always normalises and validates (see
+    /// [`BalanceProfile::from_json`] for the error-typed entry point).
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawProfile::deserialize(deserializer)?;
+        Self::try_from(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+impl BalanceProfile {
+    /// Parses and validates a profile from JSON text.
+    ///
+    /// # Errors
+    /// * [`BalanceError::Blank`] — empty/whitespace input;
+    /// * [`BalanceError::Parse`] — malformed JSON, an unknown key (a mistyped or
+    ///   stale key is never silently ignored) or a missing required table;
+    /// * [`BalanceError::Invalid`] — a missing group or an out-of-range value,
+    ///   named in the message.
+    pub fn from_json(json: &str) -> Result<Self, BalanceError> {
+        if is_blank(json) {
+            return Err(BalanceError::Blank);
+        }
+        let raw: RawProfile =
+            serde_json::from_str(json).map_err(|e| BalanceError::Parse(e.to_string()))?;
+        Self::try_from(raw)
+    }
+
+    /// Reads, parses and validates a profile file.
+    ///
+    /// This is the crate's only filesystem access: a start-up convenience for
+    /// hosts that override the embedded profiles. Nothing in validation or
+    /// resolution ever calls it.
+    ///
+    /// # Errors
+    /// [`BalanceError::Io`] if the file cannot be read, otherwise as
+    /// [`Self::from_json`].
+    pub fn from_path(path: impl AsRef<Path>) -> Result<Self, BalanceError> {
+        let path = path.as_ref();
+        let json = std::fs::read_to_string(path).map_err(|e| BalanceError::Io {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        Self::from_json(&json)
+    }
+
+    /// Names of the profiles embedded in the crate.
+    pub const EMBEDDED_NAMES: [&'static str; 2] = ["small-default", "large-persistent"];
+
+    /// Loads an embedded profile by name.
+    ///
+    /// # Errors
+    /// [`BalanceError::UnknownProfile`] for a name not in
+    /// [`Self::EMBEDDED_NAMES`].
+    pub fn embedded(name: &str) -> Result<Self, BalanceError> {
+        match name {
+            "small-default" => Self::from_json(SMALL_DEFAULT_JSON),
+            "large-persistent" => Self::from_json(LARGE_PERSISTENT_JSON),
+            other => Err(BalanceError::UnknownProfile(other.to_owned())),
+        }
+    }
+
+    /// The embedded `small-default` profile.
+    ///
+    /// # Panics
+    /// Never in a released build: the embedded JSON is validated by the crate's
+    /// tests.
+    #[must_use]
+    pub fn small_default() -> Self {
+        Self::from_json(SMALL_DEFAULT_JSON).expect("embedded small-default profile is valid")
+    }
+
+    /// The embedded `large-persistent` profile.
+    ///
+    /// # Panics
+    /// Never in a released build: the embedded JSON is validated by the crate's
+    /// tests.
+    #[must_use]
+    pub fn large_persistent() -> Self {
+        Self::from_json(LARGE_PERSISTENT_JSON).expect("embedded large-persistent profile is valid")
+    }
+
+    /// Asserts the presence and sanity of every tunable group of a profile built
+    /// in code (loading already does this).
+    ///
+    /// # Errors
+    /// [`BalanceError::Invalid`] naming the first offending value.
+    pub fn validate(&self) -> Result<(), BalanceError> {
+        check_identity(&self.name, self.version)?;
+        check_resources(&self.resources)?;
+        check_population(&self.population)?;
+        check_production(&self.production)?;
+        check_market(&self.market)?;
+        check_construction(&self.construction)?;
+        check_combat(&self.combat)?;
+        check_tech(&self.tech)?;
+        check_reputation(&self.diplomacy.reputation)?;
+        check_treaty_enforcement(&self.diplomacy.treaty_enforcement)?;
+        check_domination(self.victory.domination)?;
+        check_economic(self.victory.economic)?;
+        check_diplomatic(self.victory.diplomatic)?;
+        check_survival(self.victory.survival)?;
+        check_wonder(self.victory.wonder)?;
+        check_hard_tick_limit(self.victory.hard_tick_limit)?;
+        check_tick(self.tick)?;
+        check_espionage(&self.espionage)?;
+        check_progression(&self.progression)?;
+        check_home_placement(&self.home_placement)
+    }
+}

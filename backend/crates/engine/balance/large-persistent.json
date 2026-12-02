@@ -1,0 +1,353 @@
+{
+  "name": "large-persistent",
+  "version": 1,
+  "resources": {
+    "biomeYields": {
+      "oceanic":  { "energy": 1.0, "minerals": 0.0, "food": 8.0, "tech": 0.0, "influence": 0.0 },
+      "terran":   { "energy": 1.0, "minerals": 1.0, "food": 5.0, "tech": 0.0, "influence": 0.0 },
+      "arid":     { "energy": 1.0, "minerals": 5.0, "food": 1.0, "tech": 0.0, "influence": 0.0 },
+      "volcanic": { "energy": 4.0, "minerals": 6.0, "food": 0.0, "tech": 0.0, "influence": 0.0 },
+      "desert":   { "energy": 6.0, "minerals": 1.0, "food": 0.0, "tech": 0.0, "influence": 0.0 },
+      "gas":      { "energy": 8.0, "minerals": 0.0, "food": 0.0, "tech": 0.0, "influence": 0.0 },
+      "frozen":   { "energy": 0.0, "minerals": 1.0, "food": 0.0, "tech": 5.0, "influence": 0.0 },
+      "toxic":    { "energy": 1.0, "minerals": 2.0, "food": 0.0, "tech": 2.0, "influence": 0.0 }
+    },
+    "upkeep": {
+      "mine":            { "energy": 1.0, "minerals": 0.0, "food": 0.0, "tech": 0.0, "influence": 0.0 },
+      "solarArray":      { "energy": 0.0, "minerals": 0.0, "food": 0.0, "tech": 0.0, "influence": 0.0 },
+      "farm":            { "energy": 1.0, "minerals": 0.0, "food": 0.0, "tech": 0.0, "influence": 0.0 },
+      "researchLab":     { "energy": 3.0, "minerals": 0.0, "food": 0.0, "tech": 0.0, "influence": 0.0 },
+      "marketHub":       { "energy": 3.0, "minerals": 0.0, "food": 0.0, "tech": 0.0, "influence": 0.0 },
+      "shipyard":        { "energy": 3.0, "minerals": 0.0, "food": 0.0, "tech": 0.0, "influence": 0.0 },
+      "defensePlatform": { "energy": 3.0, "minerals": 0.0, "food": 0.0, "tech": 0.0, "influence": 0.0 },
+      "monument":        { "energy": 2.0, "minerals": 0.0, "food": 0.0, "tech": 0.0, "influence": 0.0 },
+      "terraformer":     { "energy": 4.0, "minerals": 0.0, "food": 0.0, "tech": 0.0, "influence": 0.0 },
+      "scout":           { "energy": 1.0, "minerals": 0.0, "food": 1.0, "tech": 0.0, "influence": 0.0 },
+      "corvette":        { "energy": 1.0, "minerals": 0.0, "food": 1.0, "tech": 0.0, "influence": 0.0 },
+      "cruiser":         { "energy": 2.0, "minerals": 0.0, "food": 2.0, "tech": 0.0, "influence": 0.0 },
+      "capital":         { "energy": 6.0, "minerals": 0.0, "food": 5.0, "tech": 0.0, "influence": 0.0 },
+      "freighter":       { "energy": 1.0, "minerals": 0.0, "food": 1.0, "tech": 0.0, "influence": 0.0 }
+    },
+    "deficitAttritionRate": 0.07
+  },
+  "population": {
+    "growthPerFoodSurplus": 0.15,
+    "declinePerFoodDeficit": 0.35,
+    "productionPerPop": 0.08,
+    "baseCap": 8,
+    "capByBuilding": {
+      "farm": 4,
+      "marketHub": 2,
+      "monument": 3,
+      "researchLab": 2
+    }
+  },
+  "production": {
+    "mineSoftCapPerPlanet": 4,
+    "mineTaperFactor": 0.6,
+    "energyBrownoutFactor": 0.4
+  },
+  "market": {
+    "matchPolicy": "priceTimePriority",
+    "routeInfluencePerVolume": 0.75,
+    "currency": "ENERGY",
+    "blockadeThroughputFactor": 0.85,
+    "raidStealFraction": 0.6
+  },
+  "construction": {
+    "buildTimes": {
+      "mine": 8,
+      "solarArray": 8,
+      "farm": 8,
+      "researchLab": 10,
+      "marketHub": 12,
+      "shipyard": 12,
+      "defensePlatform": 10,
+      "monument": 30,
+      "terraformerStep": 18,
+      "orbitalLattice": 60,
+      "dysonSwarm": 160,
+      "stellarEngine": 140,
+      "matrioshkaBrain": 120,
+      "blackHoleTap": 240
+    },
+    "costs": {
+      "mine":            { "energy": 0.0, "minerals": 40.0,  "food": 0.0, "tech": 0.0,  "influence": 0.0 },
+      "solarArray":      { "energy": 0.0, "minerals": 40.0,  "food": 0.0, "tech": 0.0,  "influence": 0.0 },
+      "farm":            { "energy": 0.0, "minerals": 35.0,  "food": 0.0, "tech": 0.0,  "influence": 0.0 },
+      "researchLab":     { "energy": 0.0, "minerals": 70.0,  "food": 0.0, "tech": 15.0, "influence": 0.0 },
+      "marketHub":       { "energy": 0.0, "minerals": 90.0,  "food": 0.0, "tech": 15.0, "influence": 0.0 },
+      "shipyard":        { "energy": 0.0, "minerals": 100.0, "food": 0.0, "tech": 25.0, "influence": 0.0 },
+      "defensePlatform": { "energy": 0.0, "minerals": 90.0,  "food": 0.0, "tech": 15.0, "influence": 0.0 },
+      "monument":        { "energy": 0.0, "minerals": 250.0, "food": 0.0, "tech": 80.0, "influence": 0.0 },
+      "terraformer":     { "energy": 0.0, "minerals": 120.0,  "food": 0.0, "tech": 50.0,  "influence": 0.0 },
+      "orbitalLattice":  { "energy": 0.0, "minerals": 500.0,  "food": 0.0, "tech": 120.0, "influence": 0.0 },
+      "dysonSwarm":      { "energy": 0.0, "minerals": 2000.0, "food": 0.0, "tech": 500.0, "influence": 0.0 },
+      "stellarEngine":   { "energy": 0.0, "minerals": 1500.0, "food": 0.0, "tech": 450.0, "influence": 0.0 },
+      "matrioshkaBrain": { "energy": 0.0, "minerals": 1400.0, "food": 0.0, "tech": 600.0, "influence": 0.0 },
+      "blackHoleTap":    { "energy": 0.0, "minerals": 3500.0, "food": 0.0, "tech": 900.0, "influence": 0.0 }
+    },
+    "terraformChain": {
+      "toxic": "arid",
+      "arid": "terran",
+      "volcanic": "arid",
+      "frozen": "terran",
+      "terran": "oceanic"
+    }
+  },
+  "combat": {
+    "tierMultipliers": {
+      "scout": 0.5,
+      "corvette": 1.0,
+      "cruiser": 2.5,
+      "capital": 6.0,
+      "freighter": 0.0
+    },
+    "varianceBand": [0.35, 0.65],
+    "defensePlatformBonus": 1.6,
+    "occupationLoyaltyPenalty": 0.6,
+    "warExhaustionPerLoss": 1.0,
+    "shipAttack": {
+      "scout": 1.0,
+      "corvette": 3.0,
+      "cruiser": 6.0,
+      "capital": 12.0,
+      "freighter": 0.0
+    },
+    "shipDefense": {
+      "scout": 1.0,
+      "corvette": 3.0,
+      "cruiser": 7.0,
+      "capital": 14.0,
+      "freighter": 1.0
+    },
+    "stanceAttackMod": {
+      "AGGRESSIVE": 1.35,
+      "BALANCED": 1.0,
+      "DEFENSIVE": 0.65,
+      "EVASIVE": 0.5
+    },
+    "stanceDefenseMod": {
+      "AGGRESSIVE": 0.75,
+      "BALANCED": 1.0,
+      "DEFENSIVE": 1.35,
+      "EVASIVE": 1.15
+    },
+    "terrainDefenseMod": 1.3,
+    "lossFractionWinner": 0.3,
+    "lossFractionLoser": 0.8
+  },
+  "movement": {
+    "energyCostPerLaneTick": 0.75,
+    "interceptionEnabled": true
+  },
+  "tech": {
+    "costs": {
+      "improvedExtraction": 60.0,
+      "hydroponics": 60.0,
+      "marketNetworks": 80.0,
+      "colonialLogistics": 80.0,
+      "terraformingI": 100.0,
+      "corvetteDoctrine": 60.0,
+      "cruiserDoctrine": 120.0,
+      "capitalDoctrine": 240.0,
+      "targetingSystems": 110.0,
+      "shielding": 110.0,
+      "diplomaticCorps": 80.0,
+      "intelligenceAgency": 110.0,
+      "monumentalWorks": 200.0,
+      "orbitalCollectors": 150.0,
+      "planetaryUnification": 1400.0,
+      "dysonTheory": 350.0,
+      "matrioshkaMinds": 800.0,
+      "starLifting": 800.0,
+      "stellarMastery": 3000.0,
+      "blackHoleForge": 800.0,
+      "galacticAscendancy": 5500.0
+    },
+    "times": {
+      "improvedExtraction": 12,
+      "hydroponics": 12,
+      "marketNetworks": 15,
+      "colonialLogistics": 15,
+      "terraformingI": 20,
+      "corvetteDoctrine": 12,
+      "cruiserDoctrine": 20,
+      "capitalDoctrine": 36,
+      "targetingSystems": 18,
+      "shielding": 18,
+      "diplomaticCorps": 15,
+      "intelligenceAgency": 18,
+      "monumentalWorks": 30,
+      "orbitalCollectors": 24,
+      "planetaryUnification": 240,
+      "dysonTheory": 60,
+      "matrioshkaMinds": 140,
+      "starLifting": 140,
+      "stellarMastery": 480,
+      "blackHoleForge": 140,
+      "galacticAscendancy": 800
+    },
+    "multipliers": {
+      "improvedExtraction": 1.25,
+      "hydroponics": 1.25,
+      "marketNetworks": 1.5,
+      "colonialLogistics": 0.8,
+      "targetingSystems": 1.2,
+      "shielding": 1.2,
+      "diplomaticCorps": 1.25
+    },
+    "prereqs": {
+      "improvedExtraction": [],
+      "hydroponics": [],
+      "marketNetworks": [],
+      "colonialLogistics": [],
+      "terraformingI": ["improvedExtraction"],
+      "corvetteDoctrine": [],
+      "cruiserDoctrine": ["corvetteDoctrine"],
+      "capitalDoctrine": ["cruiserDoctrine"],
+      "targetingSystems": ["corvetteDoctrine"],
+      "shielding": ["corvetteDoctrine"],
+      "diplomaticCorps": [],
+      "intelligenceAgency": ["diplomaticCorps"],
+      "monumentalWorks": ["marketNetworks"],
+      "orbitalCollectors": ["marketNetworks"],
+      "planetaryUnification": ["orbitalCollectors"],
+      "dysonTheory": ["orbitalCollectors"],
+      "matrioshkaMinds": ["dysonTheory"],
+      "starLifting": ["dysonTheory", "capitalDoctrine"],
+      "stellarMastery": ["starLifting"],
+      "blackHoleForge": ["starLifting"],
+      "galacticAscendancy": ["blackHoleForge"]
+    },
+    "unlocks": {
+      "corvetteDoctrine": ["corvette"],
+      "cruiserDoctrine": ["cruiser"],
+      "capitalDoctrine": ["capital"],
+      "marketNetworks": ["marketHub"],
+      "monumentalWorks": ["monument"],
+      "orbitalCollectors": ["orbitalLattice"],
+      "dysonTheory": ["dysonSwarm"],
+      "matrioshkaMinds": ["matrioshkaBrain"],
+      "starLifting": ["stellarEngine"],
+      "blackHoleForge": ["blackHoleTap"]
+    }
+  },
+  "diplomacy": {
+    "reputation": {
+      "gainHonourTreaty": 5.0,
+      "penaltyBreakTreaty": 0.5,
+      "penaltyUnprovokedWar": 20.0,
+      "espionageDetectedPenalty": 10.0
+    },
+    "treatyEnforcement": {
+      "ceasefire": 1.0,
+      "nonAggression": 1.5,
+      "tradePact": 1.0,
+      "defensivePact": 2.0,
+      "alliance": 3.0,
+      "vassalage": 2.5
+    }
+  },
+  "victory": {
+    "active": "SURVIVAL",
+    "conditionEnabled": true,
+    "eliminationEnabled": true,
+    "domination": { "systemPct": 0.65 },
+    "economic": { "influenceTarget": 10000.0, "orTopForTicks": 200 },
+    "diplomatic": { "allianceMajorityPct": 0.65 },
+    "survival": { "tickLimit": 5000 },
+    "wonder": { "stages": 5, "holdTicks": 150 },
+    "hardTickLimit": 8000,
+    "scoreWeights": {
+      "systems": 3.0,
+      "influence": 2.0,
+      "economy": 1.5,
+      "tech": 1.0,
+      "reputation": 1.0,
+      "military": 1.5,
+      "centrality": 1.0
+    }
+  },
+  "tick": {
+    "intervalMs": 120000,
+    "negotiationRounds": 3,
+    "phaseTimeoutMs": 30000
+  },
+  "homePlacement": {
+    "factionCount": 8,
+    "minSeparationHops": 5,
+    "neighbourhoodHops": 3,
+    "qualityToleranceFraction": 0.30,
+    "homeBiome": "oceanic",
+    "minHomePlanetCount": 3,
+    "minHomeBiomeYield": 9.0
+  },
+  "espionage": {
+    "successBase": {
+      "scout": 0.7,
+      "stealIntel": 0.4,
+      "sabotage": 0.35,
+      "inciteUnrest": 0.45
+    },
+    "detectionBase": {
+      "scout": 0.12,
+      "stealIntel": 0.4,
+      "sabotage": 0.5,
+      "inciteUnrest": 0.45
+    },
+    "cost": {
+      "scout":        { "energy": 0.0, "minerals": 0.0, "food": 0.0, "tech": 8.0,  "influence": 15.0 },
+      "stealIntel":   { "energy": 0.0, "minerals": 0.0, "food": 0.0, "tech": 25.0, "influence": 40.0 },
+      "sabotage":     { "energy": 0.0, "minerals": 0.0, "food": 0.0, "tech": 15.0, "influence": 30.0 },
+      "inciteUnrest": { "energy": 0.0, "minerals": 0.0, "food": 0.0, "tech": 8.0,  "influence": 50.0 }
+    },
+    "counterIntelTech": "intelligenceAgency",
+    "counterIntelSuccessPenalty": 0.3,
+    "counterIntelDetectionBonus": 0.25,
+    "stealResourceFraction": 0.15,
+    "unrestPopulationLoss": 3,
+    "unrestLoyaltyLoss": 0.25
+  },
+  "influence": {
+    "perCapitalSystem": 0.8,
+    "perMonument": 4.0,
+    "perTradeVolume": 0.4,
+    "perActiveTreaty": 0.6,
+    "decayRate": 0.01
+  },
+  "progression": {
+    "sizeClass": "LARGE",
+    "seatThresholdScore": 60.0,
+    "winGrantsSeat": true,
+    "reputationCarryWeight": 0.5,
+    "starterStockpile": { "energy": 120.0, "minerals": 120.0, "food": 80.0, "tech": 20.0, "influence": 0.0 }
+  },
+  "season": {
+    "matchScoreWeight": 1.0,
+    "winBonus": 25.0,
+    "participationBonus": 2.0,
+    "minMatchesForSeat": 3
+  },
+  "kardashev": {
+    "baseWattsPerSystem": 1.0e15,
+    "populationWattFactor": 5.0e10,
+    "wattsPerBuilding": {
+      "solarArray": 3.0e14,
+      "monument": 2.0e14,
+      "orbitalLattice": 4.0e15,
+      "dysonSwarm": 1.5e26,
+      "stellarEngine": 5.0e24,
+      "matrioshkaBrain": 3.0e24,
+      "blackHoleTap": 2.0e36
+    },
+    "techWattMultipliers": {
+      "planetaryUnification": 1.6,
+      "stellarMastery": 1.4,
+      "galacticAscendancy": 1.3
+    },
+    "scoreWeight": 50.0,
+    "ascensionRequiredTier": 3,
+    "ascensionHoldTicks": 60
+  }
+}

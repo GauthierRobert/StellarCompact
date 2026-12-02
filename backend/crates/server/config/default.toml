@@ -1,0 +1,82 @@
+# Stellar Compact server — default configuration.
+#
+# This file mirrors the built-in defaults (a test asserts they are identical). Every key can be
+# overridden by an environment variable: prefix STELLAR_, sections separated by a double
+# underscore, e.g.
+#
+#   STELLAR_SERVER__BIND=0.0.0.0:9090
+#   STELLAR_AUTH__JWT_SECRET=<at least 32 random bytes>
+#   STELLAR_AGENT__MODELS__LARGE=llama3.3
+#   STELLAR_SERVER__CORS_ALLOWED_ORIGINS='["https://play.example.com"]'
+#
+# STELLAR_CONFIG=/path/to/file.toml selects a different file. Durations are humantime strings.
+# Optional keys are shown commented out.
+
+[server]
+bind = "0.0.0.0:8080"
+# Exact origins allowed by CORS; ["*"] allows any origin; [] disables CORS (same-origin only).
+cors_allowed_origins = []
+# Directory of the built Angular app; served with SPA fallback when set.
+# static_dir = "../frontend/dist/stellar-compact/browser"
+request_timeout = "30s"
+max_body_bytes = 1048576
+shutdown_grace = "10s"
+
+[auth]
+# HS256 secret. REQUIRED (>= 32 bytes, not the dev placeholder) unless dev_login = true.
+# jwt_secret = "..."
+issuer = "stellar-compact-dev"
+ttl = "12h"
+# Enables POST /api/auth/login (username only, no password) and the X-Owner-Token stand-in.
+dev_login = false
+
+[database]
+# PostgreSQL URL; when absent the in-memory store is used.
+# url = "postgres://stellar:stellar@localhost:5432/stellar"
+max_connections = 10
+
+[tick]
+interval = "5s"
+negotiation_timeout = "3s"
+action_timeout = "8s"
+negotiation_rounds = 1
+
+[agent]
+# "ollama" | "openai" (any OpenAI-compatible endpoint)
+provider = "ollama"
+base_url = "http://localhost:11434"
+# api_key = "..."
+request_timeout = "20s"
+temperature = 0.7
+max_output_tokens = 1024
+
+[agent.models]
+small = "llama3.2"
+medium = "llama3.2"
+large = "llama3.2"
+
+[demo]
+autostart = false
+faction_count = 4
+balance_profile = "default"
+seed = 42
+
+[tiles]
+cache_capacity = 4096
+
+[log]
+# "json" | "pretty"
+format = "json"
+level = "info"
+
+[stomp]
+heartbeat = "10s"
+connect_timeout = "10s"
+write_timeout = "10s"
+max_frame_bytes = 65536
+max_subscriptions = 64
+max_sessions = 10000
+session_queue_capacity = 256
+max_consecutive_drops = 256
+inbound_frames_per_second = 20
+inbound_burst = 100

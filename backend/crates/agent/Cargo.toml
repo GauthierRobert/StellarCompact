@@ -1,0 +1,36 @@
+[package]
+name = "stellar-agent"
+description = "Stellar Compact agent runtime: provider-neutral ChatModel seam (Ollama + OpenAI-compatible, selected by config), prompt assembly, defensive response parsing and the validate -> single re-prompt -> Hold loop."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Test doubles (`stellar_agent::testkit`: `ScriptedChatModel`, canned checks) for
+# this crate's tests and for downstream crates' tests. Never enable in production.
+testkit = []
+
+[dependencies]
+stellar-engine = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+tracing = { workspace = true }
+metrics = { workspace = true }
+reqwest = { workspace = true }
+fastrand = { workspace = true }
+
+[dev-dependencies]
+# Self dev-dependency: turns the `testkit` feature on for integration tests.
+stellar-agent = { path = ".", features = ["testkit"] }
+stellar-engine = { workspace = true, features = ["testkit"] }
+tokio = { workspace = true, features = ["test-util"] }
+axum = { workspace = true }

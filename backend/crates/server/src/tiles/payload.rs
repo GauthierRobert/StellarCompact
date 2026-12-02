@@ -128,6 +128,9 @@ impl From<CatalogStar> for StarDto {
 }
 
 /// Serialises a star id as its unsigned decimal string, without an intermediate `String`.
-pub(crate) fn unsigned_decimal<S: Serializer>(id: &StarId, serializer: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn unsigned_decimal<S: Serializer>(
+    id: &StarId,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     serializer.collect_str(&id.to_bits())
 }

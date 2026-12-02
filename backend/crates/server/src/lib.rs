@@ -6,6 +6,7 @@
 //!
 //! * [`app::AppState`] — shared state (add fields + builder setters);
 //! * [`http::api_routes`] / [`http::build_router_with`] — where REST routes are mounted;
+//! * [`tiles`] — the galaxy tile service ([`tiles::TileCache`], [`tiles::ActiveSystemIndex`]);
 //! * [`stomp::Hub`] — `publish` / `publish_to_user` for the live stream;
 //! * [`stomp::SubscriptionAuthorizer`], [`stomp::AppMessageHandler`],
 //!   [`ownership::OwnershipRegistry`], [`health::ReadinessCheck`] — traits to implement.
@@ -23,6 +24,7 @@ pub mod http;
 pub mod ownership;
 pub mod stomp;
 pub mod telemetry;
+pub mod tiles;
 
 pub use app::AppState;
 pub use config::Settings;

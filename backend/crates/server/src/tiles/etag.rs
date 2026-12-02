@@ -75,7 +75,9 @@ impl ResourceTag {
         Encoding::ALL.iter().any(|encoding| {
             opaque
                 .strip_suffix(encoding.etag_suffix())
-                .is_some_and(|hex| is_canonical_hex(hex) && u64::from_str_radix(hex, 16) == Ok(self.0))
+                .is_some_and(|hex| {
+                    is_canonical_hex(hex) && u64::from_str_radix(hex, 16) == Ok(self.0)
+                })
         })
     }
 
@@ -231,7 +233,10 @@ mod tests {
             vec![stale.clone(), id.clone()],
         ] {
             let lines: Vec<&str> = matching.iter().map(String::as_str).collect();
-            assert!(tag.matches_if_none_match(&if_none_match(&lines)), "{lines:?}");
+            assert!(
+                tag.matches_if_none_match(&if_none_match(&lines)),
+                "{lines:?}"
+            );
         }
         let hex = id.trim_matches('"');
         for not_matching in [
@@ -239,7 +244,7 @@ mod tests {
             hex.to_owned(),
             format!("\"{hex}"),
             format!("\"{hex}-zstd\""),
-            format!("\"{}\"", hex.to_uppercase().replace(char::is_numeric, "")),
+            format!("\"{hex}-GZIP\""),
             format!("\"0{hex}\""),
             format!("w/{id}"),
             format!("{id} {stale}"),

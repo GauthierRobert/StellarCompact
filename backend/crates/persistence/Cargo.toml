@@ -1,0 +1,29 @@
+[package]
+name = "stellar-persistence"
+description = "Stellar Compact persistence: PostgreSQL (sqlx) migrations, event-sourced tick log, state snapshots, transactional tick commit, resume and Sovereign configuration."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+stellar-engine = { workspace = true }
+serde = { workspace = true }
+# `float_roundtrip`: snapshots and action logs must parse back to the exact f64
+# bits that were written, or the stored state hash would not verify.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+futures-util = { workspace = true }
+tracing = { workspace = true }
+sqlx = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]
+stellar-engine = { workspace = true, features = ["testkit"] }
+tokio = { workspace = true, features = ["test-util"] }

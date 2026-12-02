@@ -16,6 +16,9 @@ name = "stellar-server"
 path = "src/main.rs"
 
 [dependencies]
+stellar-galaxy.workspace = true
+flate2.workspace = true
+brotli.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

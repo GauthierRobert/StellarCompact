@@ -6,11 +6,13 @@ use http::{HeaderMap, HeaderValue, header};
 
 /// gzip level: the usual size/CPU balance.
 const GZIP_LEVEL: u32 = 6;
-/// Brotli quality. Bodies are compressed once and then served for a year, but the first
-/// request for a cold tile pays for it, so stay below the very slow 10–11 range.
-const BROTLI_QUALITY: u32 = 5;
-/// Brotli window (log2 bytes); tiles are far smaller than 4 MiB.
-const BROTLI_LGWIN: u32 = 22;
+/// Brotli quality. Measured on real tiles with the window sized to the body (see
+/// [`brotli`]): quality 4 is faster than gzip 6 and ~15% smaller, while 5 and above switch to
+/// hashers whose set-up dwarfs a few-kilobyte input (10–40x slower for a marginal gain).
+const BROTLI_QUALITY: i32 = 4;
+/// Bounds of the Brotli window (log2 bytes).
+const BROTLI_MIN_LGWIN: i32 = 10;
+const BROTLI_MAX_LGWIN: i32 = 22;
 
 /// A content coding the tile endpoint can answer with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -109,16 +111,20 @@ pub(crate) fn gzip(bytes: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 /// Brotli-compresses `bytes` (deterministic).
+///
+/// The window is sized to the input: the encoder's set-up cost grows with the window, and a
+/// tile of a few hundred bytes gains nothing from a 4 MiB one.
 pub(crate) fn brotli(bytes: &[u8]) -> io::Result<Vec<u8>> {
-    let mut encoder = brotli::CompressorWriter::new(
-        Vec::with_capacity(bytes.len() / 3 + 32),
-        4096,
-        BROTLI_QUALITY,
-        BROTLI_LGWIN,
-    );
-    encoder.write_all(bytes)?;
-    encoder.flush()?;
-    Ok(encoder.into_inner())
+    let needed_bits = usize::BITS - bytes.len().max(1).leading_zeros();
+    let params = brotli::enc::BrotliEncoderParams {
+        quality: BROTLI_QUALITY,
+        lgwin: (needed_bits as i32).clamp(BROTLI_MIN_LGWIN, BROTLI_MAX_LGWIN),
+        size_hint: bytes.len(),
+        ..Default::default()
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 3 + 32);
+    brotli::BrotliCompress(&mut &*bytes, &mut out, &params)?;
+    Ok(out)
 }
 
 #[cfg(test)]

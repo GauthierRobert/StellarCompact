@@ -40,6 +40,7 @@ use crate::{
     error::ApiError,
     health, stomp,
     telemetry::{self, REQUEST_ID_HEADER},
+    tiles,
 };
 
 /// The server could not start or failed while running.
@@ -56,7 +57,7 @@ pub enum ServeError {
 /// Every REST route of the foundation, relative to `/api`.
 /// **Extension seam:** merge new route groups here.
 pub fn api_routes() -> Router<AppState> {
-    Router::new().merge(auth::routes())
+    Router::new().merge(auth::routes()).merge(tiles::routes())
 }
 
 /// The complete application router with the default routes.

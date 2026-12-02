@@ -66,7 +66,7 @@ describe('buildDemoWorld', () => {
         const tile = w.tile('1', { level: 4, x, y });
         if (tile.kind !== 'starlist') continue;
         for (const s of tile.stars) {
-          if (s.activeSystemId !== null) {
+          if (typeof s.activeSystemId === 'number') {
             flagged.set(s.activeSystemId, true);
           }
         }

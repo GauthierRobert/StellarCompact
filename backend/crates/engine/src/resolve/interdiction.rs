@@ -1,0 +1,145 @@
+//! The interdiction step: blockades and raids on trade routes.
+
+use std::borrow::Borrow;
+
+use crate::action::{Action, BlockadeTarget};
+use crate::config::BalanceProfile;
+use crate::rng::{SaltDomain, rng};
+use crate::state::{FactionId, GameState, PhysicalResource, ResourceBundle, RouteId, RouteStatus};
+
+use super::SubmittedAction;
+use super::event::PublicEvent;
+use super::jmath;
+use super::ledger::SpendLedger;
+
+/// Resolves the ordered `Blockade` / `Raid` slice; any other action in the
+/// slice is skipped.
+///
+/// * A blockade flips the targeted route — or every route touching the
+///   targeted system — to `BLOCKADED`.
+/// * A raid on another faction's route steals
+///   `volume * market.raidStealFraction * roll`, split evenly over the route's
+///   cargo list; the roll is one draw seeded by `(gameSeed, tick, routeId)`.
+///   The haul is escrowed from the route's owner and credited to the raider,
+///   and a [`PublicEvent::RouteRaided`] is emitted.
+pub fn resolve(
+    state: &mut GameState,
+    slice: &[impl Borrow<SubmittedAction>],
+    game_seed: i64,
+    tick: i64,
+    profile: &BalanceProfile,
+    ledger: &mut SpendLedger,
+    events: &mut Vec<PublicEvent>,
+) {
+    for sa in slice {
+        let sa = sa.borrow();
+        // Exhaustive on purpose: no wildcard arm.
+        match &sa.action {
+            Action::Blockade { fleet: _, target } => resolve_blockade(state, target),
+            Action::Raid { fleet: _, route_id } => {
+                resolve_raid(
+                    state, &sa.actor, route_id, game_seed, tick, profile, ledger, events,
+                );
+            }
+            Action::Explore { .. }
+            | Action::Colonize { .. }
+            | Action::Build { .. }
+            | Action::Research { .. }
+            | Action::Terraform { .. }
+            | Action::BuildFleet { .. }
+            | Action::MoveFleet { .. }
+            | Action::EstablishRoute { .. }
+            | Action::SendMessage { .. }
+            | Action::ProposeTrade { .. }
+            | Action::AcceptTrade { .. }
+            | Action::DeclineTrade { .. }
+            | Action::WithdrawTrade { .. }
+            | Action::ProposeTreaty { .. }
+            | Action::AcceptTreaty { .. }
+            | Action::DeclineTreaty { .. }
+            | Action::BreakTreaty { .. }
+            | Action::Tribute { .. }
+            | Action::DemandTribute { .. }
+            | Action::DeclareWar { .. }
+            | Action::Attack { .. }
+            | Action::Espionage { .. }
+            | Action::Hold {}
+            | Action::Unknown { .. } => {}
+        }
+    }
+}
+
+fn resolve_blockade(state: &mut GameState, target: &BlockadeTarget) {
+    match target {
+        BlockadeTarget::Route { route } => {
+            if let Some(route) = state.routes.get_mut(route) {
+                route.status = RouteStatus::Blockaded;
+            }
+        }
+        BlockadeTarget::System { system } => {
+            for route in state.routes.values_mut() {
+                if route.touches(system) {
+                    route.status = RouteStatus::Blockaded;
+                }
+            }
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one raid plus the shared step context"
+)]
+fn resolve_raid(
+    state: &GameState,
+    actor: &FactionId,
+    route_id: &RouteId,
+    game_seed: i64,
+    tick: i64,
+    profile: &BalanceProfile,
+    ledger: &mut SpendLedger,
+    events: &mut Vec<PublicEvent>,
+) {
+    let Some(route) = state.routes.get(route_id) else {
+        return;
+    };
+    if route.owner == *actor {
+        return;
+    }
+    let max_fraction = profile.market.raid_steal_fraction;
+    let cargo = &route.resources;
+    if max_fraction <= 0.0 || route.volume <= 0.0 || cargo.is_empty() {
+        return;
+    }
+    let mut roll = rng(
+        game_seed,
+        tick,
+        SaltDomain::Raid,
+        SaltDomain::hash_string(route_id.as_str()),
+    );
+    let total_stolen = route.volume * max_fraction * roll.next_double();
+    if total_stolen <= 0.0 {
+        return;
+    }
+    let per_resource = total_stolen / jmath::len_to_f64(cargo.len());
+    let mut haul = ResourceBundle::ZERO;
+    for resource in cargo {
+        haul = haul.plus(bundle_of(*resource, per_resource));
+    }
+    ledger.escrow(&route.owner, haul);
+    ledger.credit(actor, haul);
+    events.push(PublicEvent::RouteRaided {
+        raider: actor.clone(),
+        victim: route.owner.clone(),
+        tick,
+    });
+}
+
+const fn bundle_of(resource: PhysicalResource, amount: f64) -> ResourceBundle {
+    match resource {
+        PhysicalResource::Energy => ResourceBundle::new(amount, 0.0, 0.0, 0.0, 0.0),
+        PhysicalResource::Minerals => ResourceBundle::new(0.0, amount, 0.0, 0.0, 0.0),
+        PhysicalResource::Food => ResourceBundle::new(0.0, 0.0, amount, 0.0, 0.0),
+        PhysicalResource::Tech => ResourceBundle::new(0.0, 0.0, 0.0, amount, 0.0),
+    }
+}

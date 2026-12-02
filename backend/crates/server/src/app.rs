@@ -17,6 +17,7 @@ use crate::{
         SubscriptionAuthorizer,
     },
     telemetry,
+    tiles::{ActiveSystemIndex, NoActiveSystems, TileCache},
 };
 
 /// Everything handlers and background tasks share. Cloning is cheap: every field is an `Arc`
@@ -49,6 +50,11 @@ pub struct AppState {
     pub sessions: TaskTracker,
     /// Renders `/metrics`.
     pub metrics: PrometheusHandle,
+    /// The generate-on-miss galaxy tile cache (bounded by `tiles.cache_capacity`).
+    pub tiles: TileCache,
+    /// Which procedural stars are live systems. Supplied by the match service; never an
+    /// input of a cached tile body (see [`ActiveSystemIndex`]).
+    pub active_systems: Arc<dyn ActiveSystemIndex>,
 }
 
 impl AppState {
@@ -70,6 +76,8 @@ impl AppState {
             authorizer: None,
             app_messages: None,
             shutdown: None,
+            tiles: None,
+            active_systems: None,
         }
     }
 }
@@ -83,6 +91,8 @@ pub struct AppStateBuilder {
     authorizer: Option<Arc<dyn SubscriptionAuthorizer>>,
     app_messages: Option<Arc<dyn AppMessageHandler>>,
     shutdown: Option<CancellationToken>,
+    tiles: Option<TileCache>,
+    active_systems: Option<Arc<dyn ActiveSystemIndex>>,
 }
 
 impl AppStateBuilder {
@@ -122,6 +132,20 @@ impl AppStateBuilder {
         self
     }
 
+    /// Overrides the tile cache (default: a procedural cache of `tiles.cache_capacity`).
+    #[must_use]
+    pub fn tiles(mut self, tiles: TileCache) -> Self {
+        self.tiles = Some(tiles);
+        self
+    }
+
+    /// Sets the active-system index (default: nothing promoted).
+    #[must_use]
+    pub fn active_systems(mut self, index: Arc<dyn ActiveSystemIndex>) -> Self {
+        self.active_systems = Some(index);
+        self
+    }
+
     /// Validates the settings and assembles the state.
     ///
     /// # Errors
@@ -154,7 +178,14 @@ impl AppStateBuilder {
             let lookup: Arc<dyn OwnershipLookup> = ownership.clone();
             Arc::new(DefaultSubscriptionPolicy::new(lookup))
         });
+        let tiles = self
+            .tiles
+            .unwrap_or_else(|| TileCache::new(self.settings.tiles.cache_capacity));
         Ok(AppState {
+            tiles,
+            active_systems: self
+                .active_systems
+                .unwrap_or_else(|| Arc::new(NoActiveSystems)),
             settings: Arc::new(self.settings),
             clock,
             jwt,
@@ -193,6 +224,18 @@ impl FromRef<AppState> for Hub {
 impl FromRef<AppState> for Arc<dyn OwnershipRegistry> {
     fn from_ref(state: &AppState) -> Self {
         state.ownership.clone()
+    }
+}
+
+impl FromRef<AppState> for TileCache {
+    fn from_ref(state: &AppState) -> Self {
+        state.tiles.clone()
+    }
+}
+
+impl FromRef<AppState> for Arc<dyn ActiveSystemIndex> {
+    fn from_ref(state: &AppState) -> Self {
+        state.active_systems.clone()
     }
 }
 

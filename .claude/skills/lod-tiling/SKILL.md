@@ -10,7 +10,7 @@ The requirement: support up to **billions of stars** with **Google-Maps performa
 ## The model
 - Impose a **quadtree** over galactic space. Tile addressed by `(level, x, y)` (quadkey), like slippy-map `z/x/y`.
 - **Coarse tiles (zoomed out)** carry an **aggregate**: a density/brightness field (precomputed density image or a few hundred impostor stars) + colour stats. This renders the galaxy glow/arms — NOT individual stars.
-- **Fine tiles (zoomed in)** carry the **actual star list** for a tiny region (hundreds–few thousand). Active systems include a pointer to mutable state; scenery stars are pure procedural.
+- **Fine tiles (zoomed in)** carry the **actual star list** for a tiny region (hundreds–few thousand). Every star carries its stable id (`localId`, unsigned decimal string) and nothing mutable: the tile body must stay a pure function of `(seed, level, x, y, schemaVersion)`. Active systems are joined client-side via the overlay layer, which names each active system's star id.
 - **Hilbert-curve** cell ordering for spatial locality (good cache/CDN behaviour; prefix-matching range queries).
 
 ## Client behaviour
@@ -21,7 +21,7 @@ The requirement: support up to **billions of stars** with **Google-Maps performa
 
 ## Server behaviour
 - Tile endpoint: `GET /api/galaxy/{seed}/tile/{level}/{x}/{y}`.
-- Generate on miss: coarse → evaluate density field over region; fine → enumerate procedural stars (seeded) and merge active-system state from PostgreSQL.
+- Generate on miss: coarse → evaluate density field over region; fine → enumerate procedural stars (seeded). Active-system state is NOT merged into the tile (it would go stale in an immutable cache); it is the overlay layer's job.
 - Scenery tiles are **immutable** for a seed → long TTL + CDN + ETag by (seed,level,x,y,schemaVersion).
 - **Active overlay is a SEPARATE thin layer** (ownership/fleets/routes), fetched by bbox or streamed over WS, composited client-side. Never bake it into star tiles (keeps star tiles cacheable while state changes every tick).
 

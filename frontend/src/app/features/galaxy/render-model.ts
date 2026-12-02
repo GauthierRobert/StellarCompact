@@ -72,9 +72,31 @@ export function normalizeSize(rawRadius: number): number {
 // Render-input records
 // ---------------------------------------------------------------------------
 
+/**
+ * Stable small-int hash (FNV-1a, < 2^31) of a catalog star id string. Catalog ids
+ * are 64-bit and travel as unsigned decimal STRINGS (a JS number is only exact
+ * to 2^53); the renderer only needs a small, stable per-star number to seed its
+ * twinkle phase / pseudo-random details, which is what this provides.
+ */
+export function starIdHash(idStr: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < idStr.length; i++) {
+    h ^= idStr.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h % 2147483647;
+}
+
 /** A single star to draw (world coords + perceptual draw attributes). */
 export interface RenderStar {
+  /** Small stable per-star number for the draw layers (starIdHash of the catalog id). */
   readonly id: number;
+  /**
+   * The exact catalog star id (unsigned decimal string) when the star came from
+   * a tile — the tile `localId`, the key of `GET /api/galaxy/{seed}/system/{id}`
+   * and the join key the overlay layer references. Absent for synthetic stars.
+   */
+  readonly starId?: string;
   readonly x: number;
   readonly y: number;
   /** Spectral palette index (0=O .. 6=M). */

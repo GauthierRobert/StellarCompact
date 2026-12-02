@@ -6,6 +6,7 @@ import {
   normalizeBrightness,
   normalizeSize,
   spectralIndex,
+  starIdHash,
   type RenderAggregate,
   type RenderStar,
 } from './render-model';
@@ -61,7 +62,12 @@ export const LOD_LEVEL_BIAS = 3;
  */
 export const LOD_FADE_HALF_WIDTH = 0.35;
 
-// Wire DTOs — mirror backend TilePayload.java (kind discriminator)
+// Wire DTOs — mirror the tile service payload (docs/specs/rest-api.md, "Galaxy
+// tiles"; backend/crates/server/src/tiles/payload.rs), `kind` discriminator.
+// Tile schemaVersion 2: `localId` is the star's 64-bit id as an UNSIGNED DECIMAL
+// STRING (a JSON number would lose precision above 2^53), and the server no
+// longer sends `activeSystemId` — an immutable, year-cached tile cannot carry a
+// pointer that changes during a match; the overlay layer carries the join.
 export interface TileBbox {
   readonly minX: number;
   readonly minY: number;
@@ -93,13 +99,21 @@ export interface AggregateTileDto {
 }
 
 export interface StarDto {
-  readonly localId: number;
+  /**
+   * The star's stable seed-derived id as an unsigned decimal string — the same
+   * form as the client generator's `CatalogStar.id`. Never parse it to a number.
+   */
+  readonly localId: string;
   readonly x: number;
   readonly y: number;
   readonly spectral: string;
   readonly brightness: number;
   readonly size: number;
-  readonly activeSystemId: number | null;
+  /**
+   * Live system id. NEVER present on a server tile (see above); only the
+   * in-process demo world sets it on the tiles it synthesises locally.
+   */
+  readonly activeSystemId?: number | null;
 }
 
 export interface StarListTileDto {
@@ -334,14 +348,15 @@ export function tileUrl(seed: string, addr: TileAddress): string {
 export function toRenderStar(s: StarDto): RenderStar {
   const k = spectralIndex(s.spectral);
   return {
-    id: s.localId,
+    id: starIdHash(s.localId),
+    starId: s.localId,
     x: s.x,
     y: s.y,
     k,
     b: normalizeBrightness(s.brightness),
     sz: normalizeSize(s.size),
     g: k <= 1 && s.size >= 4 ? 1 : 0,
-    activeSystemId: s.activeSystemId,
+    activeSystemId: s.activeSystemId ?? null,
   };
 }
 

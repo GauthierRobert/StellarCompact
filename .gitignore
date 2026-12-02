@@ -14,13 +14,6 @@ npm-debug.log*
 yarn-error.log*
 *.tsbuildinfo
 
-# ---- Java / Spring Boot / Maven (backend) ----
-target/
-.mvn/wrapper/maven-wrapper.jar
-*.class
-*.jar
-*.war
-hs_err_pid*
 
 # ---- Logs / local env ----
 *.log

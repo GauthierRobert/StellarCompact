@@ -215,7 +215,12 @@ impl GameState {
     ///
     /// # Errors
     /// If `x == y` or `since_tick < 0` (see [`WarState::between`]).
-    pub fn with_war(mut self, x: FactionId, y: FactionId, since_tick: i64) -> Result<Self, StateError> {
+    pub fn with_war(
+        mut self,
+        x: FactionId,
+        y: FactionId,
+        since_tick: i64,
+    ) -> Result<Self, StateError> {
         self.declare_war(x, y, since_tick)?;
         Ok(self)
     }

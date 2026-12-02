@@ -32,7 +32,10 @@ fn a_response_with_every_variant_round_trips() {
     let json = serde_json::to_string(&original).unwrap();
     let round_tripped = response(&json).unwrap();
     assert_eq!(round_tripped, original);
-    assert_eq!(round_tripped.schema_version, AgentResponse::CURRENT_SCHEMA_VERSION);
+    assert_eq!(
+        round_tripped.schema_version,
+        AgentResponse::CURRENT_SCHEMA_VERSION
+    );
 }
 
 #[test]
@@ -54,7 +57,10 @@ fn the_discriminator_selects_the_variant() {
         }
     );
     // The discriminator need not come first.
-    assert_eq!(action(r#"{"targetSystem":"sys-x","type":"Explore"}"#).unwrap(), parsed);
+    assert_eq!(
+        action(r#"{"targetSystem":"sys-x","type":"Explore"}"#).unwrap(),
+        parsed
+    );
 }
 
 #[test]
@@ -100,7 +106,10 @@ fn polymorphic_targets_round_trip_in_both_shapes() {
 
 #[test]
 fn canonical_hash_matches_the_reference() {
-    assert_eq!(sha256_hex(&samples::agent_response_with_edge_cases()), JVM_RESPONSE_HASH);
+    assert_eq!(
+        sha256_hex(&samples::agent_response_with_edge_cases()),
+        JVM_RESPONSE_HASH
+    );
 }
 
 /// Everything serialises identically except the unknown action: the reference
@@ -128,7 +137,10 @@ fn reference_json_parses_to_the_same_actions() {
 
 #[test]
 fn hold_is_a_bare_tag() {
-    assert_eq!(serde_json::to_string(&Action::hold()).unwrap(), r#"{"type":"Hold"}"#);
+    assert_eq!(
+        serde_json::to_string(&Action::hold()).unwrap(),
+        r#"{"type":"Hold"}"#
+    );
     assert_eq!(action(r#"{"type":"Hold"}"#).unwrap(), Action::hold());
 }
 
@@ -140,12 +152,19 @@ fn an_unknown_type_becomes_the_inert_sentinel() {
     assert_eq!(parsed, Action::unknown("WarpJump"));
     assert_eq!(parsed.type_name(), "WarpJump");
     assert_eq!(parsed.category(), ActionCategory::None);
-    assert_eq!(serde_json::to_string(&parsed).unwrap(), r#"{"type":"WarpJump"}"#);
+    assert_eq!(
+        serde_json::to_string(&parsed).unwrap(),
+        r#"{"type":"WarpJump"}"#
+    );
 }
 
 #[test]
 fn a_missing_or_malformed_type_becomes_the_sentinel() {
-    for json in [r#"{"targetSystem":"x"}"#, r#"{"type":null}"#, r#"{"type":5}"#] {
+    for json in [
+        r#"{"targetSystem":"x"}"#,
+        r#"{"type":null}"#,
+        r#"{"type":5}"#,
+    ] {
         let parsed = action(json).unwrap();
         assert_eq!(parsed, Action::unknown(UNKNOWN_TYPE_LABEL), "{json}");
     }

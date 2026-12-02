@@ -34,13 +34,7 @@ pub use loader::{BalanceError, LARGE_PERSISTENT_JSON, SMALL_DEFAULT_JSON};
 
 /// Clamps into `[0, 1]`; NaN is passed through (and rejected by validation).
 fn clamp_unit(v: f64) -> f64 {
-    if v < 0.0 {
-        0.0
-    } else if v > 1.0 {
-        1.0
-    } else {
-        v
-    }
+    v.clamp(0.0, 1.0)
 }
 
 fn non_negative(v: f64) -> f64 {
@@ -233,7 +227,11 @@ canonical_record!(Production as "Production" {
 impl Production {
     /// Builds the group, clamped (see [`Self::normalized`]).
     #[must_use]
-    pub fn new(mine_soft_cap_per_planet: i32, mine_taper_factor: f64, energy_brownout_factor: f64) -> Self {
+    pub fn new(
+        mine_soft_cap_per_planet: i32,
+        mine_taper_factor: f64,
+        energy_brownout_factor: f64,
+    ) -> Self {
         Self {
             mine_soft_cap_per_planet,
             mine_taper_factor,
@@ -365,7 +363,11 @@ impl Market {
     /// A market with inert interdiction factors (a blockade removes nothing, a
     /// raid steals nothing).
     #[must_use]
-    pub fn new(match_policy: impl Into<String>, route_influence_per_volume: f64, currency: impl Into<String>) -> Self {
+    pub fn new(
+        match_policy: impl Into<String>,
+        route_influence_per_volume: f64,
+        currency: impl Into<String>,
+    ) -> Self {
         Self {
             match_policy: match_policy.into(),
             route_influence_per_volume,
@@ -1185,7 +1187,12 @@ canonical_record!(Season as "Season" {
 impl Season {
     /// Builds the group, clamped (see [`Self::normalized`]).
     #[must_use]
-    pub fn new(match_score_weight: f64, win_bonus: f64, participation_bonus: f64, min_matches_for_seat: i32) -> Self {
+    pub fn new(
+        match_score_weight: f64,
+        win_bonus: f64,
+        participation_bonus: f64,
+        min_matches_for_seat: i32,
+    ) -> Self {
         Self {
             match_score_weight,
             win_bonus,

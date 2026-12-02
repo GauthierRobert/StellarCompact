@@ -310,7 +310,10 @@ mod tests {
             Biome::GasGiant
         );
         assert!(serde_json::from_str::<Biome>("\"gas_giant\"").is_err());
-        assert_eq!(canonical(&TreatyType::NonAggression), "TreatyType.NON_AGGRESSION");
+        assert_eq!(
+            canonical(&TreatyType::NonAggression),
+            "TreatyType.NON_AGGRESSION"
+        );
         assert_eq!(GameStatus::from_name("PAUSED"), Some(GameStatus::Paused));
         assert_eq!(GameStatus::ALL.len(), 6);
         assert_eq!(BuildingType::ALL.len(), 14);
@@ -325,7 +328,13 @@ mod tests {
             .collect();
         assert_eq!(
             megas,
-            ["orbitalLattice", "dysonSwarm", "stellarEngine", "matrioshkaBrain", "blackHoleTap"]
+            [
+                "orbitalLattice",
+                "dysonSwarm",
+                "stellarEngine",
+                "matrioshkaBrain",
+                "blackHoleTap"
+            ]
         );
     }
 }

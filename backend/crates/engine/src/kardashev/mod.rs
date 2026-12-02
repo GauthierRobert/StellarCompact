@@ -41,7 +41,9 @@ pub fn captured_watts(state: &GameState, faction: &FactionId, profile: &BalanceP
                 if building.status != BuildingStatus::Active {
                     continue;
                 }
-                let Some(&watts) = cfg.watts_per_building.get(building.building_type.config_key())
+                let Some(&watts) = cfg
+                    .watts_per_building
+                    .get(building.building_type.config_key())
                 else {
                     continue;
                 };
@@ -54,7 +56,10 @@ pub fn captured_watts(state: &GameState, faction: &FactionId, profile: &BalanceP
         }
     }
 
-    #[allow(clippy::cast_precision_loss, reason = "counts widen to f64 exactly as the rules define")]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "counts widen to f64 exactly as the rules define"
+    )]
     let mut planetary = planetary_buildings
         + cfg.base_watts_per_system * owned_systems as f64
         + cfg.population_watt_factor * population as f64;
@@ -82,7 +87,10 @@ pub fn k_value(state: &GameState, faction: &FactionId, profile: &BalanceProfile)
 /// The faction's Kardashev tier: the integer part of [`k_value`].
 #[must_use]
 pub fn tier(state: &GameState, faction: &FactionId, profile: &BalanceProfile) -> i32 {
-    #[allow(clippy::cast_possible_truncation, reason = "saturating float-to-int, as in the rules")]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "saturating float-to-int, as in the rules"
+    )]
     let tier = libm::floor(k_value(state, faction, profile)) as i32;
     tier
 }
@@ -140,7 +148,13 @@ mod tests {
             name: "Sys".to_owned(),
             coords: Coords::new(0, 0),
             owner: Some(faction_id()),
-            planets: vec![Planet::new(PlanetId::new("p1"), Biome::Oceanic, 4, 1000, buildings)],
+            planets: vec![Planet::new(
+                PlanetId::new("p1"),
+                Biome::Oceanic,
+                4,
+                1000,
+                buildings,
+            )],
             population: 1000,
             loyalty: 1.0,
         }
@@ -155,12 +169,21 @@ mod tests {
             })
             .collect();
         GameState::new(1, 0, GameStatus::Running, "small-default", 1)
-            .with_faction(Faction::new(faction_id(), "A", 0.0, ResourceBundle::ZERO, tech_progress))
+            .with_faction(Faction::new(
+                faction_id(),
+                "A",
+                0.0,
+                ResourceBundle::ZERO,
+                tech_progress,
+            ))
             .with_system(system("s1", vec![Building::new(0, building, status, 0)]))
     }
 
     fn close(actual: f64, expected: f64) {
-        assert!((actual - expected).abs() <= 1e-12 * expected.abs().max(1.0), "{actual} vs {expected}");
+        assert!(
+            (actual - expected).abs() <= 1e-12 * expected.abs().max(1.0),
+            "{actual} vs {expected}"
+        );
     }
 
     #[test]
@@ -202,7 +225,11 @@ mod tests {
         assert!(p.construction.build_times.contains_key("dysonSwarm"));
         assert!(p.construction.costs.contains_key("dysonSwarm"));
         assert!(p.kardashev.watts_per_building.contains_key("dysonSwarm"));
-        assert!(p.tech.unlocks["dysonTheory"].iter().any(|u| u == "dysonSwarm"));
+        assert!(
+            p.tech.unlocks["dysonTheory"]
+                .iter()
+                .any(|u| u == "dysonSwarm")
+        );
         assert!(BuildingType::DysonSwarm.is_megastructure());
         assert!(!BuildingType::SolarArray.is_megastructure());
     }
@@ -216,7 +243,11 @@ mod tests {
 
     #[test]
     fn an_unfinished_megastructure_contributes_nothing() {
-        let state = state_with(BuildingType::DysonSwarm, BuildingStatus::UnderConstruction, &[]);
+        let state = state_with(
+            BuildingType::DysonSwarm,
+            BuildingStatus::UnderConstruction,
+            &[],
+        );
         assert!(tier(&state, &faction_id(), &profile()) < 2);
     }
 
@@ -248,9 +279,19 @@ mod tests {
     fn captured_watts_match_reference_values_exactly() {
         let techs = ["planetaryUnification", "stellarMastery"];
         let cases: [(BuildingType, f64, f64, i32); 3] = [
-            (BuildingType::DysonSwarm, 1.500_000_000_023_519_9e26, 2.017_609_125_906_249, 2),
+            (
+                BuildingType::DysonSwarm,
+                1.500_000_000_023_519_9e26,
+                2.017_609_125_906_249,
+                2,
+            ),
             (BuildingType::BlackHoleTap, 2.0e36, 3.030_102_999_566_398, 3),
-            (BuildingType::SolarArray, 3.023_999_999_999_999_5e15, 0.948_058_178_682_916_8, 0),
+            (
+                BuildingType::SolarArray,
+                3.023_999_999_999_999_5e15,
+                0.948_058_178_682_916_8,
+                0,
+            ),
         ];
         for (building, watts, k, expected_tier) in cases {
             let state = state_with(building, BuildingStatus::Active, &techs);

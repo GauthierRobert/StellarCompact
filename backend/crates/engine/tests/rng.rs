@@ -25,9 +25,15 @@ fn longs(rng: &mut DeterministicRng, n: usize) -> Vec<i64> {
 
 #[test]
 fn derived_seed_and_salts_are_golden() {
-    assert_eq!(rng::derive_for(SEED, TICK, SaltDomain::Combat, BATTLE), -8_243_800_925_824_656_221);
+    assert_eq!(
+        rng::derive_for(SEED, TICK, SaltDomain::Combat, BATTLE),
+        -8_243_800_925_824_656_221
+    );
     assert_eq!(SaltDomain::Combat.salt(BATTLE), 6_344_424_578_226_636_946);
-    assert_eq!(SaltDomain::Espionage.salt_str("op-omega"), -1_749_494_118_225_809_640);
+    assert_eq!(
+        SaltDomain::Espionage.salt_str("op-omega"),
+        -1_749_494_118_225_809_640
+    );
     assert_eq!(
         rng::derive(SEED, TICK, SaltDomain::Combat.salt(BATTLE)),
         rng::derive_for(SEED, TICK, SaltDomain::Combat, BATTLE)
@@ -61,7 +67,10 @@ fn bounded_int_stream_is_golden() {
 #[test]
 fn double_and_range_draws_are_golden() {
     let mut rng = golden_rng();
-    assert_eq!(rng.next_double().to_bits(), 0.730_994_671_213_321_4_f64.to_bits());
+    assert_eq!(
+        rng.next_double().to_bits(),
+        0.730_994_671_213_321_4_f64.to_bits()
+    );
     let variance = rng.next_in_range(0.85, 1.15).unwrap();
     assert_eq!(variance.to_bits(), 0.918_988_021_307_168_5_f64.to_bits());
 }
@@ -70,19 +79,49 @@ fn double_and_range_draws_are_golden() {
 #[test]
 fn mixed_draws_match_the_reference_stream() {
     let mut rng = golden_rng();
-    let a: Vec<i64> = (0..6).map(|_| rng.next_long_below(1_000_000_007).unwrap()).collect();
-    assert_eq!(a, [726_299_016, 655_763_306, 513_447_522, 688_499_964, 717_621_410, 429_853_536]);
+    let a: Vec<i64> = (0..6)
+        .map(|_| rng.next_long_below(1_000_000_007).unwrap())
+        .collect();
+    assert_eq!(
+        a,
+        [
+            726_299_016,
+            655_763_306,
+            513_447_522,
+            688_499_964,
+            717_621_410,
+            429_853_536
+        ]
+    );
     let b: Vec<i32> = (0..6).map(|_| rng.next_int()).collect();
     assert_eq!(
         b,
-        [287_406_848, -689_042_722, -715_669_990, -696_030_899, -1_450_776_555, 886_717_417]
+        [
+            287_406_848,
+            -689_042_722,
+            -715_669_990,
+            -696_030_899,
+            -1_450_776_555,
+            886_717_417
+        ]
     );
-    let c: Vec<i32> = (0..6).map(|_| rng.next_int_below(i32::MAX).unwrap()).collect();
+    let c: Vec<i32> = (0..6)
+        .map(|_| rng.next_int_below(i32::MAX).unwrap())
+        .collect();
     assert_eq!(
         c,
-        [1_196_649_660, 531_492_513, 717_992_281, 1_584_598_477, 1_735_659_234, 393_445_790]
+        [
+            1_196_649_660,
+            531_492_513,
+            717_992_281,
+            1_584_598_477,
+            1_735_659_234,
+            393_445_790
+        ]
     );
-    let d: Vec<i64> = (0..6).map(|_| rng.next_long_below(i64::MAX - 5).unwrap()).collect();
+    let d: Vec<i64> = (0..6)
+        .map(|_| rng.next_long_below(i64::MAX - 5).unwrap())
+        .collect();
     assert_eq!(
         d,
         [
@@ -101,12 +140,36 @@ fn mixed_draws_match_the_reference_stream() {
 #[test]
 fn salts_and_mixers_match_the_reference() {
     let expected: [(SaltDomain, i64, i64); 6] = [
-        (SaltDomain::Combat, -2_551_791_699_917_648_524, 3_592_760_625_129_459_927),
-        (SaltDomain::Interception, 393_693_500_388_320_112, 5_923_554_597_517_827_165),
-        (SaltDomain::Espionage, 6_807_662_222_116_971_366, 677_735_881_059_301_224),
-        (SaltDomain::Raid, -8_220_699_233_012_653_816, -7_072_427_033_974_319_756),
-        (SaltDomain::MarketTiebreak, 7_135_598_239_180_730_625, 7_643_075_223_100_272_836),
-        (SaltDomain::Event, 8_992_882_768_277_158_169, -4_806_810_003_058_469_893),
+        (
+            SaltDomain::Combat,
+            -2_551_791_699_917_648_524,
+            3_592_760_625_129_459_927,
+        ),
+        (
+            SaltDomain::Interception,
+            393_693_500_388_320_112,
+            5_923_554_597_517_827_165,
+        ),
+        (
+            SaltDomain::Espionage,
+            6_807_662_222_116_971_366,
+            677_735_881_059_301_224,
+        ),
+        (
+            SaltDomain::Raid,
+            -8_220_699_233_012_653_816,
+            -7_072_427_033_974_319_756,
+        ),
+        (
+            SaltDomain::MarketTiebreak,
+            7_135_598_239_180_730_625,
+            7_643_075_223_100_272_836,
+        ),
+        (
+            SaltDomain::Event,
+            8_992_882_768_277_158_169,
+            -4_806_810_003_058_469_893,
+        ),
     ];
     assert_eq!(SaltDomain::ALL.len(), expected.len());
     for (domain, numeric, text) in expected {
@@ -162,7 +225,10 @@ fn bounded_ints_stay_in_range_and_reject_bad_bounds() {
         assert!((0..6).contains(&v));
         seen[usize::try_from(v).unwrap()] = true;
     }
-    assert!(seen.iter().all(|s| *s), "every face should appear in 10k rolls");
+    assert!(
+        seen.iter().all(|s| *s),
+        "every face should appear in 10k rolls"
+    );
     assert_eq!(rng.next_int_below(0), Err(RngError::NonPositiveBound(0)));
     assert_eq!(rng.next_int_below(-3), Err(RngError::NonPositiveBound(-3)));
     assert_eq!(rng.next_int_below(1), Ok(0));
@@ -209,7 +275,10 @@ fn range_draws_respect_their_bounds() {
         assert!((0.85..1.15).contains(&v));
     }
     assert_eq!(rng.next_in_range(2.0, 2.0), Ok(2.0));
-    assert!(matches!(rng.next_in_range(1.0, 0.0), Err(RngError::InvertedRange { .. })));
+    assert!(matches!(
+        rng.next_in_range(1.0, 0.0),
+        Err(RngError::InvertedRange { .. })
+    ));
     assert_eq!(rng.next_in_range(f64::NAN, 1.0), Err(RngError::NanBound));
     assert_eq!(rng.next_in_range(0.0, f64::NAN), Err(RngError::NanBound));
 }
@@ -233,7 +302,10 @@ fn double_rendering_matches_the_reference_over_a_long_stream() {
     let mut first = Vec::new();
     for i in 0..200_000 {
         let bits = rng.next_long();
-        #[allow(clippy::cast_precision_loss, reason = "mirrors the reference generator")]
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "mirrors the reference generator"
+        )]
         let value = match i % 4 {
             0 => f64::from_bits(bits.cast_unsigned()),
             1 => rng.next_double() * 1e9,
@@ -263,5 +335,46 @@ fn double_rendering_matches_the_reference_over_a_long_stream() {
     assert_eq!(
         hex::encode(digest.finalize()),
         "49c0d34928509c18e84ffe1e25bc3fd17665572fd043167b120b3a6fd6d536d4"
+    );
+}
+
+/// Classes where shortest-decimal rendering is delicate: exact halves between
+/// 2^43 and 2^53 (round-half-even ties), subnormals, neighbours of powers of
+/// two and money-like decimals. Digest recorded from the JVM.
+#[test]
+fn double_rendering_matches_the_reference_on_tie_prone_values() {
+    let mut rng = DeterministicRng::from_seed(77);
+    let mut digest = Sha256::new();
+    for i in 0..300_000 {
+        let bits = rng.next_long();
+        let unsigned = bits.cast_unsigned();
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            reason = "mirrors the reference generator"
+        )]
+        let value = match i % 6 {
+            0 => (bits >> 11) as f64 / 1024.0,
+            1 => (bits >> 14) as f64 * 0.5,
+            2 => f64::from_bits(unsigned & 0x000F_FFFF_FFFF_FFFF),
+            3 => {
+                let ulps = if unsigned >> 60 == 0 {
+                    0.0
+                } else {
+                    f64::EPSILON * ((unsigned >> 62).cast_signed() - 1) as f64
+                };
+                libm::scalbn(1.0, (bits % 1070) as i32) * (1.0 + ulps)
+            }
+            4 => (bits % 100_000_000) as f64 / 100.0,
+            _ => f64::from_bits(
+                (unsigned & 0x800F_FFFF_FFFF_FFFF) | ((1023 + 40 + (unsigned >> 60)) << 52),
+            ),
+        };
+        digest.update(double_to_string(value).as_bytes());
+        digest.update(b"\n");
+    }
+    assert_eq!(
+        hex::encode(digest.finalize()),
+        "f7edb4ee456fd684f877b19d9c0b947d21e17ca81be1cd088691859cf8b8e1b8"
     );
 }

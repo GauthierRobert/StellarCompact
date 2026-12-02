@@ -128,6 +128,9 @@ mod tests {
         for &to in GameStatus::ALL {
             assert!(!can_transition(GameStatus::Archived, to));
         }
-        assert!(GameStatus::ALL.len() >= 6, "all six lifecycle states present");
+        assert!(
+            GameStatus::ALL.len() >= 6,
+            "all six lifecycle states present"
+        );
     }
 }

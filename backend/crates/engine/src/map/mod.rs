@@ -124,7 +124,12 @@ impl LaneNetworkBuilder {
     ///
     /// # Errors
     /// [`LaneError`] for a self-loop or a non-positive length.
-    pub fn add_lane(mut self, a: SystemId, b: SystemId, length_ticks: i32) -> Result<Self, LaneError> {
+    pub fn add_lane(
+        mut self,
+        a: SystemId,
+        b: SystemId,
+        length_ticks: i32,
+    ) -> Result<Self, LaneError> {
         if a == b {
             return Err(LaneError::SelfLoop(a));
         }
@@ -217,7 +222,10 @@ mod tests {
             .and_then(|b| b.add_lane(sys("A"), sys("B"), 9))
             .map(LaneNetworkBuilder::build)
             .unwrap();
-        let lanes: Vec<_> = net.lanes_from(&sys("B")).map(|(to, t)| (to.clone(), t)).collect();
+        let lanes: Vec<_> = net
+            .lanes_from(&sys("B"))
+            .map(|(to, t)| (to.clone(), t))
+            .collect();
         assert_eq!(lanes, vec![(sys("A"), 9), (sys("C"), 3)]);
         assert_eq!(net.length_ticks(&sys("A"), &sys("B")), Some(9));
     }
@@ -239,20 +247,29 @@ mod tests {
             .map(LaneNetworkBuilder::build)
             .unwrap();
         let there_and_back = [sys("B"), sys("A"), sys("B")];
-        assert_eq!(net.path_ticks(&sys("A"), &there_and_back), Some(3 * i64::from(i32::MAX)));
+        assert_eq!(
+            net.path_ticks(&sys("A"), &there_and_back),
+            Some(3 * i64::from(i32::MAX))
+        );
     }
 
     #[test]
     fn builder_rejects_invalid_lanes() {
         assert_eq!(
-            LaneNetwork::builder().add_lane(sys("A"), sys("A"), 1).unwrap_err(),
+            LaneNetwork::builder()
+                .add_lane(sys("A"), sys("A"), 1)
+                .unwrap_err(),
             LaneError::SelfLoop(sys("A"))
         );
         assert_eq!(
-            LaneNetwork::builder().add_lane(sys("A"), sys("B"), 0).unwrap_err(),
+            LaneNetwork::builder()
+                .add_lane(sys("A"), sys("B"), 0)
+                .unwrap_err(),
             LaneError::NonPositiveLength(0)
         );
-        let err = LaneNetwork::builder().add_lane(sys("A"), sys("B"), -1).unwrap_err();
+        let err = LaneNetwork::builder()
+            .add_lane(sys("A"), sys("B"), -1)
+            .unwrap_err();
         assert_eq!(err.to_string(), "lane lengthTicks must be > 0 but was -1");
     }
 

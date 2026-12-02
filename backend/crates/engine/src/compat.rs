@@ -91,6 +91,9 @@ pub fn double_to_string(x: f64) -> String {
             (digits, exp) = split_scientific(&two);
         }
     }
+    if let Some(even) = tie_to_even(abs, &digits, exp) {
+        digits = even;
+    }
     while digits.len() > 1 && digits.ends_with('0') {
         digits.pop();
     }
@@ -129,6 +132,49 @@ pub fn double_to_string(x: f64) -> String {
         out.push_str(&exp.to_string());
     }
     out
+}
+
+/// Java breaks an exact tie between the two closest shortest decimals towards
+/// the even last digit; Rust's formatter rounds such a tie up. A tie means the
+/// exact binary value is the `n`-digit lower candidate followed by a single `5`,
+/// which only happens for large integers-and-a-half (around `1e12..1e16`).
+///
+/// Returns the even candidate's digits when `abs` is such a tie.
+fn tie_to_even(abs: f64, digits: &str, exp: i32) -> Option<String> {
+    /// More significant digits than any `f64` has, so the expansion is exact.
+    const EXACT: usize = 780;
+
+    let n = digits.len();
+    let (probe, probe_exp) = split_scientific(&format!("{abs:.prec$e}", prec = n + 2));
+    if probe_exp != exp || &probe[n..] != "500" {
+        return None;
+    }
+    let (exact, _) = split_scientific(&format!("{abs:.EXACT$e}"));
+    let (lower, rest) = exact.split_at(n);
+    if !rest.starts_with('5') || rest[1..].bytes().any(|b| b != b'0') {
+        return None;
+    }
+
+    let mut candidate = lower.as_bytes().to_vec();
+    if (candidate.last()? - b'0') % 2 == 1 {
+        // The lower candidate is odd, so the even one is one unit above it.
+        let mut i = candidate.len();
+        loop {
+            if i == 0 {
+                return None; // 99..9 would carry into a new decade: not a tie case.
+            }
+            i -= 1;
+            if candidate[i] == b'9' {
+                candidate[i] = b'0';
+            } else {
+                candidate[i] += 1;
+                break;
+            }
+        }
+    }
+    let candidate = String::from_utf8(candidate).ok()?;
+    let text = format!("{}.{}e{exp}", &candidate[..1], &candidate[1..]);
+    (text.parse::<f64>().ok()? == abs).then_some(candidate)
 }
 
 /// Splits Rust's `{:e}` output (`d.ddde-x`) into its digit string and exponent.
@@ -187,7 +233,11 @@ fff0000000000000=-Infinity;3efa36e2eb1c432d=2.5E-5;4132d68700000000=1234567.0;\
         for pair in samples.split(';') {
             let (bits, expected) = pair.split_once('=').expect("sample is bits=text");
             let bits = u64::from_str_radix(bits, 16).expect("hex bits");
-            assert_eq!(double_to_string(f64::from_bits(bits)), expected, "bits {bits:#x}");
+            assert_eq!(
+                double_to_string(f64::from_bits(bits)),
+                expected,
+                "bits {bits:#x}"
+            );
         }
         // Two-digit rule on a subnormal where one digit would round-trip.
         assert_eq!(double_to_string(f64::from_bits(2)), "9.9E-324");

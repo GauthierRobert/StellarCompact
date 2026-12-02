@@ -17,5 +17,8 @@ use std::collections::BTreeMap;
 /// Builds a `String`-keyed table from literal pairs.
 #[must_use]
 pub fn table<V, const N: usize>(entries: [(&str, V); N]) -> BTreeMap<String, V> {
-    entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
+    entries
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect()
 }

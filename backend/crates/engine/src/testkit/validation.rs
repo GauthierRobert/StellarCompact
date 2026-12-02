@@ -12,11 +12,10 @@ use crate::config::{
     Reputation, Resources, ScoreWeights, Season, Survival, Tech, Tick, Victory, Wonder,
 };
 use crate::state::{
-    ActiveSystem, Biome, Building, BuildingStatus, BuildingType, Coords, Faction, FactionId,
-    Fleet, FleetId, FleetStance, GameState, GameStatus, MarketOrder, MarketOrderId, MarketSide,
+    ActiveSystem, Biome, Building, BuildingStatus, BuildingType, Coords, Faction, FactionId, Fleet,
+    FleetId, FleetStance, GameState, GameStatus, MarketOrder, MarketOrderId, MarketSide,
     OrderStatus, PhysicalResource, Planet, PlanetId, ResourceBundle, Route, RouteId, RouteKind,
-    RouteStatus, Ship, SystemId, TechId, TechProgress, Treaty, TreatyId, TreatyStatus,
-    TreatyType,
+    RouteStatus, Ship, SystemId, TechId, TechProgress, Treaty, TreatyId, TreatyStatus, TreatyType,
 };
 
 /// The acting faction in most tests.
@@ -146,7 +145,13 @@ pub fn neutral_system(id: SystemId, planets: Vec<Planet>) -> ActiveSystem {
 /// A one-scout defensive fleet parked at `at`.
 #[must_use]
 pub fn fleet_at(id: FleetId, owner: FactionId, at: SystemId) -> Fleet {
-    Fleet::stationed(id, owner, at, FleetStance::Defensive, vec![Ship::new("scout", 1)])
+    Fleet::stationed(
+        id,
+        owner,
+        at,
+        FleetStance::Defensive,
+        vec![Ship::new("scout", 1)],
+    )
 }
 
 /// A neutral-reputation faction.
@@ -160,12 +165,7 @@ pub fn faction(
     Faction::new(id, name, 0.0, stockpiles, tech)
 }
 
-fn treaty(
-    treaty_type: TreatyType,
-    p1: FactionId,
-    p2: FactionId,
-    status: TreatyStatus,
-) -> Treaty {
+fn treaty(treaty_type: TreatyType, p1: FactionId, p2: FactionId, status: TreatyStatus) -> Treaty {
     Treaty {
         id: treaty_1(),
         treaty_type,

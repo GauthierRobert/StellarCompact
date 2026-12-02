@@ -38,7 +38,11 @@ fn sources_use_nothing_impure() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     rust_sources(&root, &mut files);
-    assert!(files.len() > 20, "source tree not found at {}", root.display());
+    assert!(
+        files.len() > 20,
+        "source tree not found at {}",
+        root.display()
+    );
 
     for file in files {
         let text = fs::read_to_string(&file).unwrap();
@@ -47,7 +51,10 @@ fn sources_use_nothing_impure() {
             assert!(!text.contains(token), "{name} must not use `{token}`");
         }
         if name != "config/loader.rs" {
-            assert!(!text.contains("std::fs"), "{name} must not touch the filesystem");
+            assert!(
+                !text.contains("std::fs"),
+                "{name} must not touch the filesystem"
+            );
         }
     }
 }
@@ -63,5 +70,8 @@ fn dependencies_are_the_pure_set() {
         .lines()
         .filter_map(|line| line.split_once('=').map(|(name, _)| name.trim()))
         .collect();
-    assert_eq!(deps, ["serde", "serde_json", "thiserror", "libm", "sha2", "hex"]);
+    assert_eq!(
+        deps,
+        ["serde", "serde_json", "thiserror", "libm", "sha2", "hex"]
+    );
 }

@@ -5,10 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::canonical_record;
 use crate::macros::validated_serde;
 
-use super::error::ensure;
-use super::{
-    FactionId, PhysicalResource, RouteId, RouteKind, RouteStatus, StateError, SystemId,
-};
+use super::error::{ensure, is_negative};
+use super::{FactionId, PhysicalResource, RouteId, RouteKind, RouteStatus, StateError, SystemId};
 
 /// An established route between two systems — a first-class object that carries
 /// throughput and can be raided or blockaded.
@@ -53,7 +51,7 @@ canonical_record!(Route as "Route" {
 impl Route {
     /// Checks the record's invariants.
     pub fn validate(&self) -> Result<(), StateError> {
-        ensure(!(self.volume < 0.0), "Route.volume must be >= 0")
+        ensure(!is_negative(self.volume), "Route.volume must be >= 0")
     }
 
     /// This route with a different status. A blockade is this flag; the

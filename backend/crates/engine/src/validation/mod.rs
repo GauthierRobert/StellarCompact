@@ -294,7 +294,10 @@ mod tests {
             serde_json::to_string(&rejected).unwrap(),
             r#"{"code":"TREATY_FORBIDS","message":"msg","treatyId":"t1","valid":false}"#
         );
-        assert_eq!(serde_json::to_string(&ValidationResult::valid()).unwrap(), r#"{"valid":true}"#);
+        assert_eq!(
+            serde_json::to_string(&ValidationResult::valid()).unwrap(),
+            r#"{"valid":true}"#
+        );
         assert_eq!(canonical(&ValidationResult::valid()), "Valid{}");
 
         let plain = ValidationResult::reject(RejectionReason::NoPath, "nope");

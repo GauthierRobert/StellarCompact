@@ -11,11 +11,11 @@ use crate::action::{
     Action, AgentResponse, AttackTarget, BlockadeTarget, EspionageOperation, Message,
 };
 use crate::state::{
-    ActiveSystem, Biome, Building, BuildingStatus, BuildingType, Coords, Faction, FactionId,
-    Fleet, FleetId, FleetStance, GameState, GameStatus, MarketOrder, MarketOrderId, MarketSide,
+    ActiveSystem, Biome, Building, BuildingStatus, BuildingType, Coords, Faction, FactionId, Fleet,
+    FleetId, FleetStance, GameState, GameStatus, MarketOrder, MarketOrderId, MarketSide,
     OrderStatus, PhysicalResource, Planet, PlanetId, ResourceBundle, Route, RouteId, RouteKind,
-    RouteStatus, Ship, SystemId, TechId, TechProgress, TechStatus, Treaty, TreatyId,
-    TreatyStatus, TreatyType,
+    RouteStatus, Ship, SystemId, TechId, TechProgress, TechStatus, Treaty, TreatyId, TreatyStatus,
+    TreatyType,
 };
 
 /// Two factions at war, an owned system with a planet and buildings, a neutral
@@ -60,7 +60,12 @@ pub fn game_state() -> GameState {
         12_000,
         vec![
             Building::new(0, BuildingType::Farm, BuildingStatus::Active, 0),
-            Building::new(1, BuildingType::Shipyard, BuildingStatus::UnderConstruction, 2),
+            Building::new(
+                1,
+                BuildingType::Shipyard,
+                BuildingStatus::UnderConstruction,
+                2,
+            ),
         ],
     );
     let home_system = ActiveSystem {

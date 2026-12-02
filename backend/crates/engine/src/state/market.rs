@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::canonical_record;
 use crate::macros::validated_serde;
 
-use super::error::ensure;
+use super::error::{ensure, is_negative};
 use super::{
     FactionId, MarketOrderId, MarketSide, OrderStatus, PhysicalResource, StateError, SystemId,
 };
@@ -74,8 +74,11 @@ impl MarketOrder {
     /// Checks the record's invariants.
     pub fn validate(&self) -> Result<(), StateError> {
         // `!(x < 0)` rather than `x >= 0`: NaN passes, exactly as it did originally.
-        ensure(!(self.quantity < 0.0), "MarketOrder.quantity must be >= 0")?;
-        ensure(!(self.price < 0.0), "MarketOrder.price must be >= 0")
+        ensure(
+            !is_negative(self.quantity),
+            "MarketOrder.quantity must be >= 0",
+        )?;
+        ensure(!is_negative(self.price), "MarketOrder.price must be >= 0")
     }
 
     /// True iff this is a directed peer offer.
@@ -93,7 +96,10 @@ impl MarketOrder {
     /// True iff the order may still match/settle (open or partially filled).
     #[must_use]
     pub fn is_live(&self) -> bool {
-        matches!(self.status, OrderStatus::Open | OrderStatus::PartiallyFilled)
+        matches!(
+            self.status,
+            OrderStatus::Open | OrderStatus::PartiallyFilled
+        )
     }
 
     /// This order with a new remaining quantity and status.

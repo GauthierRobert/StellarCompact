@@ -100,8 +100,12 @@ fn updates_change_only_the_targeted_slice() {
 
     let f_a = FactionId::new("faction-A");
     let current = original.factions[&f_a].clone();
-    let stockpiles = current.stockpiles.plus(ResourceBundle::new(1.0, 0.0, 0.0, 0.0, 0.0));
-    let updated = original.clone().with_faction(current.with_stockpiles(stockpiles));
+    let stockpiles = current
+        .stockpiles
+        .plus(ResourceBundle::new(1.0, 0.0, 0.0, 0.0, 0.0));
+    let updated = original
+        .clone()
+        .with_faction(current.with_stockpiles(stockpiles));
     assert_eq!(updated.factions[&f_a].stockpiles.energy, 101.0);
     assert_eq!(original.factions[&f_a].stockpiles.energy, 100.0);
     assert_eq!(updated.factions.len(), original.factions.len());
@@ -139,8 +143,14 @@ fn resource_bundle_arithmetic() {
     assert!(a.can_afford(ResourceBundle::new(10.0, 0.0, 0.0, 0.0, 0.0)));
     assert_eq!(a.scale(2.0).energy, 20.0);
     assert_eq!(a.energy, 10.0);
-    assert_eq!(a.plus(cost), ResourceBundle::new(13.0, 10.0, 22.0, 10.0, 10.0));
-    assert_eq!(a.minus(cost), ResourceBundle::new(7.0, 10.0, -2.0, 10.0, 10.0));
+    assert_eq!(
+        a.plus(cost),
+        ResourceBundle::new(13.0, 10.0, 22.0, 10.0, 10.0)
+    );
+    assert_eq!(
+        a.minus(cost),
+        ResourceBundle::new(7.0, 10.0, -2.0, 10.0, 10.0)
+    );
 }
 
 // ---- what the wire tolerates and what it refuses (as the reference does) ----
@@ -206,7 +216,10 @@ fn unknown_keys_and_invalid_values_are_refused() {
     ] {
         let mut json: Value = serde_json::from_str(JVM_STATE_JSON).unwrap();
         *json.pointer_mut(pointer).unwrap() = bad;
-        assert!(serde_json::from_value::<GameState>(json).is_err(), "{pointer}");
+        assert!(
+            serde_json::from_value::<GameState>(json).is_err(),
+            "{pointer}"
+        );
     }
 }
 
@@ -216,7 +229,10 @@ fn wars_normalise_their_pair_on_the_wire() {
     assert_eq!(war.a().as_str(), "a");
     assert_eq!(war.b().as_str(), "z");
     assert_eq!(war.since_tick(), 3);
-    assert_eq!(serde_json::to_string(&war).unwrap(), r#"{"a":"a","b":"z","sinceTick":3}"#);
+    assert_eq!(
+        serde_json::to_string(&war).unwrap(),
+        r#"{"a":"a","b":"z","sinceTick":3}"#
+    );
     assert!(parse::<WarState>(r#"{"a":"a","b":"a","sinceTick":3}"#).is_err());
 }
 

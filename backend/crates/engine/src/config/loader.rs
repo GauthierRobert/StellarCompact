@@ -164,7 +164,10 @@ fn check_identity(name: &str, version: i32) -> Checked {
 }
 
 fn check_resources(r: &Resources) -> Checked {
-    check(!r.biome_yields.is_empty(), "resources.biomeYields must be non-empty")?;
+    check(
+        !r.biome_yields.is_empty(),
+        "resources.biomeYields must be non-empty",
+    )?;
     check(!r.upkeep.is_empty(), "resources.upkeep must be non-empty")?;
     check(
         r.deficit_attrition_rate > 0.0 && r.deficit_attrition_rate <= 1.0,
@@ -173,22 +176,46 @@ fn check_resources(r: &Resources) -> Checked {
 }
 
 fn check_population(p: &Population) -> Checked {
-    check(p.growth_per_food_surplus > 0.0, "population.growthPerFoodSurplus must be > 0")?;
-    check(p.decline_per_food_deficit >= 0.0, "population.declinePerFoodDeficit must be >= 0")?;
-    check(p.production_per_pop >= 0.0, "population.productionPerPop must be >= 0")?;
+    check(
+        p.growth_per_food_surplus > 0.0,
+        "population.growthPerFoodSurplus must be > 0",
+    )?;
+    check(
+        p.decline_per_food_deficit >= 0.0,
+        "population.declinePerFoodDeficit must be >= 0",
+    )?;
+    check(
+        p.production_per_pop >= 0.0,
+        "population.productionPerPop must be >= 0",
+    )?;
     check(p.base_cap >= 0, "population.baseCap must be >= 0")?;
-    check(!p.cap_by_building.is_empty(), "population.capByBuilding must be non-empty")
+    check(
+        !p.cap_by_building.is_empty(),
+        "population.capByBuilding must be non-empty",
+    )
 }
 
 fn check_production(p: &Production) -> Checked {
-    check(p.mine_soft_cap_per_planet >= 0, "production.mineSoftCapPerPlanet must be >= 0")?;
-    check(prob(p.mine_taper_factor), "production.mineTaperFactor must be in [0,1]")?;
-    check(prob(p.energy_brownout_factor), "production.energyBrownoutFactor must be in [0,1]")
+    check(
+        p.mine_soft_cap_per_planet >= 0,
+        "production.mineSoftCapPerPlanet must be >= 0",
+    )?;
+    check(
+        prob(p.mine_taper_factor),
+        "production.mineTaperFactor must be in [0,1]",
+    )?;
+    check(
+        prob(p.energy_brownout_factor),
+        "production.energyBrownoutFactor must be in [0,1]",
+    )
 }
 
 fn check_market(m: &Market) -> Checked {
     check(!is_blank(&m.match_policy), "market.matchPolicy must be set")?;
-    check(m.route_influence_per_volume > 0.0, "market.routeInfluencePerVolume must be > 0")?;
+    check(
+        m.route_influence_per_volume > 0.0,
+        "market.routeInfluencePerVolume must be > 0",
+    )?;
     check(!is_blank(&m.currency), "market.currency must be set")?;
     require(is_physical_resource(&m.currency), || {
         format!(
@@ -199,40 +226,71 @@ fn check_market(m: &Market) -> Checked {
 }
 
 fn check_construction(c: &Construction) -> Checked {
-    check(!c.build_times.is_empty(), "construction.buildTimes must be non-empty")?;
+    check(
+        !c.build_times.is_empty(),
+        "construction.buildTimes must be non-empty",
+    )?;
     check(!c.costs.is_empty(), "construction.costs must be non-empty")?;
     c.build_times.iter().try_for_each(|(key, ticks)| {
-        require(*ticks > 0, || format!("construction.buildTimes.{key} must be > 0"))
+        require(*ticks > 0, || {
+            format!("construction.buildTimes.{key} must be > 0")
+        })
     })
 }
 
 fn check_combat(c: &Combat) -> Checked {
-    check(!c.tier_multipliers.is_empty(), "combat.tierMultipliers must be non-empty")?;
+    check(
+        !c.tier_multipliers.is_empty(),
+        "combat.tierMultipliers must be non-empty",
+    )?;
     let &[lo, hi] = c.variance_band.as_slice() else {
-        return Err(BalanceError::Invalid("combat.varianceBand must be [lo, hi]".to_owned()));
+        return Err(BalanceError::Invalid(
+            "combat.varianceBand must be [lo, hi]".to_owned(),
+        ));
     };
     check(
         lo >= 0.0 && lo < hi && hi <= 1.0,
         "combat.varianceBand must satisfy 0 <= lo < hi <= 1",
     )?;
-    check(c.defense_platform_bonus >= 1.0, "combat.defensePlatformBonus must be >= 1")?;
-    check(prob(c.occupation_loyalty_penalty), "combat.occupationLoyaltyPenalty must be in [0,1]")?;
-    check(c.war_exhaustion_per_loss > 0.0, "combat.warExhaustionPerLoss must be > 0")
+    check(
+        c.defense_platform_bonus >= 1.0,
+        "combat.defensePlatformBonus must be >= 1",
+    )?;
+    check(
+        prob(c.occupation_loyalty_penalty),
+        "combat.occupationLoyaltyPenalty must be in [0,1]",
+    )?;
+    check(
+        c.war_exhaustion_per_loss > 0.0,
+        "combat.warExhaustionPerLoss must be > 0",
+    )
 }
 
 fn check_tech(t: &Tech) -> Checked {
     check(!t.costs.is_empty(), "tech.costs must be non-empty")?;
     check(!t.times.is_empty(), "tech.times must be non-empty")?;
-    check(!t.multipliers.is_empty(), "tech.multipliers must be non-empty")?;
-    t.times
-        .iter()
-        .try_for_each(|(key, ticks)| require(*ticks > 0, || format!("tech.times.{key} must be > 0")))
+    check(
+        !t.multipliers.is_empty(),
+        "tech.multipliers must be non-empty",
+    )?;
+    t.times.iter().try_for_each(|(key, ticks)| {
+        require(*ticks > 0, || format!("tech.times.{key} must be > 0"))
+    })
 }
 
 fn check_reputation(r: &Reputation) -> Checked {
-    check(r.gain_honour_treaty > 0.0, "diplomacy.reputation.gainHonourTreaty must be > 0")?;
-    check(r.penalty_break_treaty > 0.0, "diplomacy.reputation.penaltyBreakTreaty must be > 0")?;
-    check(r.penalty_unprovoked_war > 0.0, "diplomacy.reputation.penaltyUnprovokedWar must be > 0")?;
+    check(
+        r.gain_honour_treaty > 0.0,
+        "diplomacy.reputation.gainHonourTreaty must be > 0",
+    )?;
+    check(
+        r.penalty_break_treaty > 0.0,
+        "diplomacy.reputation.penaltyBreakTreaty must be > 0",
+    )?;
+    check(
+        r.penalty_unprovoked_war > 0.0,
+        "diplomacy.reputation.penaltyUnprovokedWar must be > 0",
+    )?;
     check(
         r.espionage_detected_penalty > 0.0,
         "diplomacy.reputation.espionageDetectedPenalty must be > 0",
@@ -240,20 +298,35 @@ fn check_reputation(r: &Reputation) -> Checked {
 }
 
 fn check_treaty_enforcement(weights: &BTreeMap<String, f64>) -> Checked {
-    check(!weights.is_empty(), "diplomacy.treatyEnforcement must be non-empty")
+    check(
+        !weights.is_empty(),
+        "diplomacy.treatyEnforcement must be non-empty",
+    )
 }
 
 fn check_domination(d: Domination) -> Checked {
-    check(pct(d.system_pct), "victory.domination.systemPct must be in (0,1]")
+    check(
+        pct(d.system_pct),
+        "victory.domination.systemPct must be in (0,1]",
+    )
 }
 
 fn check_economic(e: Economic) -> Checked {
-    check(e.influence_target > 0.0, "victory.economic.influenceTarget must be > 0")?;
-    check(e.or_top_for_ticks > 0, "victory.economic.orTopForTicks must be > 0")
+    check(
+        e.influence_target > 0.0,
+        "victory.economic.influenceTarget must be > 0",
+    )?;
+    check(
+        e.or_top_for_ticks > 0,
+        "victory.economic.orTopForTicks must be > 0",
+    )
 }
 
 fn check_diplomatic(d: Diplomatic) -> Checked {
-    check(pct(d.alliance_majority_pct), "victory.diplomatic.allianceMajorityPct must be in (0,1]")
+    check(
+        pct(d.alliance_majority_pct),
+        "victory.diplomatic.allianceMajorityPct must be in (0,1]",
+    )
 }
 
 fn check_survival(s: Survival) -> Checked {
@@ -266,21 +339,31 @@ fn check_wonder(w: Wonder) -> Checked {
 }
 
 fn check_hard_tick_limit(limit: i32) -> Checked {
-    check(limit >= 0, "victory.hardTickLimit must be >= 0 (0 disables it)")
+    check(
+        limit >= 0,
+        "victory.hardTickLimit must be >= 0 (0 disables it)",
+    )
 }
 
 fn check_tick(t: Tick) -> Checked {
     check(t.interval_ms > 0, "tick.intervalMs must be > 0")?;
-    check(t.negotiation_rounds > 0, "tick.negotiationRounds must be > 0")?;
+    check(
+        t.negotiation_rounds > 0,
+        "tick.negotiationRounds must be > 0",
+    )?;
     check(t.phase_timeout_ms > 0, "tick.phaseTimeoutMs must be > 0")
 }
 
 fn check_espionage(e: &Espionage) -> Checked {
     e.success_base.iter().try_for_each(|(key, odds)| {
-        require(prob(*odds), || format!("espionage.successBase.{key} must be in [0,1]"))
+        require(prob(*odds), || {
+            format!("espionage.successBase.{key} must be in [0,1]")
+        })
     })?;
     e.detection_base.iter().try_for_each(|(key, odds)| {
-        require(prob(*odds), || format!("espionage.detectionBase.{key} must be in [0,1]"))
+        require(prob(*odds), || {
+            format!("espionage.detectionBase.{key} must be in [0,1]")
+        })
     })?;
     check(
         e.counter_intel_success_penalty >= 0.0,
@@ -290,30 +373,66 @@ fn check_espionage(e: &Espionage) -> Checked {
         e.counter_intel_detection_bonus >= 0.0,
         "espionage.counterIntelDetectionBonus must be >= 0",
     )?;
-    check(prob(e.steal_resource_fraction), "espionage.stealResourceFraction must be in [0,1]")?;
-    check(e.unrest_population_loss >= 0, "espionage.unrestPopulationLoss must be >= 0")?;
-    check(prob(e.unrest_loyalty_loss), "espionage.unrestLoyaltyLoss must be in [0,1]")
+    check(
+        prob(e.steal_resource_fraction),
+        "espionage.stealResourceFraction must be in [0,1]",
+    )?;
+    check(
+        e.unrest_population_loss >= 0,
+        "espionage.unrestPopulationLoss must be >= 0",
+    )?;
+    check(
+        prob(e.unrest_loyalty_loss),
+        "espionage.unrestLoyaltyLoss must be in [0,1]",
+    )
 }
 
 fn check_progression(p: &Progression) -> Checked {
     require(p.size_class == "SMALL" || p.size_class == "LARGE", || {
-        format!("progression.sizeClass must be SMALL or LARGE, was '{}'", p.size_class)
+        format!(
+            "progression.sizeClass must be SMALL or LARGE, was '{}'",
+            p.size_class
+        )
     })?;
-    check(p.seat_threshold_score >= 0.0, "progression.seatThresholdScore must be >= 0")?;
-    check(prob(p.reputation_carry_weight), "progression.reputationCarryWeight must be in [0,1]")
+    check(
+        p.seat_threshold_score >= 0.0,
+        "progression.seatThresholdScore must be >= 0",
+    )?;
+    check(
+        prob(p.reputation_carry_weight),
+        "progression.reputationCarryWeight must be in [0,1]",
+    )
 }
 
 fn check_home_placement(h: &HomePlacement) -> Checked {
-    check(h.faction_count >= 1, "homePlacement.factionCount must be >= 1")?;
-    check(h.min_separation_hops >= 1, "homePlacement.minSeparationHops must be >= 1")?;
-    check(h.neighbourhood_hops >= 0, "homePlacement.neighbourhoodHops must be >= 0")?;
+    check(
+        h.faction_count >= 1,
+        "homePlacement.factionCount must be >= 1",
+    )?;
+    check(
+        h.min_separation_hops >= 1,
+        "homePlacement.minSeparationHops must be >= 1",
+    )?;
+    check(
+        h.neighbourhood_hops >= 0,
+        "homePlacement.neighbourhoodHops must be >= 0",
+    )?;
     check(
         prob(h.quality_tolerance_fraction),
         "homePlacement.qualityToleranceFraction must be in [0,1]",
     )?;
-    check(!is_blank(&h.home_biome), "homePlacement.homeBiome must be set")?;
-    check(h.min_home_planet_count >= 1, "homePlacement.minHomePlanetCount must be >= 1")?;
-    check(h.min_home_biome_yield >= 0.0, "homePlacement.minHomeBiomeYield must be >= 0")
+    check(
+        !is_blank(&h.home_biome),
+        "homePlacement.homeBiome must be set",
+    )?;
+    check(
+        h.min_home_planet_count >= 1,
+        "homePlacement.minHomePlanetCount must be >= 1",
+    )?;
+    check(
+        h.min_home_biome_yield >= 0.0,
+        "homePlacement.minHomeBiomeYield must be >= 0",
+    )
 }
 
 impl TryFrom<RawProfile> for BalanceProfile {

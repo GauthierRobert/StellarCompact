@@ -114,8 +114,14 @@ mod tests {
         let scaled = a.scale(2.0);
         assert_eq!(scaled.energy, 20.0);
         assert_eq!(a.energy, 10.0, "scale must not mutate the source bundle");
-        assert_eq!(a.plus(cost), ResourceBundle::new(13.0, 10.0, 22.0, 10.0, 10.0));
-        assert_eq!(a.minus(cost), ResourceBundle::new(7.0, 10.0, -2.0, 10.0, 10.0));
+        assert_eq!(
+            a.plus(cost),
+            ResourceBundle::new(13.0, 10.0, 22.0, 10.0, 10.0)
+        );
+        assert_eq!(
+            a.minus(cost),
+            ResourceBundle::new(7.0, 10.0, -2.0, 10.0, 10.0)
+        );
         assert!(a.can_afford(ResourceBundle::ZERO));
     }
 

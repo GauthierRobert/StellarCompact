@@ -70,7 +70,8 @@ fn profiles_round_trip_through_json() {
 fn profiles_load_from_a_path() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/balance/small-default.json");
     assert_eq!(BalanceProfile::from_path(path).unwrap(), small());
-    let missing = BalanceProfile::from_path(concat!(env!("CARGO_MANIFEST_DIR"), "/balance/nope.json"));
+    let missing =
+        BalanceProfile::from_path(concat!(env!("CARGO_MANIFEST_DIR"), "/balance/nope.json"));
     assert!(matches!(missing, Err(BalanceError::Io { .. })));
 }
 
@@ -145,13 +146,19 @@ fn every_tunable_group_is_present_and_sane() {
 fn blank_json_is_rejected() {
     assert_eq!(BalanceProfile::from_json("  "), Err(BalanceError::Blank));
     assert_eq!(BalanceProfile::from_json(""), Err(BalanceError::Blank));
-    assert!(matches!(BalanceProfile::from_json("{"), Err(BalanceError::Parse(_))));
+    assert!(matches!(
+        BalanceProfile::from_json("{"),
+        Err(BalanceError::Parse(_))
+    ));
 }
 
 #[test]
 fn unknown_properties_are_rejected() {
     let top_level = SMALL_DEFAULT_JSON.replacen('{', "{ \"bogusKey\": 1,", 1);
-    assert!(matches!(BalanceProfile::from_json(&top_level), Err(BalanceError::Parse(_))));
+    assert!(matches!(
+        BalanceProfile::from_json(&top_level),
+        Err(BalanceError::Parse(_))
+    ));
 
     let nested = SMALL_DEFAULT_JSON.replacen("\"tick\": {", "\"tick\": { \"bogusKey\": 1,", 1);
     assert_ne!(nested, SMALL_DEFAULT_JSON);
@@ -205,9 +212,15 @@ fn a_missing_group_is_named_in_the_error() {
     assert_eq!(profile.progression.size_class, "SMALL");
 
     let no_tick = fixed.replacen("\"tick\"", "\"movement\"", 1);
-    assert!(matches!(BalanceProfile::from_json(&no_tick), Err(BalanceError::Parse(_))));
+    assert!(matches!(
+        BalanceProfile::from_json(&no_tick),
+        Err(BalanceError::Parse(_))
+    ));
     let no_victory_part = fixed.replace(r#""survival": { "tickLimit": 1 },"#, "");
-    assert_eq!(invalid_message(&no_victory_part), "missing required group: victory.survival");
+    assert_eq!(
+        invalid_message(&no_victory_part),
+        "missing required group: victory.survival"
+    );
 }
 
 #[test]
@@ -218,14 +231,20 @@ fn out_of_range_values_are_named_in_the_error() {
         invalid_message(&edited)
     };
     assert!(
-        edit("\"deficitAttritionRate\": 0.10", "\"deficitAttritionRate\": 0.0")
-            .contains("deficitAttritionRate")
+        edit(
+            "\"deficitAttritionRate\": 0.10",
+            "\"deficitAttritionRate\": 0.0"
+        )
+        .contains("deficitAttritionRate")
     );
     assert_eq!(
         edit("\"currency\": \"ENERGY\"", "\"currency\": \"influence\""),
         "market.currency must be a physical resource (ENERGY|MINERALS|FOOD|TECH), was 'influence'"
     );
-    assert_eq!(edit("\"name\": \"small-default\"", "\"name\": \" \""), "name must be non-blank");
+    assert_eq!(
+        edit("\"name\": \"small-default\"", "\"name\": \" \""),
+        "name must be non-blank"
+    );
 }
 
 #[test]
@@ -234,19 +253,25 @@ fn validate_checks_profiles_built_in_code() {
     profile.combat.variance_band = vec![0.9, 0.1];
     assert_eq!(
         profile.validate(),
-        Err(BalanceError::Invalid("combat.varianceBand must satisfy 0 <= lo < hi <= 1".to_owned()))
+        Err(BalanceError::Invalid(
+            "combat.varianceBand must satisfy 0 <= lo < hi <= 1".to_owned()
+        ))
     );
     profile.combat.variance_band = vec![0.1];
     assert_eq!(
         profile.validate(),
-        Err(BalanceError::Invalid("combat.varianceBand must be [lo, hi]".to_owned()))
+        Err(BalanceError::Invalid(
+            "combat.varianceBand must be [lo, hi]".to_owned()
+        ))
     );
 
     let mut profile = small();
     profile.tech.times.insert("warp".to_owned(), 0);
     assert_eq!(
         profile.validate(),
-        Err(BalanceError::Invalid("tech.times.warp must be > 0".to_owned()))
+        Err(BalanceError::Invalid(
+            "tech.times.warp must be > 0".to_owned()
+        ))
     );
 
     // The hand-authored fixture profile is intentionally minimal, not shippable.
@@ -272,17 +297,33 @@ fn shipped_profiles_configure_the_progression_funnel() {
 #[test]
 fn progression_is_normalised_on_construction() {
     let stockpile = ResourceBundle::ZERO;
-    assert_eq!(Progression::new("large", 10.0, false, 0.5, stockpile).size_class, "LARGE");
-    assert_eq!(Progression::new(" ", 10.0, false, 0.5, stockpile).size_class, "SMALL");
-    assert_eq!(Progression::new("SMALL", 0.0, true, 5.0, stockpile).reputation_carry_weight, 1.0);
-    assert_eq!(Progression::new("SMALL", 0.0, true, -1.0, stockpile).reputation_carry_weight, 0.0);
+    assert_eq!(
+        Progression::new("large", 10.0, false, 0.5, stockpile).size_class,
+        "LARGE"
+    );
+    assert_eq!(
+        Progression::new(" ", 10.0, false, 0.5, stockpile).size_class,
+        "SMALL"
+    );
+    assert_eq!(
+        Progression::new("SMALL", 0.0, true, 5.0, stockpile).reputation_carry_weight,
+        1.0
+    );
+    assert_eq!(
+        Progression::new("SMALL", 0.0, true, -1.0, stockpile).reputation_carry_weight,
+        0.0
+    );
     // The record keeps an unknown class; the loader is what refuses it.
-    assert_eq!(Progression::new("MEDIUM", 0.0, true, 0.0, stockpile).size_class, "MEDIUM");
+    assert_eq!(
+        Progression::new("MEDIUM", 0.0, true, 0.0, stockpile).size_class,
+        "MEDIUM"
+    );
 }
 
 #[test]
 fn the_loader_refuses_an_unknown_size_class() {
-    let edited = SMALL_DEFAULT_JSON.replacen("\"sizeClass\": \"SMALL\"", "\"sizeClass\": \"HUGE\"", 1);
+    let edited =
+        SMALL_DEFAULT_JSON.replacen("\"sizeClass\": \"SMALL\"", "\"sizeClass\": \"HUGE\"", 1);
     assert_ne!(edited, SMALL_DEFAULT_JSON);
     assert_eq!(
         invalid_message(&edited),

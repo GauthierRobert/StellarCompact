@@ -34,3 +34,9 @@ pub(crate) fn ensure(ok: bool, message: &'static str) -> Result<(), StateError> 
         Err(StateError::invalid(message))
     }
 }
+
+/// True iff `v` is strictly negative. NaN is *not* negative: the original
+/// records reject only `v < 0`, and that exact acceptance set is kept.
+pub(crate) fn is_negative(v: f64) -> bool {
+    v < 0.0
+}

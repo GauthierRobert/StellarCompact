@@ -1,1 +1,253 @@
+//! The action validator: the legality gate between an untrusted Sovereign and
+//! the resolver.
+//!
+//! [`validate`] decides whether one proposed [`Action`] is
+//! [`ValidationResult::Valid`] or rejected, against the authoritative
+//! [`GameState`], the active [`BalanceProfile`] and the [`LaneNetwork`].
+//! Rejected actions never reach the resolver; the rejection message is fed back
+//! verbatim to the agent for its single retry.
+//!
+//! * **Pure.** A side-effect-free function of its arguments: no I/O, no clock,
+//!   no randomness, no mutation, no copy of the state.
+//! * **Closed.** Dispatch is an exhaustive `match` over [`Action`] with no
+//!   wildcard arm, so a new variant does not compile until it has rules.
+//!   [`Action::Unknown`] is always rejected with
+//!   [`RejectionReason::UnknownAction`].
+//! * **Ordered.** Each action's rules run in a fixed order and the first one
+//!   that fails decides the [`RejectionReason`] and the message; both are part
+//!   of the agent-facing contract.
+//! * **Nothing on faith.** Every id an agent names is checked for existence and
+//!   ownership. Messages mention only what the actor supplied or may know.
+//!
+//! When several records could answer the same question (two treaties that both
+//! forbid hostility, two techs that gate the same capability) the first in id
+//! order is the one reported.
 
+mod environment;
+mod interagent;
+mod military;
+mod tech;
+
+use crate::action::Action;
+use crate::compat::double_to_string;
+use crate::config::BalanceProfile;
+use crate::map::LaneNetwork;
+use crate::state::{Faction, FactionId, GameState, ResourceBundle};
+
+use super::{RejectionReason, ValidationResult};
+
+/// Longest `SendMessage.text` accepted, in UTF-16 code units.
+pub const MESSAGE_TEXT_CAP: usize = 4_000;
+
+/// Validates one action proposed by `actor` against the authoritative state.
+///
+/// With an empty `network` (no lane graph available) the adjacency and
+/// reachability rules of `Explore`, `Colonize` and `MoveFleet` degrade to their
+/// shape-only checks; everything else, including the war-state gate of the
+/// kinetic actions, still applies. See [`validate_without_network`].
+pub fn validate(
+    state: &GameState,
+    actor: &FactionId,
+    action: &Action,
+    profile: &BalanceProfile,
+    network: &LaneNetwork,
+) -> ValidationResult {
+    let Some(faction) = state.factions.get(actor) else {
+        return reject(
+            RejectionReason::TargetUnknown,
+            format!("Unknown acting faction '{actor}'."),
+        );
+    };
+    let ctx = Ctx {
+        state,
+        actor,
+        faction,
+        profile,
+        network,
+    };
+
+    // Exhaustive on purpose: no wildcard arm.
+    match action {
+        Action::Explore { target_system } => environment::explore(&ctx, target_system),
+        Action::Colonize { planet, via_fleet } => environment::colonize(&ctx, planet, via_fleet),
+        Action::Build {
+            planet,
+            slot,
+            building_type,
+        } => environment::build(&ctx, planet, *slot, *building_type),
+        Action::Research { tech_id } => environment::research(&ctx, tech_id),
+        Action::Terraform { planet } => environment::terraform(&ctx, planet),
+        Action::BuildFleet { system, ship_spec } => {
+            environment::build_fleet(&ctx, system, ship_spec)
+        }
+        Action::MoveFleet {
+            fleet,
+            path,
+            destination,
+        } => environment::move_fleet(&ctx, fleet, path, destination),
+        Action::EstablishRoute {
+            system_a,
+            system_b,
+            kind: _,
+            resources: _,
+            volume: _,
+        } => environment::establish_route(&ctx, system_a, system_b),
+        Action::SendMessage { to, text } => interagent::send_message(&ctx, to, text),
+        Action::ProposeTrade {
+            to,
+            give,
+            receive,
+            expires_in: _,
+        } => interagent::propose_trade(&ctx, to, *give, *receive),
+        Action::AcceptTrade { offer_id } => interagent::directed_offer(&ctx, offer_id, "accept"),
+        Action::DeclineTrade { offer_id } => interagent::directed_offer(&ctx, offer_id, "decline"),
+        Action::WithdrawTrade { offer_id } => interagent::withdraw_offer(&ctx, offer_id),
+        Action::ProposeTreaty {
+            to,
+            treaty_type: _,
+            terms: _,
+            duration: _,
+        } => interagent::propose_treaty(&ctx, to),
+        Action::AcceptTreaty { treaty_id } => {
+            interagent::treaty_reference(&ctx, treaty_id, TreatyVerb::Accept)
+        }
+        Action::DeclineTreaty { treaty_id } => {
+            interagent::treaty_reference(&ctx, treaty_id, TreatyVerb::Decline)
+        }
+        Action::BreakTreaty { treaty_id } => {
+            interagent::treaty_reference(&ctx, treaty_id, TreatyVerb::Break)
+        }
+        Action::Tribute { to, resources } => interagent::tribute(&ctx, to, *resources),
+        Action::DemandTribute {
+            from,
+            resources,
+            or_else: _,
+        } => interagent::demand_tribute(&ctx, from, *resources),
+        Action::DeclareWar { target } => military::declare_war(&ctx, target),
+        Action::Attack { fleet, target } => military::attack(&ctx, fleet, target),
+        Action::Blockade { fleet, target } => military::blockade(&ctx, fleet, target),
+        Action::Raid { fleet, route_id } => military::raid(&ctx, fleet, route_id),
+        Action::Espionage {
+            target,
+            operation_type: _,
+        } => military::espionage(&ctx, target),
+        Action::Hold {} => ValidationResult::Valid,
+        Action::Unknown { type_name } => reject(
+            RejectionReason::UnknownAction,
+            format!(
+                "Unrecognised action type '{type_name}'; not in the closed action set. \
+                 Treated as Hold."
+            ),
+        ),
+    }
+}
+
+/// [`validate`] without a lane graph: adjacency and reachability are not
+/// enforced (only the shape of a path is), every other rule is.
+pub fn validate_without_network(
+    state: &GameState,
+    actor: &FactionId,
+    action: &Action,
+    profile: &BalanceProfile,
+) -> ValidationResult {
+    validate(state, actor, action, profile, &LaneNetwork::empty())
+}
+
+/// Everything a rule may read. `faction` is the actor's own record.
+struct Ctx<'a> {
+    state: &'a GameState,
+    actor: &'a FactionId,
+    faction: &'a Faction,
+    profile: &'a BalanceProfile,
+    network: &'a LaneNetwork,
+}
+
+/// The treaty-by-id verbs and the status each one requires.
+#[derive(Clone, Copy)]
+enum TreatyVerb {
+    Accept,
+    Decline,
+    Break,
+}
+
+fn reject(code: RejectionReason, message: String) -> ValidationResult {
+    ValidationResult::reject(code, message)
+}
+
+/// The shared opening of every faction-addressed action: not yourself, and the
+/// other faction exists. `to_self` is the full self-target message; `role`
+/// names the counterparty in the unknown-faction message.
+fn counterparty(
+    ctx: &Ctx<'_>,
+    other: &FactionId,
+    to_self: &str,
+    role: &str,
+) -> Result<(), ValidationResult> {
+    if other == ctx.actor {
+        return Err(reject(RejectionReason::SelfTarget, to_self.to_owned()));
+    }
+    if !ctx.state.factions.contains_key(other) {
+        return Err(reject(
+            RejectionReason::TargetUnknown,
+            format!("Unknown {role} {other}."),
+        ));
+    }
+    Ok(())
+}
+
+/// True iff every component of the bundle is zero.
+fn is_empty_bundle(b: ResourceBundle) -> bool {
+    b.energy == 0.0 && b.minerals == 0.0 && b.food == 0.0 && b.tech == 0.0 && b.influence == 0.0
+}
+
+/// The non-zero components of a bundle, e.g. `50.0 Minerals, 2.5 Tech`
+/// (`nothing` when all are zero).
+fn describe(b: ResourceBundle) -> String {
+    let mut out = String::new();
+    for (name, amount) in [
+        ("Energy", b.energy),
+        ("Minerals", b.minerals),
+        ("Food", b.food),
+        ("Tech", b.tech),
+        ("Influence", b.influence),
+    ] {
+        if amount != 0.0 {
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str(&double_to_string(amount));
+            out.push(' ');
+            out.push_str(name);
+        }
+    }
+    if out.is_empty() {
+        out.push_str("nothing");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describe_lists_non_zero_components_in_order() {
+        assert_eq!(describe(ResourceBundle::ZERO), "nothing");
+        assert_eq!(
+            describe(ResourceBundle::new(0.0, 50.0, 0.0, 0.0, 0.0)),
+            "50.0 Minerals"
+        );
+        assert_eq!(
+            describe(ResourceBundle::new(10.5, 0.0, 0.001, 1.0e7, 3.0)),
+            "10.5 Energy, 0.001 Food, 1.0E7 Tech, 3.0 Influence"
+        );
+    }
+
+    #[test]
+    fn empty_bundle_is_all_zero() {
+        assert!(is_empty_bundle(ResourceBundle::ZERO));
+        assert!(!is_empty_bundle(ResourceBundle::new(
+            0.0, 0.0, 0.0, 0.0, 0.1
+        )));
+    }
+}

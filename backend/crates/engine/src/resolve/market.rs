@@ -6,21 +6,21 @@ use std::collections::BTreeMap;
 use crate::compat::{is_blank, java_str_cmp, java_trim};
 use crate::config::BalanceProfile;
 use crate::state::{
-    Faction, FactionId, GameState, MarketOrder, MarketOrderId, MarketSide, OrderStatus,
-    PhysicalResource, ResourceBundle, SystemId,
+    FactionId, GameState, MarketOrder, MarketOrderId, MarketSide, OrderStatus, PhysicalResource,
+    ResourceBundle, SystemId,
 };
 
 use super::jmath;
 use super::ledger::SpendLedger;
 
 type Book = BTreeMap<MarketOrderId, MarketOrder>;
-type Factions = BTreeMap<FactionId, Faction>;
 
 /// What each trader can still commit this tick: its stockpile at the start of
 /// the step minus everything already matched.
 ///
-/// A trader enters the table the first time its holdings are *read*; a trader
-/// whose first appearance is a *spend* starts from nothing.
+/// A trader enters the table the first time it is touched — read or spent —
+/// with what it has uncommitted: its stockpile less everything the earlier
+/// steps of the tick already escrowed (see [`SpendLedger::available`]).
 type Budget = BTreeMap<FactionId, ResourceBundle>;
 
 /// Crosses the resting public order book of every `(hub, resource)` pair, in
@@ -44,30 +44,27 @@ pub fn resolve(state: &mut GameState, profile: &BalanceProfile, ledger: &mut Spe
         factions,
         ..
     } = state;
+    // Seeded from the ledger as it stands when the step starts: fills recorded
+    // below are tracked in the budget itself.
     let mut budget = Budget::new();
+    for id in book.values().map(|o| &o.faction) {
+        // An order of a faction that does not exist has no budget entry and
+        // never trades (goods sent to it would leave the game).
+        if !budget.contains_key(id)
+            && let Some(faction) = factions.get(id)
+        {
+            budget.insert(id.clone(), ledger.available(id, faction.stockpiles));
+        }
+    }
     for (hub, resource) in sorted_book_keys(book, tick) {
-        match_one(
-            &hub,
-            resource,
-            book,
-            factions,
-            tick,
-            currency,
-            &mut budget,
-            ledger,
-        );
+        match_one(&hub, resource, book, tick, currency, &mut budget, ledger);
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one book's matching context; mirrors the step's inputs"
-)]
 fn match_one(
     hub: &SystemId,
     resource: PhysicalResource,
     book: &mut Book,
-    factions: &Factions,
     tick: i64,
     currency: PhysicalResource,
     budget: &mut Budget,
@@ -82,6 +79,14 @@ fn match_one(
         else {
             break;
         };
+        if !budget.contains_key(&buy.faction) {
+            bi += 1;
+            continue;
+        }
+        if !budget.contains_key(&sell.faction) {
+            si += 1;
+            continue;
+        }
         if buy.price < sell.price {
             break;
         }
@@ -98,14 +103,13 @@ fn match_one(
             &sell.faction,
             resource,
             currency,
-            factions,
             budget,
         );
         if trade_qty <= 0.0 {
             // Nothing can trade between these two: step past whichever side is
             // the binding constraint.
-            if available(budget, &buy.faction, currency, factions) < clear_price
-                || clear_price == 0.0 && available(budget, &sell.faction, resource, factions) <= 0.0
+            if available(budget, &buy.faction, currency) < clear_price
+                || clear_price == 0.0 && available(budget, &sell.faction, resource) <= 0.0
             {
                 bi += 1;
             } else {
@@ -115,10 +119,8 @@ fn match_one(
         }
 
         let funds = trade_qty * clear_price;
-        ledger.escrow(&sell.faction, bundle_of(resource, trade_qty));
-        ledger.credit(&sell.faction, bundle_of(currency, funds));
-        ledger.escrow(&buy.faction, bundle_of(currency, funds));
-        ledger.credit(&buy.faction, bundle_of(resource, trade_qty));
+        ledger.record_transfer(&sell.faction, &buy.faction, bundle_of(resource, trade_qty));
+        ledger.record_transfer(&buy.faction, &sell.faction, bundle_of(currency, funds));
         spend(budget, &sell.faction, bundle_of(resource, trade_qty));
         spend(budget, &buy.faction, bundle_of(currency, funds));
 
@@ -137,10 +139,6 @@ fn match_one(
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the two traders, the two goods and the shared budget"
-)]
 fn clamp_to_budget(
     trade_qty: f64,
     clear_price: f64,
@@ -148,16 +146,15 @@ fn clamp_to_budget(
     seller: &FactionId,
     resource: PhysicalResource,
     currency: PhysicalResource,
-    factions: &Factions,
-    budget: &mut Budget,
+    budget: &Budget,
 ) -> f64 {
-    let seller_goods = available(budget, seller, resource, factions);
+    let seller_goods = available(budget, seller, resource);
     let mut cap = jmath::min(trade_qty, seller_goods);
     if cap <= 0.0 {
         return 0.0;
     }
     if clear_price > 0.0 {
-        let buyer_funds = available(budget, buyer, currency, factions);
+        let buyer_funds = available(budget, buyer, currency);
         cap = jmath::min(cap, buyer_funds / clear_price);
     }
     if cap <= 0.0 { 0.0 } else { cap }
@@ -213,7 +210,13 @@ fn side(
 }
 
 fn participates(order: &MarketOrder, tick: i64) -> bool {
-    !order.is_directed() && order.is_live() && !order.is_expired(tick) && order.quantity > 0.0
+    !order.is_directed()
+        && order.is_live()
+        && !order.is_expired(tick)
+        && order.quantity.is_finite()
+        && order.quantity > 0.0
+        && order.price.is_finite()
+        && order.price >= 0.0
 }
 
 /// True iff the buy was resting first (earlier tick, then lower id), in which
@@ -225,23 +228,12 @@ fn resting_first(buy: &MarketOrder, sell: &MarketOrder) -> bool {
     buy.id.cmp(&sell.id) != Ordering::Greater
 }
 
-fn available(
-    budget: &mut Budget,
-    faction: &FactionId,
-    resource: PhysicalResource,
-    factions: &Factions,
-) -> f64 {
-    let remaining = match budget.get(faction) {
-        Some(remaining) => *remaining,
-        None => {
-            let stock = factions
-                .get(faction)
-                .map_or(ResourceBundle::ZERO, |f| f.stockpiles);
-            budget.insert(faction.clone(), stock);
-            stock
-        }
-    };
-    component_of(remaining, resource)
+fn available(budget: &Budget, faction: &FactionId, resource: PhysicalResource) -> f64 {
+    // Every trader in the book was seeded when the step began.
+    component_of(
+        budget.get(faction).copied().unwrap_or(ResourceBundle::ZERO),
+        resource,
+    )
 }
 
 fn spend(budget: &mut Budget, faction: &FactionId, spent: ResourceBundle) {

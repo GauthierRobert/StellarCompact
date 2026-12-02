@@ -144,7 +144,8 @@ fn both_sides_take_proportional_losses_winner_too() {
     );
     let r = resolve_attack(s0, attack(att(), on_fleet(def())));
     let att_ships = ship_count(&r.fleets[&att()]);
-    let def_ships = ship_count(&r.fleets[&def()]);
+    // A fleet that lost its last ship is removed from the state.
+    let def_ships = r.fleets.get(&def()).map_or(0, ship_count);
     assert!(att_ships < 5, "winner takes attrition too: {att_ships}");
     assert!(
         att_ships >= 3,
@@ -306,7 +307,7 @@ fn system_assault_engages_the_garrison_fleet() {
         "garrison overrun, system captured"
     );
     assert!(
-        ship_count(&r.fleets[&def()]) < 2,
+        r.fleets.get(&def()).map_or(0, ship_count) < 2,
         "the garrison took losses"
     );
     assert!(

@@ -13,6 +13,14 @@
 //! `idle` on a fleet, `neutral` and `colonisable` on a neighbour. They are ignored
 //! on input (they are functions of the other fields). New fields are only ever
 //! appended; consumers ignore unknown fields.
+//!
+//! Appended since the JVM reference recordings (absent there, defaulted on
+//! input): `atWarWith` on the view, `techResearching` on `self`,
+//! `laneNeighbours` on own systems and own fleets, and `hasActiveShipyard` on
+//! own systems. They are what a seat needs to
+//! avoid proposing actions the validator can only reject: a second declaration
+//! of an existing war, a tech already in the lab, a fleet path that is not a
+//! lane.
 
 mod adjacency;
 mod builder;
@@ -55,6 +63,10 @@ pub struct WorldView {
     pub events: Vec<EventView>,
     /// Negotiation messages delivered to the observer, in delivery order.
     pub inbox: Vec<InboxMessage>,
+    /// Factions the observer is at war with, by ascending id. A faction always
+    /// knows its own wars; wars between third parties are never listed.
+    #[serde(default)]
+    pub at_war_with: Vec<FactionId>,
 }
 
 /// The observer's own faction record.
@@ -71,6 +83,10 @@ pub struct SelfView {
     pub stockpiles: ResourceBundle,
     /// Unlocked techs, by ascending id.
     pub tech_known: Vec<TechId>,
+    /// Techs being researched right now, by ascending id (ordering one again is
+    /// rejected).
+    #[serde(default)]
+    pub tech_researching: Vec<TechId>,
 }
 
 /// An owned system with the planet detail development decisions need.
@@ -87,6 +103,14 @@ pub struct SystemView {
     pub owned_planets: Vec<PlanetView>,
     /// True iff any planet carries a Shipyard (in any build status).
     pub has_shipyard: bool,
+    /// The systems one lane hop away, by ascending id — the lanes a `MoveFleet`
+    /// path may take out of this system.
+    #[serde(default)]
+    pub lane_neighbours: Vec<SystemId>,
+    /// True iff a Shipyard here has finished building: only then can the system
+    /// build ships (`has_shipyard` is already true while one is queued).
+    #[serde(default)]
+    pub has_active_shipyard: bool,
 }
 
 /// A planet on an owned system: capacity, free slots and the lowest free slot.
@@ -125,6 +149,11 @@ pub struct FleetView {
     pub stance: FleetStance,
     /// Summed ship count (a compact strength proxy).
     pub total_ships: i32,
+    /// The systems one lane hop from `location`, by ascending id — the first
+    /// hop a `MoveFleet` path may take. Empty in deep space or without a lane
+    /// graph.
+    #[serde(default)]
+    pub lane_neighbours: Vec<SystemId>,
 }
 
 impl FleetView {
@@ -137,13 +166,14 @@ impl FleetView {
 
 impl Serialize for FleetView {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut s = serializer.serialize_struct("FleetView", 6)?;
+        let mut s = serializer.serialize_struct("FleetView", 7)?;
         s.serialize_field("id", &self.id)?;
         s.serialize_field("location", &self.location)?;
         s.serialize_field("enRoute", &self.en_route)?;
         s.serialize_field("stance", &self.stance)?;
         s.serialize_field("totalShips", &self.total_ships)?;
         s.serialize_field("idle", &self.is_idle())?;
+        s.serialize_field("laneNeighbours", &self.lane_neighbours)?;
         s.end()
     }
 }

@@ -6,12 +6,13 @@
 //! absence of a treaty is not enough: peace without a treaty is still peace.
 //! Unowned targets are exempt from both.
 
-use crate::action::{AttackTarget, BlockadeTarget};
+use crate::action::{Action, AttackTarget, BlockadeTarget, EspionageOperation};
+use crate::resolve::combat::kinetic_action_in_range;
 use crate::state::{
     FactionId, Fleet, FleetId, GameState, RouteId, Treaty, TreatyStatus, TreatyType,
 };
 
-use super::{Ctx, counterparty, reject};
+use super::{Ctx, counterparty, describe, reject};
 use crate::validation::{RejectionReason, ValidationResult};
 
 /// The first active treaty (in id order) between `a` and `b` that forbids
@@ -78,6 +79,12 @@ pub(super) fn declare_war(ctx: &Ctx<'_>, target: &FactionId) -> ValidationResult
             &format!("declaring war on {target}; break it first."),
         );
     }
+    if ctx.state.at_war(ctx.actor, target) {
+        return reject(
+            RejectionReason::NotAtPeace,
+            format!("You are already at war with {target}."),
+        );
+    }
     ValidationResult::Valid
 }
 
@@ -105,15 +112,25 @@ pub(super) fn attack(ctx: &Ctx<'_>, fleet: &FleetId, target: &AttackTarget) -> V
             }
         },
     };
-    let Some(owner) = target_owner else {
-        return ValidationResult::Valid;
-    };
-    if owner == ctx.actor {
+    if let Some(owner) = target_owner
+        && owner == ctx.actor
+    {
         return reject(
             RejectionReason::SelfTarget,
             "Cannot attack your own forces.".to_owned(),
         );
     }
+    let ranged = in_range(
+        ctx,
+        fleet,
+        &Action::Attack {
+            fleet: fleet.clone(),
+            target: target.clone(),
+        },
+    );
+    let Some(owner) = target_owner else {
+        return ranged.map_or_else(|rejected| rejected, |()| ValidationResult::Valid);
+    };
     if let Some(treaty) = binding_peace_treaty(ctx.state, ctx.actor, owner) {
         return treaty_forbids(treaty, &format!("attacking {owner}; break it first."));
     }
@@ -123,7 +140,7 @@ pub(super) fn attack(ctx: &Ctx<'_>, fleet: &FleetId, target: &AttackTarget) -> V
             format!("You are not at war with {owner}; declare war before attacking its forces."),
         );
     }
-    ValidationResult::Valid
+    ranged.map_or_else(|rejected| rejected, |()| ValidationResult::Valid)
 }
 
 pub(super) fn blockade(
@@ -154,15 +171,25 @@ pub(super) fn blockade(
             }
         },
     };
-    let Some(owner) = target_owner else {
-        return ValidationResult::Valid;
-    };
-    if owner == ctx.actor {
+    if let Some(owner) = target_owner
+        && owner == ctx.actor
+    {
         return reject(
             RejectionReason::SelfTarget,
             "Cannot blockade your own route or system.".to_owned(),
         );
     }
+    let ranged = in_range(
+        ctx,
+        fleet,
+        &Action::Blockade {
+            fleet: fleet.clone(),
+            target: target.clone(),
+        },
+    );
+    let Some(owner) = target_owner else {
+        return ranged.map_or_else(|rejected| rejected, |()| ValidationResult::Valid);
+    };
     if let Some(treaty) = binding_peace_treaty(ctx.state, ctx.actor, owner) {
         return treaty_forbids(treaty, &format!("blockading {owner}."));
     }
@@ -172,7 +199,26 @@ pub(super) fn blockade(
             format!("You are not at war with {owner}; declare war before blockading its assets."),
         );
     }
-    ValidationResult::Valid
+    ranged.map_or_else(|rejected| rejected, |()| ValidationResult::Valid)
+}
+
+/// The range rule of every kinetic action (game-design 03 §C: "fleet in
+/// range", "fleet positioned on the route/system"): with a lane graph, the
+/// fleet must be parked at the target or one lane hop from it. Checked last, so
+/// a strike that is illegal anyway keeps its diplomatic reason (`SELF_TARGET`,
+/// `TREATY_FORBIDS`, `NOT_AT_WAR`).
+fn in_range(ctx: &Ctx<'_>, fleet: &FleetId, action: &Action) -> Result<(), ValidationResult> {
+    if kinetic_action_in_range(ctx.state, ctx.network, action) {
+        Ok(())
+    } else {
+        Err(reject(
+            RejectionReason::NotAdjacent,
+            format!(
+                "Fleet {fleet} is out of range; park it at the target or one lane hop from it \
+                 first."
+            ),
+        ))
+    }
 }
 
 /// A route always has an owner, so a raid always needs a war.
@@ -202,18 +248,55 @@ pub(super) fn raid(ctx: &Ctx<'_>, fleet: &FleetId, route_id: &RouteId) -> Valida
             format!("You are not at war with {owner}; declare war before raiding its route."),
         );
     }
-    ValidationResult::Valid
+    in_range(
+        ctx,
+        fleet,
+        &Action::Raid {
+            fleet: fleet.clone(),
+            route_id: route_id.clone(),
+        },
+    )
+    .map_or_else(|rejected| rejected, |()| ValidationResult::Valid)
 }
 
-/// Espionage is covert: no treaty or war gate.
-pub(super) fn espionage(ctx: &Ctx<'_>, target: &FactionId) -> ValidationResult {
-    match counterparty(
+/// Espionage is covert: no treaty or war gate. The operation's configured cost
+/// is paid win or lose, so the actor must be able to afford it; and a `SCOUT`
+/// of a faction whose intel the actor already holds would buy nothing.
+pub(super) fn espionage(
+    ctx: &Ctx<'_>,
+    target: &FactionId,
+    operation: EspionageOperation,
+) -> ValidationResult {
+    if let Err(rejected) = counterparty(
         ctx,
         target,
         "Cannot run espionage against yourself.",
         "espionage target",
     ) {
-        Ok(()) => ValidationResult::Valid,
-        Err(rejected) => rejected,
+        return rejected;
     }
+    if let Some(cost) = ctx.profile.espionage.cost.get(operation.config_key())
+        && !ctx.faction.stockpiles.can_afford(*cost)
+    {
+        return reject(
+            RejectionReason::InsufficientResources,
+            format!(
+                "Insufficient resources for a {operation} operation; need {}.",
+                describe(*cost)
+            ),
+        );
+    }
+    if operation == EspionageOperation::Scout
+        && ctx
+            .state
+            .factions
+            .get(target)
+            .is_some_and(|t| t.revealed_intel.contains(ctx.actor))
+    {
+        return reject(
+            RejectionReason::AlreadyRevealed,
+            format!("You already hold intel on {target}; scouting it again reveals nothing."),
+        );
+    }
+    ValidationResult::Valid
 }

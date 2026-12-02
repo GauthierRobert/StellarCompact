@@ -21,6 +21,7 @@ Even without a clean victory (e.g. tick-limit reached), every Sovereign gets a *
 ## 3. Elimination, vassalage, and staying in the game
 
 - A faction that loses its **capital** and all colonies is **eliminated** (its Sovereign becomes a spectator for the rest of the match).
+  - Elimination is **terminal** and announced **once** (`FactionEliminated`, on the tick it happens). The faction's remaining fleets are disbanded on that tick, so it cannot colonise or conquer its way back in. An eliminated faction cannot win on points (the economic target and the hard-tick-limit leader are taken among the factions still in the game).
 - A faction may instead **capitulate into vassalage** to avoid elimination — staying alive, paying dues, and waiting for a chance to break free. This keeps "losing" players meaningfully in the story rather than abruptly out.
 - Eliminated-but-allied players still share in an alliance victory if their alliance wins — incentivising genuine teamwork over self-preservation.
 

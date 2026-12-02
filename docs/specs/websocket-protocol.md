@@ -1,7 +1,8 @@
 # Spec — WebSocket / STOMP Protocol (live tick stream)
 
 STOMP over WebSocket. The live spine of spectating and per-Sovereign perception.
-Implemented by board card **E6-04** (`com.stellarcompact.api.ws`).
+Implemented by the Rust server: transport in `crates/server/src/stomp`, publishing by the match
+actor in `crates/server/src/matches`.
 
 ## Handshake & identity
 
@@ -36,7 +37,7 @@ dropped and is disconnected if it stays behind (it reconnects and resyncs over R
 
 ```
 /topic/games/{gameId}/ticks          TickEvent     { tick, status, startedAt }
-/topic/games/{gameId}/events          PublicEventMessage { type, parties[], systemId?, tick }
+/topic/games/{gameId}/events          PublicEventMessage { type, parties[], systemId?, tick, seq, techId? }
                                         type ∈ { WarDeclared, TreatySigned, TreatyBroken, AllianceFormed,
                                                  SystemCaptured, BattleResolved, RouteEstablished,
                                                  RouteRaided, FactionEliminated, VictoryAchieved,
@@ -48,6 +49,24 @@ dropped and is disconnected if it stays behind (it reconnects and resyncs over R
 `startedAt` is a server wall-clock millis stamp for client latency display only — it is
 **never** an engine input (determinism, principle 1).
 
+Publishing contract (per tick, in this order, and **only after the tick is committed** to the
+match store — a tick that could not be committed is never visible on any topic):
+
+1. `ticks` — one heartbeat `{ tick, status, startedAt }`. `tick` is the number of ticks resolved so
+   far (the same number `GET /api/games/{id}` reports; on the concluding heartbeat it stays at the
+   concluding tick and `status` is `CONCLUDED`). A heartbeat is also sent on every status change
+   (`start`, `pause`, `resume`, a match paused by a failed commit), repeating the current tick.
+   Coalescible: a client that falls behind may miss heartbeats.
+2. `events` — one message per public event, in `(tick, seq)` order. `tick` is the tick that
+   produced the event, `seq` its position within that tick: `(tick, seq)` is the event's identity,
+   identical to `GET /api/games/{id}/events`, so a client de-duplicates and detects gaps exactly.
+   **Never dropped**: a client that cannot take an event is disconnected instead (it reconnects
+   and back-fills over REST from the last `(tick, seq)` it holds).
+3. `overlay` — one pointer `{ asOfTick, changedSystems[] }`: `asOfTick` is the overlay revision
+   (ticks committed so far), `changedSystems` the ids of the systems whose public overlay record
+   changed in this tick (may be empty). Coalescible.
+4. the owner views — see *Security*.
+
 ## Messages (client → server)
 
 ```
@@ -55,33 +74,40 @@ SUBSCRIBE /topic/games/{gameId}/events            spectate public stream (anyone
 SUBSCRIBE /topic/games/{gameId}/ticks             spectate tick heartbeats (anyone)
 SUBSCRIBE /topic/games/{gameId}/overlay           spectate overlay-change pointers (anyone)
 SUBSCRIBE /user/queue/faction/{factionId}/view    owner-only; gated server-side (see Security)
-SEND      /app/games/{gameId}/spectate            { minX, minY, maxX, maxY }  (optional bbox to scope overlay deltas)
+SEND      /app/games/{gameId}/spectate            { minX, minY, maxX, maxY }  (optional viewport hint)
 ```
+
+`spectate` is accepted and **validated** (a known destination, a UUID game id, a body of at most
+512 bytes that is empty or four finite numbers with `min ≤ max`); an invalid one is rejected (an
+`ERROR` carrying the `receipt-id` when a receipt was requested). The bbox is advisory: overlay
+pointers are a few bytes per tick and broadcast to every spectator of the match, and each client
+fetches the delta for its own bbox over REST, so the server keeps nothing per session.
 
 ## Security — owner-only WorldView (the crux)
 
 A non-owner MUST NOT subscribe to or receive another faction's view. Enforced
 authoritatively server-side, defence-in-depth, with **default deny**:
 
-1. **Subscription gate** — a `ChannelInterceptor` on the client-inbound channel
-   (`OwnerViewAuthorizationInterceptor`) inspects every `SUBSCRIBE` to
-   `/user/queue/faction/{id}/view` (or the resolved `/queue/...` form), extracts the
-   faction id, and admits the frame ONLY if the session principal is the registered owner
-   of `(gameId, factionId)` per the `FactionOwnershipRegistry`. Otherwise the frame is
-   **dropped** (no subscription created). A `null` principal, unbound faction, or
-   cross-game attempt is denied.
-2. **User-destination routing** — the server publishes each view with
-   `convertAndSendToUser(ownerPrincipal, /queue/faction/{id}/view, worldView)`; Spring
-   enqueues a user-destination message only onto sessions whose principal matches, so a
-   non-owner session is physically never sent another faction's view even absent (1).
+1. **Subscription gate** — every `SUBSCRIBE` to `/user/queue/faction/{id}/view` is admitted ONLY
+   if the session's **verified** principal is the stored owner of `(session gameId, factionId)`.
+   Seat ownership is durable (it is stored with the seat) and is loaded on demand, so the gate
+   gives the same answer after a restart or after an idle match left memory. Anything else is
+   **denied** (no subscription created): an anonymous session, a seat nobody owns, a non-owner, a
+   session opened for another game, the resolved `/queue/...` form, any unknown destination.
+2. **User-destination routing** — the server publishes each view to the owner's principal only
+   (`/queue/faction/{id}/view` on that principal's sessions), so a non-owner session is physically
+   never sent another faction's view even absent (1).
 
-The per-faction view is always built through the authoritative `WorldViewBuilder`
-(own state in full, everyone else fog-limited). Raw `GameState` is never serialised to any
-client. An unowned seat (e.g. a bot) has no registered owner → nothing is published.
+The per-faction view is always built through the authoritative `WorldViewBuilder` (own state in
+full, everyone else fog-limited), from the committed state of the tick, and only for owners that
+currently hold a subscription. Raw `GameState` is never serialised to any client. A seat without an
+owner (a bot) has nothing published. The same view is readable by its owner over REST
+(`GET /api/games/{id}/state?requester={factionId}`, `401`/`403` for anyone else).
 
 ## Public event kinds
 
-Every event carries `{ type, parties[], systemId?, tick }`. Payload semantics per kind:
+Every event carries `{ type, parties[], systemId?, tick, seq }` (`TechUnlocked` adds `techId`).
+Payload semantics per kind:
 
 | `type` | `parties[]` | `systemId?` | emitted at (resolution step) |
 | --- | --- | --- | --- |
@@ -117,6 +143,10 @@ reveals a system owned by a different faction (the pure-engine proxy for fog ove
   `GET /api/galaxy/{gameId}/overlay?bbox=&sinceTick={lastAsOfTick}` over REST (E6-03) to
   resync only what changed after the last tick it saw. Events are never dropped (public
   record); overlay deltas may be coalesced under backpressure.
-- **Wiring:** `InMemoryMatchService` invokes a `TickListener` once per committed tick;
-  `LiveStreamPublisher` (the listener) fans that tick out to the public topics and each
-  owner's queue.
+- **Wiring:** one actor (task) per running match resolves a tick, commits it to the match store in
+  one transaction, and only then swaps the published read snapshot and fans the tick out to the
+  public topics and each subscribed owner's queue. REST reads are served from that snapshot.
+- **Known limitation:** the owner-view queue is addressed by principal and seat id, not by game. A
+  principal that owns the same seat id (say `faction-1`) in two running matches and subscribes to
+  it on two sessions receives both matches' views on both; clients should open the owner view for
+  one match at a time (each view is still only ever sent to its owner).

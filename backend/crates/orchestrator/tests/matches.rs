@@ -15,7 +15,7 @@ use stellar_orchestrator::sovereign::{AggressiveScriptedSovereign, ScriptedSover
 use stellar_orchestrator::view::ViewError;
 
 use common::fixtures::{alpha, beta, fid, gamma};
-use common::reference::Reference;
+use common::reference::{Reference, RustGolden};
 use common::scenarios::{self, Scenario, aggressor, victim, victim_home};
 
 const GALAXY_SEED: i64 = 0x0005_7E11_A2C0_FFEE;
@@ -465,9 +465,11 @@ fn a_one_hour_three_agent_match_replays_exactly() {
             > 0
     );
 
-    // The first 200 ticks are the JVM reference match `galaxy3_scripted`.
-    let reference = Reference::load("galaxy3_scripted");
-    for (rust, jvm) in record.ticks.iter().zip(&reference.ticks) {
-        assert_eq!(rust.state_hash, jvm.state_hash, "tick {}", jvm.tick);
+    // Its first ticks are the pinned match of the reference scenario
+    // `galaxy3_scripted` (same seed, same seats).
+    let golden = RustGolden::load("galaxy3_scripted");
+    assert!(!golden.ticks.is_empty());
+    for (rust, pinned) in record.ticks.iter().zip(&golden.ticks) {
+        assert_eq!(rust.state_hash, pinned.state_hash, "tick {}", pinned.tick);
     }
 }

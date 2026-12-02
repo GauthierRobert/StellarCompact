@@ -2611,6 +2611,7 @@ dependencies = [
  "axum",
  "brotli",
  "bytes",
+ "chrono",
  "figment",
  "flate2",
  "futures-util",
@@ -2621,9 +2622,15 @@ dependencies = [
  "jsonwebtoken",
  "metrics",
  "metrics-exporter-prometheus",
+ "reqwest",
  "serde",
  "serde_json",
+ "sqlx",
+ "stellar-agent",
+ "stellar-engine",
  "stellar-galaxy",
+ "stellar-orchestrator",
+ "stellar-persistence",
  "thiserror",
  "tokio",
  "tokio-tungstenite 0.28.0",
@@ -2632,6 +2639,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

@@ -127,6 +127,54 @@ impl GameState {
             .try_for_each(MarketOrder::validate)
     }
 
+    /// [`validate`](Self::validate), plus the numeric invariants the resolver
+    /// maintains and `validate` (which mirrors the original engine and lets
+    /// NaN through) does not check: every stockpile component is finite and
+    /// `>= 0`, every reputation and loyalty is finite, every order quantity,
+    /// order price and route volume is finite, and no fleet is without ships.
+    ///
+    /// A state loaded from outside may fail this without being unusable; a
+    /// state the resolver produced from a strictly valid one never does.
+    ///
+    /// # Errors
+    /// [`StateError`] naming the first broken invariant.
+    pub fn validate_strict(&self) -> Result<(), StateError> {
+        self.validate()?;
+        for faction in self.factions.values() {
+            let s = faction.stockpiles;
+            ensure(
+                [s.energy, s.minerals, s.food, s.tech, s.influence]
+                    .iter()
+                    .all(|v| v.is_finite() && *v >= 0.0),
+                "Faction.stockpiles must be finite and >= 0",
+            )?;
+            ensure(
+                faction.reputation.is_finite(),
+                "Faction.reputation must be finite",
+            )?;
+        }
+        ensure(
+            self.systems.values().all(|s| s.loyalty.is_finite()),
+            "ActiveSystem.loyalty must be finite",
+        )?;
+        ensure(
+            self.market_orders
+                .values()
+                .all(|o| o.quantity.is_finite() && o.price.is_finite()),
+            "MarketOrder.quantity and price must be finite",
+        )?;
+        ensure(
+            self.routes.values().all(|r| r.volume.is_finite()),
+            "Route.volume must be finite",
+        )?;
+        ensure(
+            self.fleets
+                .values()
+                .all(|f| f.ships.iter().any(|ship| ship.count > 0)),
+            "Fleet must have at least one ship",
+        )
+    }
+
     // ---- consuming builders (copy-on-write style) ---------------------------
 
     /// This snapshot at the given tick.

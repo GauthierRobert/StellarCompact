@@ -2,6 +2,33 @@
 
 Every number in the game-design docs lives here, never hardcoded. Loaded per match as a named "balance profile" so matches are tunable and reproducible.
 
+## Strict loading
+
+A profile is validated when it is loaded, and a profile that fails does not load. Besides the range
+checks on individual numbers, **every table keyed by an enum or by another table's ids must use
+exactly the known keys** — an unknown key is an error, never a silently ignored entry (a typo in a
+key used to leave the real entry at its default, e.g. a biome that yields nothing):
+
+| Table | Keys must be |
+|---|---|
+| `resources.biomeYields` | **every** biome, by its config key, and nothing else: `oceanic`, `terran`, `arid`, `desert`, `volcanic`, `frozen`, `toxic`, `gasGiant`. A missing biome is an error too |
+| `resources.upkeep` | building config keys or ship specs |
+| `population.capByBuilding`, `construction.costs` | building config keys |
+| `construction.buildTimes` | building config keys, plus `terraformerStep` |
+| `construction.terraformChain` | biome config keys, on both sides |
+| `combat.shipAttack`, `combat.shipDefense` | ship specs (the keys of `combat.tierMultipliers`) |
+| `combat.stanceAttackMod`, `combat.stanceDefenseMod` | fleet stance names |
+| `tech.times`, `tech.multipliers`, `tech.prereqs`, `tech.unlocks` | tech ids (the keys of `tech.costs`); a prerequisite must itself be a tech id, and an unlocked capability must be a building config key or a ship spec |
+| `tech.costs` | values finite and `>= 0` |
+| `diplomacy.treatyEnforcement` | treaty type config keys |
+| `espionage.successBase`, `espionage.detectionBase`, `espionage.cost` | espionage operation keys; `espionage.counterIntelTech` must be a tech id |
+| `kardashev.wattsPerBuilding` | building config keys |
+| `kardashev.techWattMultipliers` | tech ids |
+| `homePlacement.homeBiome` | a biome config key (or blank) |
+
+The gas-giant biome's key is **`gasGiant`** (the `Biome` enum's config key). Profiles written for the
+Java engine spelled it `gas`; that spelling is now rejected as an unknown biome — rename the key.
+
 ## Shape (conceptual)
 
 ```

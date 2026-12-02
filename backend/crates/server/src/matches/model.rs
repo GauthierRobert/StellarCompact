@@ -1,0 +1,803 @@
+//! What a match *is* outside the engine: its static metadata, the immutable read snapshot
+//! REST handlers serve from, the public overlay index and the wire DTOs.
+//!
+//! Everything here is a strictly public projection unless it says otherwise: the
+//! authoritative [`GameState`] never leaves the server, and a faction's private perception is
+//! only ever produced by `WorldViewBuilder` (see `service`).
+
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use stellar_engine::{
+    config::BalanceProfile,
+    resolve::{Scoring, scoring, victory},
+    state::{FactionId, GameState, GameStatus, RouteStatus, SystemId},
+};
+use stellar_orchestrator::Inbox;
+use uuid::Uuid;
+
+use super::{
+    bootstrap::{GalaxySize, MatchScene, faction_ids},
+    seats::SeatType,
+    store::{GameSummary, StoredEvent},
+};
+
+/// Deterministic faction colours, by seat index. Presentation only — never an engine input.
+const TINTS: [&str; 8] = [
+    "#4F9DFF", "#FF6B5E", "#59D98E", "#FFC94D", "#B98CFF", "#3FD6D0", "#FF8FC7", "#C9D36A",
+];
+
+/// The tint of the `index`-th seat (0-based).
+#[must_use]
+pub fn tint_of(index: usize) -> &'static str {
+    TINTS[index % TINTS.len()]
+}
+
+/// Creation parameters, stored verbatim in the game row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchParams {
+    /// Seats in the match (already clamped).
+    pub faction_count: usize,
+    /// Seat types in seat order (`SCRIPTED` | `AGGRESSIVE` | `LLM`).
+    pub seats: Vec<String>,
+    /// `SMALL` | `MEDIUM` | `LARGE`.
+    pub size: String,
+    /// Tick cadence in milliseconds (already clamped to the configured bounds).
+    pub tick_interval_ms: u64,
+    /// The principal that created the match, if it was authenticated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    /// Whether this is the boot-time demo match.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub demo: bool,
+    /// Informational only: the active victory condition lives in the balance profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub victory_condition: Option<String>,
+}
+
+/// One seat's static identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatMeta {
+    /// The engine faction id.
+    pub faction: FactionId,
+    /// Display name (`Sovereign-N`).
+    pub name: String,
+    /// Display colour.
+    pub tint: &'static str,
+    /// Who plays it.
+    pub seat_type: SeatType,
+}
+
+/// The immutable facts of a match. Shared by the actor and every reader.
+#[derive(Debug, Clone)]
+pub struct MatchMeta {
+    /// The game id.
+    pub id: Uuid,
+    /// The game id as it appears in URLs and STOMP destinations.
+    pub game_id: String,
+    /// The game seed.
+    pub seed: i64,
+    /// The balance profile the match runs under.
+    pub profile: Arc<BalanceProfile>,
+    /// Seats in faction-id order.
+    pub seats: Vec<SeatMeta>,
+    /// Neutral-space size.
+    pub size: GalaxySize,
+    /// Tick cadence.
+    pub tick_interval: Duration,
+    /// The creator, when authenticated.
+    pub created_by: Option<String>,
+    /// Whether this is the demo match.
+    pub demo: bool,
+    /// Lane network, adjacency and star positions.
+    pub scene: MatchScene,
+}
+
+impl MatchMeta {
+    /// Assembles the metadata from validated parts.
+    #[must_use]
+    pub fn new(
+        id: Uuid,
+        seed: i64,
+        profile: Arc<BalanceProfile>,
+        params: &MatchParams,
+        seat_types: &[SeatType],
+        size: GalaxySize,
+        scene: MatchScene,
+    ) -> Self {
+        let seats = faction_ids(seat_types.len())
+            .into_iter()
+            .zip(seat_types)
+            .enumerate()
+            .map(|(index, (faction, seat_type))| SeatMeta {
+                faction,
+                name: format!("Sovereign-{}", index + 1),
+                tint: tint_of(index),
+                seat_type: *seat_type,
+            })
+            .collect();
+        Self {
+            id,
+            game_id: id.to_string(),
+            seed,
+            profile,
+            seats,
+            size,
+            tick_interval: Duration::from_millis(params.tick_interval_ms.max(1)),
+            created_by: params.created_by.clone(),
+            demo: params.demo,
+            scene,
+        }
+    }
+
+    /// The seat playing `faction`, if it is one.
+    #[must_use]
+    pub fn seat(&self, faction: &str) -> Option<&SeatMeta> {
+        self.seats.iter().find(|s| s.faction.as_str() == faction)
+    }
+
+    /// The tint of `faction` (`None` for an unknown faction).
+    #[must_use]
+    pub fn tint(&self, faction: &FactionId) -> Option<&'static str> {
+        self.seats
+            .iter()
+            .find(|s| &s.faction == faction)
+            .map(|s| s.tint)
+    }
+
+    /// The faction ids, in seat order.
+    #[must_use]
+    pub fn faction_names(&self) -> Vec<String> {
+        self.seats
+            .iter()
+            .map(|s| s.faction.as_str().to_owned())
+            .collect()
+    }
+}
+
+/// The tick a client sees for a stored match head: the tick the next resolution runs on
+/// (= the number of resolved ticks past the first), or the concluding tick once concluded.
+#[must_use]
+pub fn public_tick(summary: &GameSummary) -> i64 {
+    if summary.committed_ticks == 0 {
+        summary.first_tick
+    } else if matches!(summary.status, GameStatus::Concluded | GameStatus::Archived) {
+        summary.tick
+    } else {
+        summary.tick + 1
+    }
+}
+
+// ---- wire DTOs ---------------------------------------------------------------------
+
+/// `GameSummary` — the head of a match.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GameSummaryDto {
+    /// The game id.
+    pub game_id: String,
+    /// The seed (within ±(2^53 − 1), so exact as a JSON number).
+    pub game_seed: i64,
+    /// Lifecycle status.
+    pub status: &'static str,
+    /// The current tick.
+    pub tick: i64,
+    /// Balance profile name.
+    pub balance_profile: String,
+    /// Faction ids in seat order.
+    pub factions: Vec<String>,
+}
+
+/// One row of the public reputation ledger.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReputationDto {
+    /// The faction.
+    pub faction_id: String,
+    /// Its public reputation.
+    pub reputation: f64,
+}
+
+/// One row of the leaderboard.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaderboardEntryDto {
+    /// 1-based rank.
+    pub rank: usize,
+    /// The faction.
+    pub faction_id: String,
+    /// Its config-weighted score.
+    pub score: f64,
+}
+
+/// Public identity of a faction (name and colour).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactionIdentityDto {
+    /// The faction.
+    pub faction_id: String,
+    /// Display name.
+    pub name: String,
+    /// Display colour (`#RRGGBB`).
+    pub tint: &'static str,
+}
+
+/// `SpectatorView` — the strictly public state read.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpectatorViewDto {
+    /// The game id.
+    pub game_id: String,
+    /// The current tick.
+    pub tick: i64,
+    /// Lifecycle status.
+    pub status: &'static str,
+    /// The public reputation ledger.
+    pub reputations: Arc<Vec<ReputationDto>>,
+    /// Names and colours of the factions.
+    pub factions: Vec<FactionIdentityDto>,
+}
+
+/// `LeaderboardResponse`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaderboardDto {
+    /// The game id.
+    pub game_id: String,
+    /// The current tick.
+    pub tick: i64,
+    /// Rank-1 first.
+    pub entries: Arc<Vec<LeaderboardEntryDto>>,
+}
+
+/// One public event on the wire (`GET …/events`, replay frames and the live stream).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventDto {
+    /// The tick it resolved on.
+    pub tick: i64,
+    /// Emission order within the tick.
+    pub seq: i32,
+    /// The event type.
+    #[serde(rename = "type")]
+    pub event_type: String,
+    /// The factions involved, in role order.
+    pub parties: Value,
+    /// The system concerned, if any.
+    pub system_id: Value,
+    /// The technology unlocked (`TechUnlocked` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tech_id: Option<Value>,
+}
+
+impl EventDto {
+    /// The wire form of a stored event.
+    #[must_use]
+    pub fn from_stored(event: StoredEvent) -> Self {
+        let mut payload = event.payload;
+        let mut take = |key: &str| payload.get_mut(key).map(Value::take);
+        Self {
+            tick: event.tick,
+            seq: event.seq,
+            event_type: event.event_type,
+            parties: take("parties").unwrap_or_else(|| Value::Array(Vec::new())),
+            system_id: take("systemId").unwrap_or(Value::Null),
+            tech_id: take("techId").filter(|v| !v.is_null()),
+        }
+    }
+}
+
+/// `EventsPage`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventsPageDto {
+    /// The game id.
+    pub game_id: String,
+    /// The inclusive lower bound that was applied.
+    pub from_tick: i64,
+    /// Events ordered by `(tick, seq)`.
+    pub events: Vec<EventDto>,
+    /// The cursor of the next page, or `-1` at the end of the log.
+    pub next_from_tick: i64,
+}
+
+/// One row of `GET /api/games/{id}/factions`. Public information only.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactionRowDto {
+    /// The faction.
+    pub faction_id: String,
+    /// Display name.
+    pub name: String,
+    /// Display colour.
+    pub tint: &'static str,
+    /// `SCRIPTED` | `AGGRESSIVE` | `LLM`.
+    pub seat_type: &'static str,
+    /// `ACTIVE` | `ELIMINATED`.
+    pub status: &'static str,
+    /// Config-weighted score.
+    pub score: f64,
+    /// 1-based rank.
+    pub rank: usize,
+    /// Systems controlled.
+    pub systems: usize,
+    /// Whether a principal has attached a Sovereign configuration to the seat.
+    pub configured: bool,
+}
+
+/// One active system in the overlay.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlaySystemDto {
+    /// The system id (`sys-<starId>`).
+    pub system_id: String,
+    /// The star behind it: the unsigned decimal string equal to a tile star's `localId`.
+    pub star_id: String,
+    /// Galactic x.
+    pub x: f64,
+    /// Galactic y.
+    pub y: f64,
+    /// The owning faction, or `null` when unowned.
+    pub owner: Option<String>,
+    /// The owner's colour, or `null`.
+    pub tint: Option<&'static str>,
+    /// Whether hostile forces face each other here.
+    pub contested: bool,
+    /// Factions with at least one fleet stationed here (presence only, never composition).
+    pub fleets: Vec<String>,
+    /// Active trade routes touching the system.
+    pub routes: Vec<OverlayRouteDto>,
+    /// Whether a route touching the system is blockaded.
+    pub blockaded: bool,
+}
+
+/// The far end of a route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayRouteDto {
+    /// The system at the other end.
+    pub to_system_id: String,
+}
+
+/// A blockaded system.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockadeDto {
+    /// The system.
+    pub system_id: String,
+}
+
+/// An axis-aligned box in galaxy units.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BboxDto {
+    /// West edge.
+    pub min_x: f64,
+    /// South edge.
+    pub min_y: f64,
+    /// East edge.
+    pub max_x: f64,
+    /// North edge.
+    pub max_y: f64,
+}
+
+impl BboxDto {
+    /// Whether the point lies inside (edges inclusive).
+    #[must_use]
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.min_x && x <= self.max_x && y >= self.min_y && y <= self.max_y
+    }
+}
+
+/// `GET /api/galaxy/{gameId}/overlay`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayDto {
+    /// The game id.
+    pub game_id: String,
+    /// The overlay revision reflected (the number of resolved ticks).
+    pub as_of_tick: i64,
+    /// The lower bound that was applied (`0` = full snapshot).
+    pub since_tick: i64,
+    /// The box that was applied (corners normalised).
+    pub bbox: BboxDto,
+    /// Systems in the box whose public state changed after `sinceTick`.
+    pub systems: Vec<Arc<OverlaySystemDto>>,
+    /// Every currently blockaded system in the box (always complete, never a diff).
+    pub blockades: Vec<BlockadeDto>,
+}
+
+// ---- overlay index -----------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+struct OverlayEntry {
+    record: Arc<OverlaySystemDto>,
+    /// The overlay revision at which `record` last changed.
+    changed_at: i64,
+}
+
+/// The public overlay of one match plus, per system, the revision it last changed at — what
+/// makes `sinceTick` a real diff (including systems that reverted to unowned).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct OverlayIndex {
+    revision: i64,
+    systems: BTreeMap<SystemId, OverlayEntry>,
+}
+
+impl OverlayIndex {
+    /// The index of a freshly loaded state: everything counts as changed at `revision`.
+    #[must_use]
+    pub fn initial(meta: &MatchMeta, state: &GameState, revision: i64) -> Self {
+        Self::default().advance(meta, state, revision).0
+    }
+
+    /// The revision this index reflects.
+    #[must_use]
+    pub fn revision(&self) -> i64 {
+        self.revision
+    }
+
+    /// The index after `state` at `revision`, and the ids of the systems whose public
+    /// overlay state differs from this index (ascending).
+    #[must_use]
+    pub fn advance(
+        &self,
+        meta: &MatchMeta,
+        state: &GameState,
+        revision: i64,
+    ) -> (Self, Vec<String>) {
+        let records = overlay_records(meta, state);
+        let mut systems = BTreeMap::new();
+        let mut changed = Vec::new();
+        for (id, record) in records {
+            let entry = match self.systems.get(&id) {
+                Some(previous) if *previous.record == record => previous.clone(),
+                _ => {
+                    changed.push(id.as_str().to_owned());
+                    OverlayEntry {
+                        record: Arc::new(record),
+                        changed_at: revision,
+                    }
+                }
+            };
+            systems.insert(id, entry);
+        }
+        // A system that left the active set keeps a tombstone-like entry with no owner and
+        // no activity, so a diff reader learns it reverted.
+        for (id, previous) in &self.systems {
+            if systems.contains_key(id) {
+                continue;
+            }
+            let cleared = OverlaySystemDto {
+                owner: None,
+                tint: None,
+                contested: false,
+                fleets: Vec::new(),
+                routes: Vec::new(),
+                blockaded: false,
+                ..(*previous.record).clone()
+            };
+            let entry = if *previous.record == cleared {
+                previous.clone()
+            } else {
+                changed.push(id.as_str().to_owned());
+                OverlayEntry {
+                    record: Arc::new(cleared),
+                    changed_at: revision,
+                }
+            };
+            systems.insert(id.clone(), entry);
+        }
+        changed.sort();
+        (Self { revision, systems }, changed)
+    }
+
+    /// The overlay inside `bbox`, limited to systems changed after `since_tick`
+    /// (`since_tick <= 0` ⇒ everything).
+    #[must_use]
+    pub fn query(&self, game_id: &str, bbox: BboxDto, since_tick: i64) -> OverlayDto {
+        let since_tick = since_tick.max(0);
+        let in_box = || {
+            self.systems
+                .values()
+                .filter(move |e| bbox.contains(e.record.x, e.record.y))
+        };
+        OverlayDto {
+            game_id: game_id.to_owned(),
+            as_of_tick: self.revision,
+            since_tick,
+            bbox,
+            systems: in_box()
+                .filter(|e| since_tick == 0 || e.changed_at > since_tick)
+                .map(|e| Arc::clone(&e.record))
+                .collect(),
+            blockades: in_box()
+                .filter(|e| e.record.blockaded)
+                .map(|e| BlockadeDto {
+                    system_id: e.record.system_id.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Whether `star` is an active system of this match (the tiles' `ActiveSystemIndex`).
+    #[must_use]
+    pub fn contains_star(&self, star_id: &str) -> bool {
+        self.systems.values().any(|e| e.record.star_id == star_id)
+    }
+}
+
+/// The public overlay record of every active system of `state`.
+fn overlay_records(meta: &MatchMeta, state: &GameState) -> BTreeMap<SystemId, OverlaySystemDto> {
+    let mut fleets: BTreeMap<&SystemId, Vec<&FactionId>> = BTreeMap::new();
+    for fleet in state.fleets.values() {
+        if let Some(location) = &fleet.location {
+            let present = fleets.entry(location).or_default();
+            if !present.contains(&&fleet.owner) {
+                present.push(&fleet.owner);
+            }
+        }
+    }
+    let mut routes: BTreeMap<&SystemId, Vec<&SystemId>> = BTreeMap::new();
+    let mut blockaded: Vec<&SystemId> = Vec::new();
+    for route in state.routes.values() {
+        match route.status {
+            RouteStatus::Active => {
+                routes
+                    .entry(&route.system_a)
+                    .or_default()
+                    .push(&route.system_b);
+                routes
+                    .entry(&route.system_b)
+                    .or_default()
+                    .push(&route.system_a);
+            }
+            RouteStatus::Blockaded => {
+                routes
+                    .entry(&route.system_a)
+                    .or_default()
+                    .push(&route.system_b);
+                routes
+                    .entry(&route.system_b)
+                    .or_default()
+                    .push(&route.system_a);
+                blockaded.push(&route.system_a);
+                blockaded.push(&route.system_b);
+            }
+            _ => {}
+        }
+    }
+
+    state
+        .systems
+        .iter()
+        .map(|(id, system)| {
+            let mut present: Vec<&FactionId> = fleets.get(id).cloned().unwrap_or_default();
+            present.sort();
+            let hostile_to_owner = system
+                .owner
+                .as_ref()
+                .is_some_and(|owner| present.iter().any(|f| state.at_war(owner, f)));
+            let hostile_fleets = present
+                .iter()
+                .enumerate()
+                .any(|(i, a)| present[i + 1..].iter().any(|b| state.at_war(a, b)));
+            let mut far_ends: Vec<String> = routes
+                .get(id)
+                .map(|ends| ends.iter().map(|s| s.as_str().to_owned()).collect())
+                .unwrap_or_default();
+            far_ends.sort();
+            far_ends.dedup();
+            let point = meta.scene.points.get(id);
+            let star_id = point.map_or_else(
+                || {
+                    stellar_orchestrator::SystemAddress::to_star_id(id)
+                        .map(|star| star.to_unsigned_string())
+                        .unwrap_or_default()
+                },
+                |p| p.star.to_unsigned_string(),
+            );
+            let record = OverlaySystemDto {
+                system_id: id.as_str().to_owned(),
+                star_id,
+                x: point.map_or(0.0, |p| p.x),
+                y: point.map_or(0.0, |p| p.y),
+                owner: system.owner.as_ref().map(|o| o.as_str().to_owned()),
+                tint: system.owner.as_ref().and_then(|o| meta.tint(o)),
+                contested: hostile_to_owner || hostile_fleets,
+                fleets: present.iter().map(|f| f.as_str().to_owned()).collect(),
+                routes: far_ends
+                    .into_iter()
+                    .map(|to_system_id| OverlayRouteDto { to_system_id })
+                    .collect(),
+                blockaded: blockaded.contains(&id),
+            };
+            (id.clone(), record)
+        })
+        .collect()
+}
+
+// ---- the published read snapshot -----------------------------------------------------
+
+/// Public standing of one faction (the stable part of a `/factions` row).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Standing {
+    /// The faction.
+    pub faction: FactionId,
+    /// Score.
+    pub score: f64,
+    /// 1-based rank.
+    pub rank: usize,
+    /// Systems controlled.
+    pub systems: usize,
+    /// Whether it has been eliminated.
+    pub eliminated: bool,
+}
+
+/// The immutable snapshot of a match that every REST read is served from. The actor swaps
+/// in a new one only after the tick it reflects has been committed.
+#[derive(Debug, Clone)]
+pub struct PublishedMatch {
+    /// Lifecycle status (the game row is the authority; this mirrors it).
+    pub status: GameStatus,
+    /// The current tick: the tick the next resolution runs on, or the concluding tick.
+    pub tick: i64,
+    /// Ticks resolved and committed so far.
+    pub resolved_ticks: i64,
+    /// The last resolved tick, if any.
+    pub last_resolved_tick: Option<i64>,
+    /// Canonical hash of the state as it was committed for `last_resolved_tick` (or of the
+    /// stored initial state).
+    pub state_hash: String,
+    /// The store's optimistic-lock version this snapshot corresponds to.
+    pub version: i64,
+    /// The authoritative state (server-internal: never serialised to a client).
+    pub state: Arc<GameState>,
+    /// Negotiation messages awaiting delivery in the next tick (server-internal).
+    pub inbox: Arc<Inbox>,
+    /// The leaderboard, rank-1 first.
+    pub leaderboard: Arc<Vec<LeaderboardEntryDto>>,
+    /// The public reputation ledger.
+    pub reputations: Arc<Vec<ReputationDto>>,
+    /// Per-faction public standing, in seat order.
+    pub standings: Arc<Vec<Standing>>,
+    /// The public overlay.
+    pub overlay: Arc<OverlayIndex>,
+}
+
+/// The inputs of [`PublishedMatch::derive`] that are not derived from the state.
+#[derive(Debug, Clone)]
+pub struct Head {
+    /// Lifecycle status.
+    pub status: GameStatus,
+    /// Ticks committed so far.
+    pub resolved_ticks: i64,
+    /// The last resolved tick.
+    pub last_resolved_tick: Option<i64>,
+    /// Hash of the committed state.
+    pub state_hash: String,
+    /// Store version.
+    pub version: i64,
+}
+
+impl PublishedMatch {
+    /// Derives the snapshot of `state` (CPU-bound: scoring and the overlay diff; call it on
+    /// the blocking pool). Returns the snapshot and the systems whose overlay changed
+    /// relative to `previous`.
+    #[must_use]
+    pub fn derive(
+        meta: &MatchMeta,
+        head: Head,
+        state: Arc<GameState>,
+        inbox: Arc<Inbox>,
+        previous: Option<&OverlayIndex>,
+    ) -> (Self, Vec<String>) {
+        let ranked = Scoring::rank(&state, &meta.profile);
+        let leaderboard: Vec<LeaderboardEntryDto> = ranked
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| LeaderboardEntryDto {
+                rank: index + 1,
+                faction_id: entry.faction.as_str().to_owned(),
+                score: entry.score,
+            })
+            .collect();
+        let reputations = state
+            .factions
+            .values()
+            .map(|f| ReputationDto {
+                faction_id: f.id.as_str().to_owned(),
+                reputation: f.reputation,
+            })
+            .collect();
+        let standings = meta
+            .seats
+            .iter()
+            .map(|seat| {
+                let ranked_at = ranked.iter().position(|e| e.faction == seat.faction);
+                Standing {
+                    faction: seat.faction.clone(),
+                    score: ranked_at.map_or(0.0, |i| ranked[i].score),
+                    rank: ranked_at.map_or(ranked.len() + 1, |i| i + 1),
+                    systems: scoring::systems_controlled(&state, &seat.faction),
+                    eliminated: victory::is_eliminated(&state, &seat.faction),
+                }
+            })
+            .collect();
+        let revision = head.resolved_ticks;
+        let (overlay, changed) = match previous {
+            Some(previous) => previous.advance(meta, &state, revision),
+            None => (OverlayIndex::initial(meta, &state, revision), Vec::new()),
+        };
+        let published = Self {
+            status: head.status,
+            tick: state.tick,
+            resolved_ticks: head.resolved_ticks,
+            last_resolved_tick: head.last_resolved_tick,
+            state_hash: head.state_hash,
+            version: head.version,
+            state,
+            inbox,
+            leaderboard: Arc::new(leaderboard),
+            reputations: Arc::new(reputations),
+            standings: Arc::new(standings),
+            overlay: Arc::new(overlay),
+        };
+        (published, changed)
+    }
+
+    /// This snapshot with another lifecycle status and store version (pause/resume).
+    #[must_use]
+    pub fn with_status(&self, status: GameStatus, version: i64) -> Self {
+        Self {
+            status,
+            version,
+            ..self.clone()
+        }
+    }
+
+    /// The `GameSummary` of this snapshot.
+    #[must_use]
+    pub fn summary(&self, meta: &MatchMeta) -> GameSummaryDto {
+        GameSummaryDto {
+            game_id: meta.game_id.clone(),
+            game_seed: meta.seed,
+            status: self.status.name(),
+            tick: self.tick,
+            balance_profile: meta.profile.name.clone(),
+            factions: meta.faction_names(),
+        }
+    }
+
+    /// The public `SpectatorView`.
+    #[must_use]
+    pub fn spectator(&self, meta: &MatchMeta) -> SpectatorViewDto {
+        SpectatorViewDto {
+            game_id: meta.game_id.clone(),
+            tick: self.tick,
+            status: self.status.name(),
+            reputations: Arc::clone(&self.reputations),
+            factions: meta
+                .seats
+                .iter()
+                .map(|seat| FactionIdentityDto {
+                    faction_id: seat.faction.as_str().to_owned(),
+                    name: seat.name.clone(),
+                    tint: seat.tint,
+                })
+                .collect(),
+        }
+    }
+
+    /// The leaderboard response.
+    #[must_use]
+    pub fn leaderboard(&self, meta: &MatchMeta) -> LeaderboardDto {
+        LeaderboardDto {
+            game_id: meta.game_id.clone(),
+            tick: self.tick,
+            entries: Arc::clone(&self.leaderboard),
+        }
+    }
+}

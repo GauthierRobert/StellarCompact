@@ -9,7 +9,10 @@
 //!
 //! What a faction observes:
 //!
-//! * **Own systems and fleets — in full** (planet roster, free slots, shipyard).
+//! * **Own systems and fleets — in full** (planet roster, free slots, shipyard),
+//!   with the lanes leaving each own system and each own fleet's location. Those
+//!   lanes only ever name systems the sensor rule below already reveals.
+//! * **Own wars** — the factions the observer is at war with.
 //! * **Revealed neighbours — ownership, rough strength, last-seen tick only.** A
 //!   foreign or neutral system is revealed by
 //!   1. *sensor range*: it is one lane hop from a system the faction owns or has
@@ -25,7 +28,7 @@
 //!
 //! Never included: other factions' stockpiles, tech, planets, buildings, fleets
 //! (even adjacent ones), orders not addressed to the observer, treaties between
-//! third parties, wars, routes.
+//! third parties, wars between third parties, routes.
 //!
 //! The projection is pure and every list is sorted by id, so the same state
 //! always yields the same view.
@@ -33,8 +36,8 @@
 use std::collections::BTreeSet;
 
 use stellar_engine::state::{
-    ActiveSystem, BuildingType, Faction, FactionId, Fleet, FleetId, GameState, Planet, SystemId,
-    TechId, TechStatus, TreatyStatus, TreatyType,
+    ActiveSystem, BuildingStatus, BuildingType, Faction, FactionId, Fleet, FleetId, GameState,
+    Planet, SystemId, TechId, TechStatus, TreatyStatus, TreatyType,
 };
 
 use super::{
@@ -78,7 +81,7 @@ impl WorldViewBuilder {
         let mut neighbours = Vec::new();
         for system in state.systems.values() {
             if system.is_owned_by(observer) {
-                own_systems.push(own_system_view(system));
+                own_systems.push(own_system_view(system, adjacency));
                 continue;
             }
             // Foreign or neutral: included only if a visibility rule reveals it.
@@ -115,7 +118,7 @@ impl WorldViewBuilder {
             .fleets
             .values()
             .filter(|f| f.owner == *observer)
-            .map(fleet_view)
+            .map(|f| fleet_view(f, adjacency))
             .collect();
 
         let treaties = state
@@ -157,7 +160,8 @@ impl WorldViewBuilder {
                 name: me.name.clone(),
                 reputation: me.reputation,
                 stockpiles: me.stockpiles,
-                tech_known: tech_known(me),
+                tech_known: techs_with(me, TechStatus::Unlocked),
+                tech_researching: techs_with(me, TechStatus::Researching),
             },
             own_systems,
             own_fleets,
@@ -167,6 +171,7 @@ impl WorldViewBuilder {
             pending_offers,
             events: Vec::new(),
             inbox: inbox.to_vec(),
+            at_war_with: at_war_with(state, observer),
         })
     }
 
@@ -245,18 +250,42 @@ fn idle_own_fleet_at(
         .map(|f| f.id.clone())
 }
 
-fn tech_known(me: &Faction) -> Vec<TechId> {
+/// The factions `observer` is at war with, ascending and distinct.
+fn at_war_with(state: &GameState, observer: &FactionId) -> Vec<FactionId> {
+    let enemies: BTreeSet<FactionId> = state
+        .wars
+        .iter()
+        .filter(|war| war.involves(observer))
+        .map(|war| {
+            if war.a() == observer {
+                war.b()
+            } else {
+                war.a()
+            }
+        })
+        .cloned()
+        .collect();
+    enemies.into_iter().collect()
+}
+
+/// The lane neighbours of `system`, ascending and distinct.
+fn lane_neighbours(adjacency: &SystemAdjacency, system: &SystemId) -> Vec<SystemId> {
+    let sorted: BTreeSet<&SystemId> = adjacency.neighbours(system).iter().collect();
+    sorted.into_iter().cloned().collect()
+}
+
+fn techs_with(me: &Faction, status: TechStatus) -> Vec<TechId> {
     let mut known: Vec<TechId> = me
         .tech_progress
         .values()
-        .filter(|tp| tp.status == TechStatus::Unlocked)
+        .filter(|tp| tp.status == status)
         .map(|tp| tp.tech_id.clone())
         .collect();
     known.sort();
     known
 }
 
-fn own_system_view(system: &ActiveSystem) -> SystemView {
+fn own_system_view(system: &ActiveSystem, adjacency: &SystemAdjacency) -> SystemView {
     let has_shipyard = system
         .planets
         .iter()
@@ -271,6 +300,14 @@ fn own_system_view(system: &ActiveSystem) -> SystemView {
         owned: true,
         owned_planets,
         has_shipyard,
+        lane_neighbours: lane_neighbours(adjacency, &system.id),
+        has_active_shipyard: system
+            .planets
+            .iter()
+            .flat_map(|p| p.buildings.iter())
+            .any(|b| {
+                b.building_type == BuildingType::Shipyard && b.status == BuildingStatus::Active
+            }),
     }
 }
 
@@ -298,8 +335,12 @@ fn planet_view(planet: &Planet) -> PlanetView {
     }
 }
 
-fn fleet_view(fleet: &Fleet) -> FleetView {
+fn fleet_view(fleet: &Fleet, adjacency: &SystemAdjacency) -> FleetView {
     FleetView {
+        lane_neighbours: fleet
+            .location
+            .as_ref()
+            .map_or_else(Vec::new, |at| lane_neighbours(adjacency, at)),
         id: fleet.id.clone(),
         location: fleet.location.clone(),
         en_route: en_route(fleet),

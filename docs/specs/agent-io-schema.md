@@ -161,6 +161,25 @@ WorldView
   inbox[]            : InboxMessage { from, text, tick }            // messages received
 ```
 
+**Fields appended since the Java engine (rule-fixes doc 11 §4).** Additive and fog-safe — each
+tells a seat something about *its own* position that it needs in order not to propose an action the
+validator can only reject:
+
+```
+  self.techResearching[]        : techId      // techs in the lab now (ordering one again is MALFORMED)
+  ownSystems[].laneNeighbours[] : systemId    // lanes out of an own system (MoveFleet paths; strike range)
+  ownSystems[].hasActiveShipyard: boolean     // a FINISHED shipyard (hasShipyard is already true while one is queued)
+  ownFleets[].laneNeighbours[]  : systemId    // lanes out of the fleet's location; empty in deep space
+  atWarWith[]                   : factionId   // the observer's own wars (third-party wars are never listed)
+```
+
+They are serialised after the fields above (`atWarWith` last), default to empty/false when absent on
+input, and name only systems the sensor rule already reveals.
+
+**Messages and the outbox.** Everything a seat says in a tick — negotiation messages, action-phase
+messages and validated `SendMessage` actions — is routed, with its sender, into the tick's
+`outbox`; the match loop delivers it as the next tick's `inbox[]`. A message is delivered once.
+
 Design rules carried from §1: own state full; neighbours **fog-limited to ownership + rough strength only** (no hidden enemy state); compact (small lists, top-of-book elsewhere). The type is a deeply-immutable record graph so a `WorldView` handed to a (possibly slow, possibly remote) Sovereign cannot be mutated under the orchestrator.
 
 **`NeighbourView` frontier/colonise fields (E10-01).** Three additive, fog-safe fields end the scripted bot's Explore busy-loop (finding F1) and enable colonisation:

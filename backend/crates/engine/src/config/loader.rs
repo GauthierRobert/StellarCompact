@@ -5,7 +5,9 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::action::EspionageOperation;
 use crate::compat::{is_blank, java_trim};
+use crate::state::{Biome, BuildingType, FleetStance, TreatyType};
 
 use super::{
     BalanceProfile, Combat, Construction, Diplomacy, Diplomatic, Domination, Economic, Espionage,
@@ -435,6 +437,212 @@ fn check_home_placement(h: &HomePlacement) -> Checked {
     )
 }
 
+// ---- enum-keyed tables ----
+//
+// Every table whose keys name a member of a closed set (a biome, a building, a
+// ship spec, a stance, a treaty type, an espionage operation, a tech of this
+// profile) is checked against that set. A mistyped key used to be read as "no
+// entry" — a silent zero yield, free building or ungated ship — so it is an
+// error, and so is a biome with no yield row at all.
+
+/// The canonical keys of the biomes, in declaration order.
+fn biome_keys() -> Vec<&'static str> {
+    Biome::ALL.iter().map(|b| b.config_key()).collect()
+}
+
+/// The canonical keys of the building types, in declaration order.
+fn building_keys() -> Vec<&'static str> {
+    BuildingType::ALL.iter().map(|b| b.config_key()).collect()
+}
+
+/// `construction.buildTimes` key for one rung of a terraform (not a building).
+const TERRAFORMER_STEP: &str = "terraformerStep";
+
+/// Fails on the first key of `keys` (in table order) that `known` rejects.
+fn known_keys<'a>(
+    table: &str,
+    keys: impl IntoIterator<Item = &'a String>,
+    known: impl Fn(&str) -> bool,
+    expected: &str,
+) -> Checked {
+    keys.into_iter().try_for_each(|key| {
+        require(known(key), || {
+            format!("{table} has unknown key '{key}' (expected {expected})")
+        })
+    })
+}
+
+/// Everything [`check_tables`] reads, borrowed from wherever the groups live.
+struct Tables<'a> {
+    resources: &'a Resources,
+    population: &'a Population,
+    construction: &'a Construction,
+    combat: &'a Combat,
+    tech: &'a Tech,
+    treaty_enforcement: &'a BTreeMap<String, f64>,
+    espionage: &'a Espionage,
+    kardashev: &'a Kardashev,
+    home_placement: &'a HomePlacement,
+}
+
+fn check_tables(t: &Tables<'_>) -> Checked {
+    let biomes = biome_keys();
+    let buildings = building_keys();
+    let is_biome = |k: &str| biomes.contains(&k);
+    let is_building = |k: &str| buildings.contains(&k);
+    // The ship specs of a profile are the tiers its combat model rates.
+    let is_ship = |k: &str| t.combat.tier_multipliers.contains_key(k);
+    let is_tech = |k: &str| t.tech.costs.contains_key(k);
+    let is_stance = |k: &str| FleetStance::from_name(k).is_some();
+    let is_treaty = |k: &str| TreatyType::ALL.iter().any(|x| x.config_key() == k);
+    let is_operation = |k: &str| EspionageOperation::ALL.iter().any(|x| x.config_key() == k);
+
+    known_keys(
+        "resources.biomeYields",
+        t.resources.biome_yields.keys(),
+        is_biome,
+        "a biome key; the gas giant is 'gasGiant'",
+    )?;
+    biomes.iter().try_for_each(|biome| {
+        require(t.resources.biome_yields.contains_key(*biome), || {
+            format!("resources.biomeYields is missing biome '{biome}'")
+        })
+    })?;
+    known_keys(
+        "resources.upkeep",
+        t.resources.upkeep.keys(),
+        |k| is_building(k) || is_ship(k),
+        "a building key or a ship spec of combat.tierMultipliers",
+    )?;
+    known_keys(
+        "population.capByBuilding",
+        t.population.cap_by_building.keys(),
+        is_building,
+        "a building key",
+    )?;
+    known_keys(
+        "construction.buildTimes",
+        t.construction.build_times.keys(),
+        |k| is_building(k) || k == TERRAFORMER_STEP,
+        "a building key or 'terraformerStep'",
+    )?;
+    known_keys(
+        "construction.costs",
+        t.construction.costs.keys(),
+        is_building,
+        "a building key",
+    )?;
+    known_keys(
+        "construction.terraformChain",
+        t.construction.terraform_chain.keys(),
+        is_biome,
+        "a biome key",
+    )?;
+    t.construction
+        .terraform_chain
+        .iter()
+        .try_for_each(|(from, to)| {
+            require(is_biome(to), || {
+                format!("construction.terraformChain.{from} names unknown biome '{to}'")
+            })
+        })?;
+    for (table, keys) in [
+        ("combat.shipAttack", &t.combat.ship_attack),
+        ("combat.shipDefense", &t.combat.ship_defense),
+    ] {
+        known_keys(
+            table,
+            keys.keys(),
+            is_ship,
+            "a ship spec of combat.tierMultipliers",
+        )?;
+    }
+    for (table, keys) in [
+        ("combat.stanceAttackMod", &t.combat.stance_attack_mod),
+        ("combat.stanceDefenseMod", &t.combat.stance_defense_mod),
+    ] {
+        known_keys(table, keys.keys(), is_stance, "a fleet stance name")?;
+    }
+
+    t.tech.costs.iter().try_for_each(|(key, cost)| {
+        require(cost.is_finite() && *cost >= 0.0, || {
+            format!("tech.costs.{key} must be a finite number >= 0")
+        })
+    })?;
+    let a_tech = "a tech of tech.costs";
+    known_keys("tech.times", t.tech.times.keys(), is_tech, a_tech)?;
+    known_keys(
+        "tech.multipliers",
+        t.tech.multipliers.keys(),
+        is_tech,
+        a_tech,
+    )?;
+    known_keys("tech.prereqs", t.tech.prereqs.keys(), is_tech, a_tech)?;
+    t.tech.prereqs.iter().try_for_each(|(tech, required)| {
+        required.iter().try_for_each(|name| {
+            require(is_tech(name), || {
+                format!("tech.prereqs.{tech} names unknown tech '{name}'")
+            })
+        })
+    })?;
+    known_keys("tech.unlocks", t.tech.unlocks.keys(), is_tech, a_tech)?;
+    t.tech.unlocks.iter().try_for_each(|(tech, unlocked)| {
+        unlocked.iter().try_for_each(|name| {
+            require(is_building(name) || is_ship(name), || {
+                format!(
+                    "tech.unlocks.{tech} names '{name}', which is neither a building key nor a \
+                     ship spec"
+                )
+            })
+        })
+    })?;
+
+    known_keys(
+        "diplomacy.treatyEnforcement",
+        t.treaty_enforcement.keys(),
+        is_treaty,
+        "a treaty type key",
+    )?;
+    known_keys(
+        "espionage.successBase",
+        t.espionage.success_base.keys(),
+        is_operation,
+        "an espionage operation key",
+    )?;
+    known_keys(
+        "espionage.detectionBase",
+        t.espionage.detection_base.keys(),
+        is_operation,
+        "an espionage operation key",
+    )?;
+    known_keys(
+        "espionage.cost",
+        t.espionage.cost.keys(),
+        is_operation,
+        "an espionage operation key",
+    )?;
+    let counter_intel = &t.espionage.counter_intel_tech;
+    require(is_blank(counter_intel) || is_tech(counter_intel), || {
+        format!("espionage.counterIntelTech names unknown tech '{counter_intel}'")
+    })?;
+    known_keys(
+        "kardashev.wattsPerBuilding",
+        t.kardashev.watts_per_building.keys(),
+        is_building,
+        "a building key",
+    )?;
+    known_keys(
+        "kardashev.techWattMultipliers",
+        t.kardashev.tech_watt_multipliers.keys(),
+        is_tech,
+        a_tech,
+    )?;
+    let home_biome = &t.home_placement.home_biome;
+    require(is_blank(home_biome) || is_biome(home_biome), || {
+        format!("homePlacement.homeBiome names unknown biome '{home_biome}'")
+    })
+}
+
 impl TryFrom<RawProfile> for BalanceProfile {
     type Error = BalanceError;
 
@@ -509,6 +717,20 @@ impl TryFrom<RawProfile> for BalanceProfile {
         let home_placement = raw.home_placement.unwrap_or_default().normalized();
         check_home_placement(&home_placement)?;
 
+        let kardashev = raw.kardashev.unwrap_or_default().normalized();
+        // Last, so the range problems above are still the first reported.
+        check_tables(&Tables {
+            resources: &resources,
+            population: &population,
+            construction: &construction,
+            combat: &combat,
+            tech: &tech,
+            treaty_enforcement: &diplomacy.treaty_enforcement,
+            espionage: &espionage,
+            kardashev: &kardashev,
+            home_placement: &home_placement,
+        })?;
+
         Ok(Self {
             name,
             version: raw.version,
@@ -528,7 +750,7 @@ impl TryFrom<RawProfile> for BalanceProfile {
             progression,
             season: raw.season.unwrap_or_default().normalized(),
             production,
-            kardashev: raw.kardashev.unwrap_or_default().normalized(),
+            kardashev,
         })
     }
 }
@@ -639,6 +861,17 @@ impl BalanceProfile {
         check_tick(self.tick)?;
         check_espionage(&self.espionage)?;
         check_progression(&self.progression)?;
-        check_home_placement(&self.home_placement)
+        check_home_placement(&self.home_placement)?;
+        check_tables(&Tables {
+            resources: &self.resources,
+            population: &self.population,
+            construction: &self.construction,
+            combat: &self.combat,
+            tech: &self.tech,
+            treaty_enforcement: &self.diplomacy.treaty_enforcement,
+            espionage: &self.espionage,
+            kardashev: &self.kardashev,
+            home_placement: &self.home_placement,
+        })
     }
 }

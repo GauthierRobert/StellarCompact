@@ -36,7 +36,8 @@ pub struct PendingBattle {
 /// journey's Energy cost is escrowed.
 ///
 /// A no-op when there is no lane graph, the fleet is missing, not the actor's,
-/// already under way or unlocated, or any hop of the path is not a lane.
+/// already under way or unlocated, any hop of the path is not a lane, or the
+/// actor can no longer cover the journey's Energy this tick.
 pub fn launch(
     state: &mut GameState,
     actor: &FactionId,
@@ -49,6 +50,10 @@ pub fn launch(
     if network.is_empty() {
         return;
     }
+    let stockpiles = state
+        .factions
+        .get(actor)
+        .map_or(ResourceBundle::ZERO, |f| f.stockpiles);
     let Some(fleet) = state.fleets.get_mut(fleet_id) else {
         return;
     };
@@ -69,9 +74,10 @@ pub fn launch(
     };
 
     let cost_per_tick = profile.movement.energy_cost_per_lane_tick;
-    if cost_per_tick > 0.0 {
-        ledger.escrow(
+    if cost_per_tick > 0.0
+        && !ledger.try_escrow(
             actor,
+            stockpiles,
             ResourceBundle::new(
                 jmath::long_to_f64(total) * cost_per_tick,
                 0.0,
@@ -79,7 +85,9 @@ pub fn launch(
                 0.0,
                 0.0,
             ),
-        );
+        )
+    {
+        return;
     }
     fleet.location = Some(origin);
     fleet.enroute_path = Some(path.to_vec());

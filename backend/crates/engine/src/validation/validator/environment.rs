@@ -3,8 +3,8 @@
 
 use crate::compat::double_to_string;
 use crate::state::{
-    ActiveSystem, BuildingStatus, BuildingType, FleetId, GameState, Planet, PlanetId,
-    ResourceBundle, SystemId, TechId, TechStatus,
+    ActiveSystem, BuildingStatus, BuildingType, FleetId, GameState, PhysicalResource, Planet,
+    PlanetId, ResourceBundle, SystemId, TechId, TechStatus,
 };
 
 use super::tech::{locked_behind, missing_prerequisites, prerequisites_met};
@@ -32,8 +32,12 @@ fn has_active(planet: &Planet, building_type: BuildingType) -> bool {
         .any(|b| b.building_type == building_type && b.status == BuildingStatus::Active)
 }
 
-/// True iff `target` is one lane from a system the actor owns or from the
-/// recorded location of one of its fleets.
+/// True iff `target` is one lane from a system the actor owns or from a system
+/// one of its fleets is *stationed* in.
+///
+/// A fleet under way does not count: its `location` is only the origin of the
+/// lane it is on, a system it has already left. Counting it would let a
+/// faction keep exploring around a system it merely departed from.
 fn adjacent_to_presence(ctx: &Ctx<'_>, target: &SystemId) -> bool {
     let from_owned =
         ctx.state.systems.values().any(|system| {
@@ -42,6 +46,7 @@ fn adjacent_to_presence(ctx: &Ctx<'_>, target: &SystemId) -> bool {
     from_owned
         || ctx.state.fleets.values().any(|fleet| {
             fleet.owner == *ctx.actor
+                && !fleet.en_route()
                 && fleet
                     .location
                     .as_ref()
@@ -107,6 +112,18 @@ pub(super) fn colonize(ctx: &Ctx<'_>, planet: &PlanetId, via_fleet: &FleetId) ->
             ),
         );
     }
+    // Ownership is per system: once the host is the actor's, every planet in it
+    // already is. Colonising again would found the same colony twice.
+    if host.is_owned_by(ctx.actor) {
+        return reject(
+            RejectionReason::Malformed,
+            format!(
+                "Planet {planet} is already yours: system {} is already colonised by you. \
+                 Build on it, or colonise a planet in an unowned system.",
+                host.id
+            ),
+        );
+    }
     // The colony ship delivers the colony: the fleet must be parked at the host
     // system. Enforced only when a lane graph is available.
     if !ctx.network.is_empty() && (fleet.en_route() || fleet.location.as_ref() != Some(&host.id)) {
@@ -137,6 +154,12 @@ pub(super) fn build(
         return reject(
             RejectionReason::NotOwned,
             format!("Planet {planet_id} is not owned by you."),
+        );
+    }
+    if slot < 0 {
+        return reject(
+            RejectionReason::Malformed,
+            format!("Slot {slot} is not a slot index; slots are numbered from 0."),
         );
     }
     if slot >= planet.slots_total {
@@ -184,18 +207,25 @@ pub(super) fn research(ctx: &Ctx<'_>, tech_id: &TechId) -> ValidationResult {
             format!("Tech {tech_id} is already unlocked."),
         );
     }
-    let cost = ctx.profile.tech.costs.get(key).copied();
-    if progress.is_none() && cost.is_none() {
+    if progress.is_some_and(|p| p.status == TechStatus::Researching) {
+        return reject(
+            RejectionReason::Malformed,
+            format!("Tech {tech_id} is already being researched."),
+        );
+    }
+    // A tech the profile does not price is not part of this match's tree, even
+    // if a (stale or injected) progress entry mentions it: researching it would
+    // be free.
+    let Some(tech_cost) = ctx.profile.tech.costs.get(key).copied() else {
         return reject(
             RejectionReason::TargetUnknown,
             format!("Unknown tech {tech_id}."),
         );
-    }
-    if let Some(tech_cost) = cost
-        && !ctx
-            .faction
-            .stockpiles
-            .can_afford(ResourceBundle::new(0.0, 0.0, 0.0, tech_cost, 0.0))
+    };
+    if !ctx
+        .faction
+        .stockpiles
+        .can_afford(ResourceBundle::new(0.0, 0.0, 0.0, tech_cost, 0.0))
     {
         return reject(
             RejectionReason::InsufficientResources,
@@ -262,6 +292,15 @@ pub(super) fn build_fleet(ctx: &Ctx<'_>, system: &SystemId, ship_spec: &str) -> 
             format!("System {system} has no active Shipyard to build ships."),
         );
     }
+    // The ship specs of a match are the tiers its combat profile rates. A
+    // profile that rates none (a bare test profile) accepts any spec.
+    let known_specs = &ctx.profile.combat.tier_multipliers;
+    if !known_specs.is_empty() && !known_specs.contains_key(ship_spec) {
+        return reject(
+            RejectionReason::TargetUnknown,
+            format!("Unknown ship spec {ship_spec}."),
+        );
+    }
     if let Some(gate) = locked_behind(ctx.faction, ship_spec, ctx.profile) {
         return reject(
             RejectionReason::TechPrereqMissing,
@@ -304,6 +343,18 @@ pub(super) fn move_fleet(
             ),
         );
     };
+    // A sensible path visits each system at most a handful of times; one longer
+    // than twice the active map is a loop that only burns resolver time.
+    let longest = ctx.state.systems.len().saturating_mul(2);
+    if path.len() > longest {
+        return reject(
+            RejectionReason::NoPath,
+            format!(
+                "MoveFleet path has {} hops; at most {longest} are allowed on this map.",
+                path.len()
+            ),
+        );
+    }
     if last != destination {
         return reject(
             RejectionReason::NoPath,
@@ -325,7 +376,7 @@ pub(super) fn move_fleet(
                 );
             }
         };
-        if ctx.network.path_ticks(origin, path).is_none() {
+        let Some(total_ticks) = ctx.network.path_ticks(origin, path) else {
             return reject(
                 RejectionReason::NoPath,
                 format!(
@@ -333,12 +384,53 @@ pub(super) fn move_fleet(
                      sequence of lanes."
                 ),
             );
+        };
+        // The whole journey's Energy is paid at launch.
+        let cost_per_tick = ctx.profile.movement.energy_cost_per_lane_tick;
+        if cost_per_tick > 0.0 {
+            let energy = crate::resolve::jmath::long_to_f64(total_ticks) * cost_per_tick;
+            if !ctx
+                .faction
+                .stockpiles
+                .can_afford(ResourceBundle::new(energy, 0.0, 0.0, 0.0, 0.0))
+            {
+                return reject(
+                    RejectionReason::InsufficientResources,
+                    format!(
+                        "Insufficient Energy to move fleet {fleet_id}; the journey needs {} \
+                         Energy.",
+                        double_to_string(energy)
+                    ),
+                );
+            }
         }
     }
     ValidationResult::Valid
 }
 
-pub(super) fn establish_route(ctx: &Ctx<'_>, a: &SystemId, b: &SystemId) -> ValidationResult {
+pub(super) fn establish_route(
+    ctx: &Ctx<'_>,
+    a: &SystemId,
+    b: &SystemId,
+    resources: &[PhysicalResource],
+    volume: f64,
+) -> ValidationResult {
+    if !volume.is_finite() || volume < 0.0 {
+        return reject(
+            RejectionReason::Malformed,
+            "A route's volume must be a finite, non-negative number.".to_owned(),
+        );
+    }
+    if resources
+        .iter()
+        .enumerate()
+        .any(|(i, r)| resources[..i].contains(r))
+    {
+        return reject(
+            RejectionReason::Malformed,
+            "A route lists each resource it carries at most once.".to_owned(),
+        );
+    }
     if a == b {
         return reject(
             RejectionReason::Malformed,

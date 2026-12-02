@@ -14,8 +14,8 @@ use stellar_engine::map::LaneNetwork;
 use stellar_engine::resolve::{Resolver, SubmittedAction};
 use stellar_engine::state::{
     Biome, Building, BuildingStatus, BuildingType, FactionId, Fleet, FleetId, FleetStance,
-    GameState, GameStatus, Planet, PlanetId, ResourceBundle, Ship, SystemId, Treaty, TreatyId,
-    TreatyStatus, TreatyType,
+    GameState, GameStatus, Planet, PlanetId, ResourceBundle, Ship, SystemId, TechId, TechProgress,
+    TechStatus, Treaty, TreatyId, TreatyStatus, TreatyType,
 };
 use stellar_engine::validation::validator::validate;
 use stellar_orchestrator::sovereign::{
@@ -33,22 +33,50 @@ fn is_valid(state: &GameState, actor: &FactionId, action: &Action) -> bool {
     validate(state, actor, action, &profile(), &LaneNetwork::empty()).is_valid()
 }
 
-fn decide(state: &GameState) -> AgentResponse {
-    ScriptedSovereign::new(alpha()).decide(&project(state, &alpha()))
+/// A bot with an empty research queue: the development and expansion desks on
+/// their own.
+fn builder_bot() -> ScriptedSovereign {
+    ScriptedSovereign::new(alpha())
+        .with_research(0.0, Vec::new())
+        .unwrap()
 }
 
+fn decide(state: &GameState) -> AgentResponse {
+    builder_bot().decide(&project(state, &alpha()))
+}
+
+fn is_diplomacy(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::ProposeTreaty { .. } | Action::AcceptTreaty { .. } | Action::SendMessage { .. }
+    )
+}
+
+/// The one action of the development and expansion desks (the diplomacy desk
+/// speaks alongside whenever a foreign neighbour is in view).
 fn single(response: &AgentResponse) -> &Action {
-    assert_eq!(response.actions.len(), 1, "{:?}", response.actions);
-    &response.actions[0]
+    let desk: Vec<&Action> = response
+        .actions
+        .iter()
+        .filter(|a| !is_diplomacy(a))
+        .collect();
+    assert_eq!(desk.len(), 1, "{:?}", response.actions);
+    desk[0]
 }
 
 fn assert_deterministic(state: &GameState) {
     let view = project(state, &alpha());
     let mut bot = ScriptedSovereign::new(alpha());
     let first = bot.decide(&view);
+    let memory = bot.snapshot();
     let second = bot.decide(&view);
     let fresh = ScriptedSovereign::new(alpha()).decide(&view);
     assert_eq!(first, second, "same view, same bot");
+    assert_eq!(
+        bot.snapshot(),
+        memory,
+        "re-deciding leaves the memory alone"
+    );
     assert_eq!(first, fresh, "same view, fresh bot");
 }
 
@@ -74,7 +102,10 @@ fn rich_state_leads_the_bot_to_build() {
             ..
         }
     ));
-    assert!(response.messages.is_empty(), "the scripted bot is silent");
+    assert!(
+        response.messages.is_empty(),
+        "the scripted bot speaks through actions, never negotiation messages"
+    );
 }
 
 #[test]
@@ -236,7 +267,7 @@ fn recovers_when_its_committed_target_is_taken_by_a_rival() {
 
 #[test]
 fn clears_the_plan_when_the_frontier_offers_nothing() {
-    let mut bot = ScriptedSovereign::new(alpha());
+    let mut bot = builder_bot();
     let response = bot.decide(&project(&idle_state(), &alpha()));
     assert_eq!(single(&response), &Action::hold());
     assert_eq!(bot.plan().colonise_target, None);
@@ -247,6 +278,208 @@ fn plan_driven_decisions_are_deterministic_across_runs_and_fresh_instances() {
     assert_deterministic(&two_colonisable_neutrals_state());
 }
 
+// ------------------------------------- expansion, research and diplomacy
+
+/// `home` — `colony` — `far`, plus `home` — `near`; `far` and `near` are
+/// neutral, the fleet sits at alpha's colony.
+fn frontier_line() -> (GameState, SystemAdjacency, LaneNetwork) {
+    let (colony, near, far) = (sid("sysColony"), sid("sysNear"), sid("sysFar"));
+    let state = state(
+        vec![faction(alpha(), rich())],
+        vec![
+            owned_system(sys_a(), alpha(), vec![full_planet(planet_a())]),
+            owned_system(colony.clone(), alpha(), vec![full_planet(pid("planetC"))]),
+            neutral_system(near.clone(), vec![empty_planet(pid("planetNear"), 2)]),
+            neutral_system(far.clone(), vec![empty_planet(pid("planetFar"), 2)]),
+        ],
+        vec![fleet_at(fleet_a(), alpha(), colony.clone())],
+    );
+    let network = LaneNetwork::builder()
+        .add_lane(sys_a(), colony.clone(), 1)
+        .unwrap()
+        .add_lane(colony, far, 3)
+        .unwrap()
+        .add_lane(sys_a(), near, 1)
+        .unwrap()
+        .build();
+    let adjacency = SystemAdjacency::from_network(&network, state.systems.keys());
+    (state, adjacency, network)
+}
+
+#[test]
+fn sets_out_for_the_nearest_neutral_along_lanes_it_knows() {
+    let (state, adjacency, network) = frontier_line();
+    let view = WorldViewBuilder::build(&state, &adjacency, &alpha(), &[]).unwrap();
+    let mut bot = builder_bot();
+    let response = bot.decide(&view);
+    // `far` is one hop from the fleet; `near` is two (through home).
+    let expected = Action::MoveFleet {
+        fleet: fleet_a(),
+        path: vec![sid("sysFar")],
+        destination: sid("sysFar"),
+    };
+    assert_eq!(single(&response), &expected);
+    assert!(validate(&state, &alpha(), &expected, &profile(), &network).is_valid());
+    assert_eq!(bot.plan().colonise_target, Some(sid("sysFar")));
+    assert_eq!(bot.plan().phase, Phase::Scout);
+
+    // A committed target further away is still preferred, and the path there
+    // runs through the bot's own systems.
+    let mut committed = builder_bot();
+    committed.set_plan(PlanMemory {
+        colonise_target: Some(sid("sysNear")),
+        phase: Phase::Scout,
+        ..PlanMemory::empty()
+    });
+    let response = committed.decide(&view);
+    let through_home = Action::MoveFleet {
+        fleet: fleet_a(),
+        path: vec![sys_a(), sid("sysNear")],
+        destination: sid("sysNear"),
+    };
+    assert_eq!(single(&response), &through_home);
+    assert!(validate(&state, &alpha(), &through_home, &profile(), &network).is_valid());
+}
+
+#[test]
+fn one_expedition_at_a_time_and_none_on_an_empty_tank() {
+    let (state, adjacency, network) = frontier_line();
+    // Launch the fleet: next tick it is under way and nothing else sets out.
+    let launch = Action::MoveFleet {
+        fleet: fleet_a(),
+        path: vec![sid("sysFar")],
+        destination: sid("sysFar"),
+    };
+    let under_way = Resolver::resolve(
+        state.clone(),
+        &[SubmittedAction::new(alpha(), launch, 0)],
+        &profile(),
+        1,
+        &network,
+    )
+    .with_tick(6);
+    let view = WorldViewBuilder::build(&under_way, &adjacency, &alpha(), &[]).unwrap();
+    assert!(view.own_fleets[0].en_route);
+    assert_eq!(single(&builder_bot().decide(&view)), &Action::hold());
+
+    // Energy at the floor: the fleet stays put rather than strand itself.
+    let mut dry = state;
+    dry.factions.get_mut(&alpha()).unwrap().stockpiles = bundle(
+        ScriptedSovereign::DEFAULT_ENERGY_FLOOR,
+        0.0,
+        1000.0,
+        0.0,
+        0.0,
+    );
+    let view = WorldViewBuilder::build(&dry, &adjacency, &alpha(), &[]).unwrap();
+    assert_eq!(single(&builder_bot().decide(&view)), &Action::hold());
+}
+
+#[test]
+fn researches_its_queue_one_tech_at_a_time() {
+    let state = idle_state();
+    let mut bot = ScriptedSovereign::new(alpha());
+    let first = Action::Research {
+        tech_id: TechId::new(ScriptedSovereign::DEFAULT_RESEARCH_QUEUE[0]),
+    };
+    assert_eq!(
+        bot.decide(&project(&state, &alpha())).actions,
+        std::slice::from_ref(&first)
+    );
+    assert!(is_valid(&state, &alpha(), &first));
+
+    // In the lab: nothing more is ordered until it is done.
+    let researching = Resolver::resolve(
+        state,
+        &[SubmittedAction::new(alpha(), first, 0)],
+        &profile(),
+        1,
+        &LaneNetwork::empty(),
+    )
+    .with_tick(6);
+    let view = project(&researching, &alpha());
+    assert_eq!(view.self_view.tech_researching.len(), 1);
+    assert_eq!(bot.decide(&view).actions, [Action::hold()]);
+}
+
+#[test]
+fn a_tech_the_profile_does_not_have_is_asked_for_ever_more_rarely() {
+    // The validator rejects it every time; the bot only sees that nothing
+    // changed, and backs off.
+    let state = idle_state();
+    let mut bot = ScriptedSovereign::new(alpha())
+        .with_research(0.0, [TechId::new("noSuchTech")])
+        .unwrap();
+    let mut asked_on = Vec::new();
+    for tick in 0..70 {
+        let mut now = state.clone();
+        now.tick = tick;
+        let response = bot.decide(&project(&now, &alpha()));
+        if response.actions != [Action::hold()] {
+            assert!(!is_valid(&now, &alpha(), &response.actions[0]));
+            asked_on.push(tick);
+        }
+    }
+    assert_eq!(asked_on, [0, 1, 3, 7, 15, 31, 63]);
+}
+
+#[test]
+fn greets_a_new_neighbour_once_and_proposes_non_aggression() {
+    let state = rich_two_faction_state();
+    let mut bot = builder_bot();
+    let view = project(&state, &alpha());
+    let response = bot.decide(&view);
+    let greeting = Action::SendMessage {
+        to: beta(),
+        text: ScriptedSovereign::GREETING.to_owned(),
+    };
+    let proposal = Action::ProposeTreaty {
+        to: beta(),
+        treaty_type: TreatyType::NonAggression,
+        terms: BTreeMap::new(),
+        duration: None,
+    };
+    assert!(response.actions.contains(&greeting));
+    assert!(response.actions.contains(&proposal));
+    assert!(is_valid(&state, &alpha(), &greeting));
+    assert!(is_valid(&state, &alpha(), &proposal));
+    // Asked again in the same tick (another phase): the same answer.
+    assert_eq!(bot.decide(&view), response);
+
+    // Next tick the proposal is on the table: neither is repeated.
+    let submitted: Vec<SubmittedAction> = (0u32..)
+        .zip(response.actions)
+        .map(|(order, action)| SubmittedAction::new(alpha(), action, order))
+        .collect();
+    let next =
+        Resolver::resolve(state, &submitted, &profile(), 1, &LaneNetwork::empty()).with_tick(6);
+    let later = bot.decide(&project(&next, &alpha()));
+    assert!(
+        !later.actions.iter().any(is_diplomacy),
+        "{:?}",
+        later.actions
+    );
+
+    // Beta, a scripted bot too, accepts what is on the table instead of
+    // proposing its own.
+    let mut other = ScriptedSovereign::new(beta())
+        .with_research(0.0, Vec::new())
+        .unwrap();
+    let answer = other.decide(&project(&next, &beta()));
+    let accept = answer
+        .actions
+        .iter()
+        .find(|a| matches!(a, Action::AcceptTreaty { .. }))
+        .expect("accepts the pact");
+    assert!(is_valid(&next, &beta(), accept));
+    assert!(
+        !answer
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::ProposeTreaty { .. }))
+    );
+}
+
 // --------------------------------------------------------- memory snapshot
 
 #[test]
@@ -255,14 +488,23 @@ fn plan_memory_snapshots_to_json_and_restores_into_a_fresh_bot() {
     let mut bot = ScriptedSovereign::new(alpha());
     assert_eq!(
         bot.snapshot(),
-        json!({"coloniseTarget": null, "phase": "FORTIFY"})
+        json!({"coloniseTarget": null, "phase": "FORTIFY", "contacted": {}, "retries": {}})
     );
     bot.decide(&view);
     let snapshot = bot.snapshot();
-    assert_eq!(
-        snapshot,
-        json!({"coloniseTarget": "sysN", "phase": "COLONISE"})
+    assert_eq!(snapshot["coloniseTarget"], json!("sysN"));
+    assert_eq!(snapshot["phase"], json!("COLONISE"));
+    assert!(
+        !snapshot["retries"].as_object().unwrap().is_empty(),
+        "what it asked for this tick is remembered"
     );
+
+    // A snapshot from before the bot kept those two books still restores.
+    let mut old = ScriptedSovereign::new(alpha());
+    old.restore(&json!({"coloniseTarget": "sysN", "phase": "COLONISE"}))
+        .unwrap();
+    assert_eq!(old.plan().colonise_target, Some(sys_neutral()));
+    assert!(old.plan().retries.is_empty());
 
     let mut resumed = ScriptedSovereign::new(alpha());
     resumed.restore(&snapshot).unwrap();
@@ -282,6 +524,7 @@ fn a_whole_bot_round_trips_through_serde() {
     bot.set_plan(PlanMemory {
         colonise_target: Some(sys_neutral2()),
         phase: Phase::Fortify,
+        ..PlanMemory::empty()
     });
     let text = serde_json::to_string(&bot).unwrap();
     let back: ScriptedSovereign = serde_json::from_str(&text).unwrap();
@@ -304,10 +547,12 @@ fn a_malformed_snapshot_is_rejected_and_leaves_the_plan_alone() {
     assert!(bot.restore(&json!("nonsense")).is_err());
     assert_eq!(bot.plan(), &before);
 
-    // The stateless bot's snapshot is null, and it accepts nothing else.
+    // The aggressive bot's only memory is its retry book. `null` — the snapshot
+    // of the memoryless bot it used to be — restores as an empty one.
     let mut aggressive = AggressiveScriptedSovereign::new(alpha());
-    assert!(aggressive.snapshot().is_null());
+    assert_eq!(aggressive.snapshot(), json!({}));
     assert!(aggressive.restore(&serde_json::Value::Null).is_ok());
+    assert!(aggressive.restore(&json!({})).is_ok());
     assert!(aggressive.restore(&json!({"phase": "SCOUT"})).is_err());
 }
 
@@ -424,13 +669,20 @@ fn declare_war(response: &AgentResponse) -> Option<&Action> {
 }
 
 #[test]
-fn escalation_ladder_declares_war_and_attacks_a_revealed_rival() {
+fn escalation_ladder_declares_war_then_attacks_a_revealed_rival() {
+    // At peace: the declaration, and no attack the validator could only reject.
     let response = aggressive(&war_scenario());
     assert!(response.messages.is_empty(), "silent in negotiation");
     assert_eq!(
         declare_war(&response),
         Some(&Action::DeclareWar { target: enemy() })
     );
+    assert_eq!(attack(&response), None);
+
+    // At war: the attack, and no second declaration.
+    let at_war = war_scenario().with_war(alpha(), enemy(), 0).unwrap();
+    let response = aggressive(&at_war);
+    assert_eq!(declare_war(&response), None);
     assert_eq!(
         attack(&response),
         Some(&Action::Attack {
@@ -443,20 +695,80 @@ fn escalation_ladder_declares_war_and_attacks_a_revealed_rival() {
 }
 
 #[test]
-fn declare_war_validates_and_attack_is_gated_until_war_exists() {
-    let state = war_scenario();
-    for action in &aggressive(&state).actions {
-        let expected = !matches!(action, Action::Attack { .. });
-        assert_eq!(is_valid(&state, &alpha(), action), expected, "{action:?}");
-    }
-}
-
-#[test]
 fn attack_validates_once_the_war_state_exists() {
     let state = war_scenario().with_war(alpha(), enemy(), 0).unwrap();
     let response = aggressive(&state);
     let attack = attack(&response).expect("still assaults while the enemy holds the system");
     assert!(is_valid(&state, &alpha(), attack));
+}
+
+/// `home` — `mid` — `enemy`: alpha owns the first two, its fleet sits at home,
+/// two lanes from the enemy.
+fn deep_front() -> (GameState, SystemAdjacency, LaneNetwork) {
+    let mid = sid("sysAlphaMid");
+    let state = at_tick_zero(state(
+        vec![faction(alpha(), war_chest()), faction(enemy(), war_chest())],
+        vec![
+            owned_system(alpha_home(), alpha(), vec![full_planet(alpha_planet())]),
+            owned_system(mid.clone(), alpha(), vec![full_planet(pid("planetMid"))]),
+            owned_system(enemy_sys(), enemy(), vec![full_planet(pid("planetEnemy"))]),
+        ],
+        vec![combat_fleet(
+            alpha_fleet(),
+            alpha(),
+            alpha_home(),
+            "corvette",
+            8,
+        )],
+    ))
+    .with_war(alpha(), enemy(), 0)
+    .unwrap();
+    let network = LaneNetwork::builder()
+        .add_lane(alpha_home(), mid.clone(), 1)
+        .unwrap()
+        .add_lane(mid, enemy_sys(), 1)
+        .unwrap()
+        .build();
+    let adjacency = SystemAdjacency::from_network(&network, state.systems.keys());
+    (state, adjacency, network)
+}
+
+#[test]
+fn a_fleet_out_of_range_advances_to_the_front_before_it_attacks() {
+    let (state, adjacency, network) = deep_front();
+    let mid = sid("sysAlphaMid");
+    let mut bot = AggressiveScriptedSovereign::new(alpha());
+    let view = WorldViewBuilder::build(&state, &adjacency, &alpha(), &[]).unwrap();
+    let response = bot.decide(&view);
+    assert_eq!(attack(&response), None, "two lanes away: out of range");
+    let advance = response
+        .actions
+        .iter()
+        .find(|a| matches!(a, Action::MoveFleet { .. }))
+        .expect("moves into range");
+    assert_eq!(
+        advance,
+        &Action::MoveFleet {
+            fleet: alpha_fleet(),
+            path: vec![mid.clone()],
+            destination: mid.clone(),
+        }
+    );
+    for action in &response.actions {
+        assert!(
+            validate(&state, &alpha(), action, &profile(), &network).is_valid(),
+            "{action:?}"
+        );
+    }
+
+    // Parked at the front, it strikes, and the strike is in range.
+    let mut arrived = state;
+    arrived.fleets.get_mut(&alpha_fleet()).unwrap().location = Some(mid);
+    arrived.tick = 2;
+    let view = WorldViewBuilder::build(&arrived, &adjacency, &alpha(), &[]).unwrap();
+    let response = bot.decide(&view);
+    let strike = attack(&response).expect("in range now");
+    assert!(validate(&arrived, &alpha(), strike, &profile(), &network).is_valid());
 }
 
 #[test]
@@ -476,17 +788,17 @@ fn an_active_non_aggression_treaty_suppresses_war_and_attack() {
 }
 
 #[test]
-fn validity_of_each_ladder_action_depends_only_on_the_war_state() {
+fn every_ladder_action_is_valid_in_peace_and_in_war() {
     for state in [
         war_scenario(),
         war_scenario().with_war(alpha(), enemy(), 0).unwrap(),
     ] {
         let at_war = !state.wars.is_empty();
-        for action in &aggressive(&state).actions {
-            let expected = !matches!(action, Action::Attack { .. }) || at_war;
-            assert_eq!(
+        let response = aggressive(&state);
+        assert!(response.actions.len() >= 2, "{:?}", response.actions);
+        for action in &response.actions {
+            assert!(
                 is_valid(&state, &alpha(), action),
-                expected,
                 "{action:?} at_war={at_war}"
             );
         }
@@ -497,18 +809,59 @@ fn validity_of_each_ladder_action_depends_only_on_the_war_state() {
 fn the_aggressive_bot_is_deterministic() {
     let state = war_scenario();
     assert_eq!(aggressive(&state), aggressive(&state));
+    let mut bot = AggressiveScriptedSovereign::new(alpha());
+    let view = aggressive_view(&state);
+    let first = bot.decide(&view);
+    let memory = bot.snapshot();
+    assert_eq!(bot.decide(&view), first, "asked again on the same tick");
+    assert_eq!(bot.snapshot(), memory);
+}
+
+fn with_doctrine(mut faction: stellar_engine::state::Faction) -> stellar_engine::state::Faction {
+    let doctrine = TechId::new(AggressiveScriptedSovereign::WARSHIP_TECH);
+    faction.tech_progress.insert(
+        doctrine.clone(),
+        TechProgress {
+            tech_id: doctrine,
+            status: TechStatus::Unlocked,
+            progress: 0,
+        },
+    );
+    faction
+}
+
+#[test]
+fn researches_the_warship_doctrine_once() {
+    let state = war_scenario();
+    let response = aggressive(&state);
+    let research = Action::Research {
+        tech_id: TechId::new(AggressiveScriptedSovereign::WARSHIP_TECH),
+    };
+    assert!(response.actions.contains(&research));
+    assert!(is_valid(&state, &alpha(), &research));
+
+    // Next tick it is in the lab: not ordered again.
+    let next = Resolver::resolve(
+        state,
+        &[SubmittedAction::new(alpha(), research.clone(), 0)],
+        &profile(),
+        7,
+        &LaneNetwork::empty(),
+    )
+    .with_tick(1);
+    assert!(!aggressive(&next).actions.contains(&research));
 }
 
 #[test]
 fn holds_when_there_is_no_rival_and_nothing_to_build() {
     let state = at_tick_zero(state(
-        vec![faction(alpha(), poor())],
+        vec![with_doctrine(faction(alpha(), poor()))],
         vec![owned_system(
             alpha_home(),
             alpha(),
             vec![full_planet(alpha_planet())],
         )],
-        vec![],
+        vec![fleet_at(alpha_fleet(), alpha(), alpha_home())],
     ));
     let view = WorldViewBuilder::build(&state, &SystemAdjacency::none(), &alpha(), &[]).unwrap();
     let response = AggressiveScriptedSovereign::new(alpha()).decide(&view);
@@ -529,8 +882,9 @@ fn a_rich_bot_with_a_shipyard_builds_a_warship() {
             0,
         )],
     );
+    // The doctrine known, a Shipyard, and no fleet left.
     let state = at_tick_zero(state(
-        vec![faction(alpha(), war_chest())],
+        vec![with_doctrine(faction(alpha(), war_chest()))],
         vec![owned_system(alpha_home(), alpha(), vec![with_yard])],
         vec![],
     ));

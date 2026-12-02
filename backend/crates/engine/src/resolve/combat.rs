@@ -3,18 +3,81 @@
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
 
-use crate::action::{Action, AttackTarget};
+use crate::action::{Action, AttackTarget, BlockadeTarget};
 use crate::config::{BalanceProfile, Combat};
+use crate::map::LaneNetwork;
 use crate::rng::{SaltDomain, rng};
 use crate::state::{
-    ActiveSystem, BuildingStatus, BuildingType, FactionId, Fleet, FleetId, GameState, Ship,
-    SystemId,
+    ActiveSystem, BuildingStatus, BuildingType, FactionId, Fleet, FleetId, GameState, RouteId,
+    Ship, SystemId,
 };
 
 use super::SubmittedAction;
 use super::event::PublicEvent;
 use super::jmath;
 use super::movement::PendingBattle;
+
+/// True iff `fleet` is in range to strike at `system` — assault it, blockade
+/// it, or raid a route that ends there.
+///
+/// "In range" (game-design 03 §C) is: parked — not under way — at the system or
+/// at a system one lane hop from it. Without a lane graph range is not
+/// modelled and every fleet is in range, the same convention `MoveFleet` paths
+/// follow.
+#[must_use]
+pub fn in_strike_range(network: &LaneNetwork, fleet: &Fleet, system: &SystemId) -> bool {
+    if network.is_empty() {
+        return true;
+    }
+    if fleet.en_route() {
+        return false;
+    }
+    fleet
+        .location
+        .as_ref()
+        .is_some_and(|at| at == system || network.adjacent(at, system))
+}
+
+/// True iff the kinetic `action` (`Attack`, `Blockade`, `Raid`) names a fleet
+/// that is in range of its target on the current snapshot; `true` for every
+/// other action. A missing fleet or target is out of range.
+///
+/// The validator applies the same rule to the pre-tick snapshot; the resolver
+/// re-checks it at the step the action resolves in, by which time the fleet may
+/// have launched or been destroyed.
+#[must_use]
+pub fn kinetic_action_in_range(state: &GameState, network: &LaneNetwork, action: &Action) -> bool {
+    let in_range = |fleet: &FleetId, system: &SystemId| {
+        state
+            .fleets
+            .get(fleet)
+            .is_some_and(|fleet| in_strike_range(network, fleet, system))
+    };
+    let route_in_range = |fleet: &FleetId, route: &RouteId| {
+        state.routes.get(route).is_some_and(|route| {
+            in_range(fleet, &route.system_a) || in_range(fleet, &route.system_b)
+        })
+    };
+    if network.is_empty() {
+        return true;
+    }
+    match action {
+        Action::Attack { fleet, target } => match target {
+            AttackTarget::System { system } => in_range(fleet, system),
+            AttackTarget::Fleet { fleet: defender } => state
+                .fleets
+                .get(defender)
+                .and_then(|defender| defender.location.as_ref())
+                .is_some_and(|at| in_range(fleet, at)),
+        },
+        Action::Blockade { fleet, target } => match target {
+            BlockadeTarget::System { system } => in_range(fleet, system),
+            BlockadeTarget::Route { route } => route_in_range(fleet, route),
+        },
+        Action::Raid { fleet, route_id } => route_in_range(fleet, route_id),
+        _ => true,
+    }
+}
 
 /// Resolves the ordered `Attack` slice; any other action in the slice is skipped.
 pub fn resolve(

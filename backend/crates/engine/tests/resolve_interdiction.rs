@@ -228,7 +228,11 @@ fn raid_splits_haul_evenly_across_hauled_resources() {
         100.0,
         vec![PhysicalResource::Minerals, PhysicalResource::Energy],
     );
-    let mut s = state(vec![r], ResourceBundle::ZERO, ResourceBundle::ZERO);
+    let mut s = state(
+        vec![r],
+        ResourceBundle::new(1000.0, 1000.0, 0.0, 0.0, 0.0),
+        ResourceBundle::ZERO,
+    );
     let ledger = run(&mut s, raid(), TICK, &profile());
     let owed = ledger.accrued(&owner());
     assert!((owed.minerals - owed.energy).abs() < 1e-9);
@@ -239,7 +243,7 @@ fn raid_splits_haul_evenly_across_hauled_resources() {
 fn raid_is_deterministic_for_same_seed_tick_route() {
     let mut s = state(
         vec![minerals_route()],
-        ResourceBundle::ZERO,
+        ResourceBundle::new(0.0, 1000.0, 0.0, 0.0, 0.0),
         ResourceBundle::ZERO,
     );
     let a = run(&mut s.clone(), raid(), TICK, &profile());
@@ -254,7 +258,7 @@ fn raid_is_deterministic_for_same_seed_tick_route() {
 fn raid_haul_varies_with_tick() {
     let mut s = state(
         vec![minerals_route()],
-        ResourceBundle::ZERO,
+        ResourceBundle::new(0.0, 1000.0, 0.0, 0.0, 0.0),
         ResourceBundle::ZERO,
     );
     let l1 = run(&mut s.clone(), raid(), 7, &profile());

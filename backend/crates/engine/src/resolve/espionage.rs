@@ -18,7 +18,8 @@ use super::ledger::SpendLedger;
 /// still counts towards an operation's position in the slice, which keys its
 /// rolls).
 ///
-/// Each operation escrows its configured cost win or lose, then draws two
+/// Each operation escrows its configured cost win or lose — an operation the
+/// actor can no longer pay for this tick does not run at all — then draws two
 /// rolls from one generator seeded by
 /// `(gameSeed, tick, actor, target, operation, position)`: success first,
 /// detection second. The target's counter-intelligence tech lowers the success
@@ -27,11 +28,13 @@ use super::ledger::SpendLedger;
 /// * `SCOUT` — the target is revealed to the actor;
 /// * `STEAL_INTEL` — the actor gains the first (by id) tech the target has
 ///   unlocked and the actor has not; if there is none, the configured fraction
-///   of the target's stockpile moves to the actor directly;
+///   of the target's stockpile moves to the actor through the ledger (capped
+///   at what the target has not already committed this tick);
 /// * `SABOTAGE` — the first active building (system-id order, then planet and
 ///   building list order) on the target's systems goes `IDLE`;
 /// * `INCITE_UNREST` — the target's first system (id order) loses population
-///   and loyalty.
+///   (taken from its planets in list order, so the system total and its
+///   planets stay in step) and loyalty.
 ///
 /// On detection the actor loses the configured reputation, whether or not the
 /// operation succeeded.
@@ -88,8 +91,18 @@ fn resolve_one(
     }
     let esp = &profile.espionage;
     let key = operation.config_key();
-    if let Some(cost) = esp.cost.get(key) {
-        ledger.escrow(actor, *cost);
+    if let Some(cost) = esp.cost.get(key)
+        && !jmath::is_zero_bundle(*cost)
+        && !ledger.try_escrow(
+            actor,
+            state
+                .factions
+                .get(actor)
+                .map_or(crate::state::ResourceBundle::ZERO, |f| f.stockpiles),
+            *cost,
+        )
+    {
+        return;
     }
 
     let counter_intel = target_has_counter_intel(target, esp);
@@ -119,7 +132,9 @@ fn resolve_one(
     if success_roll < success_odds {
         match operation {
             EspionageOperation::Scout => apply_scout(state, actor, target_id),
-            EspionageOperation::StealIntel => apply_steal_intel(state, actor, target_id, esp),
+            EspionageOperation::StealIntel => {
+                apply_steal_intel(state, actor, target_id, esp, ledger);
+            }
             EspionageOperation::Sabotage => apply_sabotage(state, target_id),
             EspionageOperation::InciteUnrest => apply_incite_unrest(state, target_id, esp),
         }
@@ -142,6 +157,7 @@ fn apply_steal_intel(
     actor: &FactionId,
     target_id: &FactionId,
     esp: &Espionage,
+    ledger: &mut SpendLedger,
 ) {
     let (Some(actor_faction), Some(target)) =
         (state.factions.get(actor), state.factions.get(target_id))
@@ -161,15 +177,13 @@ fn apply_steal_intel(
     if fraction <= 0.0 {
         return;
     }
-    let loot = target.stockpiles.scale(fraction);
-    let target_after = target.stockpiles.minus(loot);
-    let actor_after = actor_faction.stockpiles.plus(loot);
-    if let Some(target) = state.factions.get_mut(target_id) {
-        target.stockpiles = target_after;
-    }
-    if let Some(actor_faction) = state.factions.get_mut(actor) {
-        actor_faction.stockpiles = actor_after;
-    }
+    // Through the ledger like every other movement: the loot is a share of
+    // what the target still has uncommitted, so the same resources cannot be
+    // both stolen and spent (or stolen twice) in one tick.
+    let loot = ledger
+        .available(target_id, target.stockpiles)
+        .scale(fraction);
+    ledger.transfer(target_id, target.stockpiles, actor, loot);
 }
 
 fn apply_sabotage(state: &mut GameState, target_id: &FactionId) {
@@ -199,10 +213,8 @@ fn apply_incite_unrest(state: &mut GameState, target_id: &FactionId, esp: &Espio
     else {
         return;
     };
-    let new_pop = system
-        .population
-        .wrapping_sub(esp.unrest_population_loss)
-        .max(0);
+    let loss = esp.unrest_population_loss.max(0);
+    let new_pop = system.population.saturating_sub(loss).max(0);
     let new_loyalty = jmath::max(0.0, system.loyalty - esp.unrest_loyalty_loss);
     #[allow(
         clippy::float_cmp,
@@ -210,6 +222,14 @@ fn apply_incite_unrest(state: &mut GameState, target_id: &FactionId, esp: &Espio
     )]
     let untouched = new_pop == system.population && new_loyalty == system.loyalty;
     if !untouched {
+        // The planets carry the population the economy reads: take the loss
+        // from them too, or the next population pass would simply restore it.
+        let mut remaining = system.population.saturating_sub(new_pop);
+        for planet in &mut system.planets {
+            let taken = remaining.min(planet.population.max(0));
+            planet.population -= taken;
+            remaining -= taken;
+        }
         system.population = new_pop;
         system.loyalty = new_loyalty;
     }

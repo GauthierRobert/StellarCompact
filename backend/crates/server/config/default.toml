@@ -29,6 +29,9 @@ issuer = "stellar-compact-dev"
 ttl = "12h"
 # Enables POST /api/auth/login (username only, no password) and the X-Owner-Token stand-in.
 dev_login = false
+# Mutating endpoints (create/start/pause/resume a match, attach/patch a Sovereign, prebake)
+# require an authenticated principal. Set to false only for local development.
+require_login_for_writes = true
 
 [database]
 # PostgreSQL URL; when absent the in-memory store is used.
@@ -49,6 +52,16 @@ base_url = "http://localhost:11434"
 request_timeout = "20s"
 temperature = 0.7
 max_output_tokens = 1024
+# Tier of seats that do not name one: "SMALL" | "MEDIUM" | "LARGE"
+default_tier = "SMALL"
+connect_timeout = "5s"
+# Model calls in flight across all tiers and matches (a local Ollama serialises requests).
+max_concurrency = 4
+max_response_bytes = 1048576
+retry_backoff = "250ms"
+# Prompt budget in estimated tokens (0 disables it).
+prompt_max_tokens = 8192
+prompt_chars_per_token = 4
 
 [agent.models]
 small = "llama3.2"
@@ -58,8 +71,30 @@ large = "llama3.2"
 [demo]
 autostart = false
 faction_count = 4
-balance_profile = "default"
+balance_profile = "small-default"
 seed = 42
+# Tick cadence of the demo match (default: tick.interval).
+# tick_interval = "2s"
+
+[matches]
+# Matches ticking at once on this instance.
+max_running = 64
+# Matches one principal (or client address) may create per minute.
+create_per_minute = 30
+# Clamp of a match's tickIntervalMs.
+min_tick_interval = "50ms"
+max_tick_interval = "10m"
+# Idle, not-running matches are dropped from memory after this long (still in the store).
+idle_evict_after = "10m"
+# Capacity of the in-memory store (used when database.url is absent).
+memory_store_max_games = 512
+# A replay keyframe every N ticks (0 = none).
+keyframe_interval = 64
+commit_attempts = 5
+commit_backoff = "100ms"
+commit_backoff_max = "2s"
+replay_cache_frames = 512
+replay_concurrency = 2
 
 [tiles]
 cache_capacity = 4096

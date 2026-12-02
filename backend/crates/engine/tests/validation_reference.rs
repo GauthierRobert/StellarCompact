@@ -7,6 +7,22 @@
 //! `ValidatorReferenceDump.java` (see `regen_java_reference.sh`). States travel
 //! as JSON and are checked against the JVM's canonical hash after loading, so a
 //! case can only pass on a state identical to the one the JVM judged.
+//!
+//! # Rust-golden overrides
+//!
+//! The JVM file is never edited. Where a deliberate rule fix makes the Rust
+//! validator answer differently, the new verdict lives in
+//! `tests/fixtures/validator_reference.rust_golden.tsv`, keyed by the case's
+//! ordinal in the JVM file (`CASE <n> V` / `CASE <n> R <code> <treaty>
+//! <message>`), next to the profile hashes that changed (`PROFILE <key>
+//! <hash>`). A case with no override must still match the JVM exactly, and an
+//! override that merely repeats the JVM verdict is an error (stale).
+//!
+//! `BLESS=1 cargo test -p stellar-engine --test validation_reference` rewrites
+//! the override file from the current validator and prints, per (action type,
+//! JVM verdict, Rust verdict), how many cases moved — review that table: every
+//! row must be explained by a fix listed in
+//! `docs/game-design/11-rust-port-rule-fixes.md`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,6 +36,66 @@ use stellar_engine::validation::validator::{validate, validate_without_network};
 use stellar_engine::validation::{RejectionReason, ValidationResult};
 
 const REFERENCE: &str = include_str!("fixtures/validator_reference.tsv");
+
+/// The Rust-golden overrides of [`REFERENCE`] (see the module docs).
+const GOLDEN_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/validator_reference.rust_golden.tsv"
+);
+
+const GOLDEN_HEADER: &str = "\
+# Rust-golden overrides of validator_reference.tsv (which stays JVM-exact).
+# Regenerate with: BLESS=1 cargo test -p stellar-engine --test validation_reference
+# PROFILE <key> <canonical hash>          a profile whose hash changed since the JVM dump
+# CASE <ordinal> V | R <code> <treaty|-> <message json>   a verdict a rule fix changed
+";
+
+fn blessing() -> bool {
+    std::env::var_os("BLESS").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+fn verdict_fields(verdict: &Verdict) -> String {
+    match verdict {
+        None => "V".to_owned(),
+        Some((code, treaty, message)) => format!(
+            "R\t{code}\t{}\t{}",
+            treaty.as_deref().unwrap_or("-"),
+            serde_json::to_string(message).unwrap()
+        ),
+    }
+}
+
+/// The override file: changed profile hashes and changed verdicts by ordinal.
+#[derive(Default)]
+struct Golden {
+    profiles: BTreeMap<String, String>,
+    cases: BTreeMap<usize, Verdict>,
+}
+
+fn read_golden() -> Golden {
+    let mut golden = Golden::default();
+    let Ok(text) = std::fs::read_to_string(GOLDEN_PATH) else {
+        return golden;
+    };
+    for line in text
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        let fields: Vec<&str> = line.split('\t').collect();
+        match fields[..] {
+            ["PROFILE", key, hash] => {
+                golden.profiles.insert(key.to_owned(), hash.to_owned());
+            }
+            ["CASE", ordinal, ..] => {
+                golden
+                    .cases
+                    .insert(ordinal.parse().unwrap(), recorded_verdict(&fields[2..]));
+            }
+            _ => panic!("unrecognised golden line: {line}"),
+        }
+    }
+    golden
+}
 
 /// The recorded matrix size; a regenerated file must be reviewed, not just pass.
 const CASES: usize = 18_095;
@@ -129,6 +205,17 @@ fn every_recorded_verdict_is_reproduced() {
     let mut states: BTreeMap<&str, GameState> = BTreeMap::new();
     let mut actions: BTreeMap<&str, Action> = BTreeMap::new();
 
+    let bless = blessing();
+    let golden = if bless {
+        Golden::default()
+    } else {
+        read_golden()
+    };
+    let mut blessed = Golden::default();
+    // (action type, JVM verdict code, Rust verdict code) -> cases moved.
+    let mut moved: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    let code_of = |v: &Verdict| v.as_ref().map_or("VALID".to_owned(), |(c, _, _)| c.clone());
+
     let mut cases = 0_usize;
     let mut mismatches: Vec<String> = Vec::new();
     // Coverage of the matrix itself: (action type, valid?) and reason codes.
@@ -141,11 +228,20 @@ fn every_recorded_verdict_is_reproduced() {
         match fields[..] {
             ["PROFILE", key, hash] => {
                 let built = profile(key);
-                assert_eq!(
-                    sha256_hex(&built),
-                    hash,
-                    "profile {key} differs from the JVM's"
-                );
+                let actual = sha256_hex(&built);
+                if bless {
+                    if actual != hash {
+                        blessed.profiles.insert(key.to_owned(), actual);
+                    }
+                } else if let Some(golden_hash) = golden.profiles.get(key) {
+                    assert_ne!(golden_hash, hash, "stale golden profile hash for {key}");
+                    assert_eq!(
+                        &actual, golden_hash,
+                        "profile {key} differs from the golden"
+                    );
+                } else {
+                    assert_eq!(actual, hash, "profile {key} differs from the JVM's");
+                }
                 profiles.insert(key, built);
             }
             ["NET", key, spec] => {
@@ -168,7 +264,14 @@ fn every_recorded_verdict_is_reproduced() {
             }
             ["CASE", state, actor, profile, net, action, ..] => {
                 cases += 1;
-                let expected = recorded_verdict(&fields[6..]);
+                let jvm = recorded_verdict(&fields[6..]);
+                let expected = match golden.cases.get(&cases) {
+                    Some(overridden) => {
+                        assert_ne!(overridden, &jvm, "stale golden override for case {cases}");
+                        overridden.clone()
+                    }
+                    None => jvm.clone(),
+                };
                 let (state_v, profile_v, action_v) =
                     (&states[state], &profiles[profile], &actions[action]);
                 let actor_id = FactionId::new(actor);
@@ -184,7 +287,17 @@ fn every_recorded_verdict_is_reproduced() {
                 if let Some((code, _, _)) = &actual {
                     reasons.insert(code.clone());
                 }
-                if actual != expected {
+                if actual != jvm {
+                    *moved
+                        .entry((
+                            action_v.type_name().to_owned(),
+                            code_of(&jvm),
+                            code_of(&actual),
+                        ))
+                        .or_default() += 1;
+                    blessed.cases.insert(cases, actual.clone());
+                }
+                if !bless && actual != expected {
                     mismatches.push(format!(
                         "{state}/{actor}/{profile}/{net}/{action} {}\n  jvm:  {expected:?}\n  rust: {actual:?}",
                         serde_json::to_string(action_v).unwrap()
@@ -195,9 +308,28 @@ fn every_recorded_verdict_is_reproduced() {
         }
     }
 
+    if bless {
+        let mut out = String::from(GOLDEN_HEADER);
+        for (key, hash) in &blessed.profiles {
+            out.push_str(&format!("PROFILE\t{key}\t{hash}\n"));
+        }
+        for (ordinal, verdict) in &blessed.cases {
+            out.push_str(&format!("CASE\t{ordinal}\t{}\n", verdict_fields(verdict)));
+        }
+        std::fs::write(GOLDEN_PATH, out).unwrap();
+        println!(
+            "blessed {GOLDEN_PATH}: {} of {cases} verdicts are Rust-golden, {} JVM-exact",
+            blessed.cases.len(),
+            cases - blessed.cases.len()
+        );
+        for ((action, from, to), n) in &moved {
+            println!("  {n:>5}  {action}: {from} -> {to}");
+        }
+    }
     assert!(
         mismatches.is_empty(),
-        "{} of {cases} cases differ from the JVM; first ones:\n{}",
+        "{} of {cases} cases differ from the reference (JVM + Rust-golden overrides); \
+         first ones:\n{}",
         mismatches.len(),
         mismatches
             .iter()
@@ -220,12 +352,7 @@ fn every_recorded_verdict_is_reproduced() {
         }
     }
     // ... and every reason the validator can produce.
-    let unused = [RejectionReason::NotAtPeace];
     for reason in RejectionReason::ALL {
-        assert_eq!(
-            reasons.contains(reason.name()),
-            !unused.contains(reason),
-            "coverage of {reason}"
-        );
+        assert!(reasons.contains(reason.name()), "coverage of {reason}");
     }
 }

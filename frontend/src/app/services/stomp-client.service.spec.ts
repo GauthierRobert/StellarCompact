@@ -713,6 +713,25 @@ describe('toWebSocketUrl', () => {
 // ---------------------------------------------------------------------------
 
 describe('mapResyncDtoToOverlayDelta', () => {
+  it('carries the catalog star id (string only) as the tile join key', () => {
+    const delta = mapResyncDtoToOverlayDelta({
+      gameId: 'g',
+      asOfTick: 5,
+      systems: [
+        { systemId: 'sys-1', starId: '18446744073709551615', owner: 'F1' },
+        { systemId: 'sys-2', starId: 12345, owner: null },
+        { systemId: 'sys-3', starId: 'not-a-number', owner: null },
+        { systemId: 'sys-4', owner: null },
+      ],
+    });
+    expect(delta.changedSystems.map((s) => s.starId)).toEqual([
+      '18446744073709551615',
+      undefined,
+      undefined,
+      undefined,
+    ]);
+  });
+
   it('maps a system with no fleets to activityLevel 0', () => {
     const delta = mapResyncDtoToOverlayDelta({
       gameId: 'g',

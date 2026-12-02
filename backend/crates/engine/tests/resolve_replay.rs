@@ -133,10 +133,12 @@ fn the_scenario_exercises_every_subsystem_via_its_events_and_final_state() {
         RouteStatus::Blockaded,
         "the beta route was blockaded"
     );
-    assert_ne!(
-        end.market_orders[&replay::sell_minerals()].status,
-        OrderStatus::Open,
-        "the resting SELL was matched (fully or partially), not left OPEN"
+    assert!(
+        end.market_orders
+            .get(&replay::sell_minerals())
+            .is_none_or(|o| o.status != OrderStatus::Open),
+        "the resting SELL was matched (fully or partially), not left OPEN; once \
+         filled it is dropped from the book"
     );
     let alpha_influence = end.factions[&replay::alpha()].stockpiles.influence;
     assert!(

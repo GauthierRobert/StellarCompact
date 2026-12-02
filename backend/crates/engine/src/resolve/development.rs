@@ -13,7 +13,9 @@ use super::ledger::SpendLedger;
 
 /// Queues a building: places it `UNDER_CONSTRUCTION` in the named free slot of a
 /// planet the actor owns and escrows its configured cost. A planet the actor
-/// does not own, an out-of-range slot or an occupied slot is a no-op.
+/// does not own, an out-of-range slot, an occupied slot, or a cost the actor
+/// can no longer cover this tick (it passed validation alone, but an earlier
+/// spend of the same tick used the resources) is a no-op.
 pub fn begin_build(
     state: &mut GameState,
     actor: &FactionId,
@@ -26,13 +28,19 @@ pub fn begin_build(
     let Some((system_id, planet_index)) = locate(state, planet) else {
         return;
     };
+    let stockpiles = state
+        .factions
+        .get(actor)
+        .map_or(ResourceBundle::ZERO, |f| f.stockpiles);
     let Some(system) = state.systems.get_mut(&system_id) else {
         return;
     };
     if !system.is_owned_by(actor) {
         return;
     }
-    let target = &mut system.planets[planet_index];
+    let Some(target) = system.planets.get_mut(planet_index) else {
+        return;
+    };
     if slot < 0
         || slot >= target.slots_total
         || target.buildings.iter().any(|b| b.slot_index == slot)
@@ -45,8 +53,8 @@ pub fn begin_build(
         .get(building_type.config_key())
         .copied()
         .unwrap_or(ResourceBundle::ZERO);
-    if !jmath::is_zero_bundle(cost) {
-        ledger.escrow(actor, cost);
+    if !jmath::is_zero_bundle(cost) && !ledger.try_escrow(actor, stockpiles, cost) {
+        return;
     }
     let queued = Building::new(slot, building_type, BuildingStatus::UnderConstruction, 0);
     // Every planet of the system carrying this id is replaced by the updated one.
@@ -61,8 +69,8 @@ pub fn begin_build(
 
 /// Starts a research project: marks a locked (or never-seen) tech
 /// `RESEARCHING` and escrows its Tech cost. Unknown nodes, nodes already in
-/// progress or unlocked, and nodes whose prerequisites are not all unlocked are
-/// no-ops.
+/// progress or unlocked, nodes whose prerequisites are not all unlocked, and a
+/// cost the actor can no longer cover this tick are no-ops.
 pub fn begin_research(
     state: &mut GameState,
     actor: &FactionId,
@@ -86,8 +94,17 @@ pub fn begin_research(
     if !prerequisites_met(faction, tech_id, profile) {
         return;
     }
-    if tech_cost > 0.0 {
-        ledger.escrow(actor, ResourceBundle::new(0.0, 0.0, 0.0, tech_cost, 0.0));
+    if !tech_cost.is_finite() || tech_cost < 0.0 {
+        return;
+    }
+    if tech_cost > 0.0
+        && !ledger.try_escrow(
+            actor,
+            faction.stockpiles,
+            ResourceBundle::new(0.0, 0.0, 0.0, tech_cost, 0.0),
+        )
+    {
+        return;
     }
     faction.tech_progress.insert(
         tech_id.clone(),

@@ -26,6 +26,9 @@ pub const DEV_JWT_SECRET: &str = "dev-only-insecure-stellar-compact-jwt-secret-c
 /// Minimum HS256 key length (bytes) accepted outside dev mode.
 pub const MIN_JWT_SECRET_BYTES: usize = 32;
 
+/// Largest seed magnitude that survives a JSON number (2^53 − 1).
+pub const MAX_SAFE_SEED: u64 = (1 << 53) - 1;
+
 /// Environment variable naming an explicit TOML config file.
 pub const CONFIG_PATH_ENV: &str = "STELLAR_CONFIG";
 
@@ -91,6 +94,8 @@ pub struct Settings {
     pub log: LogSettings,
     /// STOMP-over-WebSocket limits.
     pub stomp: StompSettings,
+    /// Match service limits (running cap, creation rate, tick-interval bounds, retries).
+    pub matches: MatchSettings,
 }
 
 /// `server.*`
@@ -139,6 +144,11 @@ pub struct AuthSettings {
     pub ttl: Duration,
     /// Enables the username-only dev login and the `X-Owner-Token` stand-in.
     pub dev_login: bool,
+    /// When `true` (the default) every mutating endpoint — create/start/pause/resume a match,
+    /// attach/patch a Sovereign configuration, prebake — requires an authenticated principal
+    /// (`401` otherwise). A development profile may set it to `false` to allow anonymous
+    /// match creation and lifecycle control; seat ownership always needs a principal.
+    pub require_login_for_writes: bool,
 }
 
 impl Default for AuthSettings {
@@ -148,6 +158,7 @@ impl Default for AuthSettings {
             issuer: "stellar-compact-dev".to_owned(),
             ttl: Duration::from_secs(12 * 60 * 60),
             dev_login: false,
+            require_login_for_writes: true,
         }
     }
 }
@@ -264,6 +275,22 @@ pub struct AgentSettings {
     pub temperature: f64,
     /// Output token cap.
     pub max_output_tokens: u32,
+    /// Tier used by seats that do not name one: `SMALL`, `MEDIUM` or `LARGE`.
+    pub default_tier: String,
+    /// TCP/TLS connect timeout of the provider client.
+    #[serde(with = "humantime_serde")]
+    pub connect_timeout: Duration,
+    /// Maximum model calls in flight across all tiers and matches.
+    pub max_concurrency: usize,
+    /// Upper bound on one provider response body, in bytes.
+    pub max_response_bytes: usize,
+    /// Base delay before the transport's single retry.
+    #[serde(with = "humantime_serde")]
+    pub retry_backoff: Duration,
+    /// Prompt budget in (estimated) tokens; `0` disables the budget.
+    pub prompt_max_tokens: u32,
+    /// Characters per token assumed by the prompt-size estimate.
+    pub prompt_chars_per_token: u32,
 }
 
 impl Default for AgentSettings {
@@ -276,6 +303,114 @@ impl Default for AgentSettings {
             request_timeout: Duration::from_secs(20),
             temperature: 0.7,
             max_output_tokens: 1024,
+            default_tier: "SMALL".to_owned(),
+            connect_timeout: Duration::from_secs(5),
+            max_concurrency: 4,
+            max_response_bytes: 1024 * 1024,
+            retry_backoff: Duration::from_millis(250),
+            prompt_max_tokens: 8192,
+            prompt_chars_per_token: 4,
+        }
+    }
+}
+
+impl AgentSettings {
+    /// The agent runtime's configuration. Pure mapping: provider, endpoint and model names
+    /// stay configuration, never code.
+    ///
+    /// # Errors
+    /// [`ConfigError::Invalid`] when the tier name does not parse.
+    pub fn agent_config(&self) -> Result<stellar_agent::chat::AgentConfig, ConfigError> {
+        use stellar_agent::{
+            chat::{AgentConfig, ApiKey, ProviderKind, TierModels},
+            prompt::PromptBudget,
+        };
+        let default_tier = self.default_tier.parse().map_err(|_| {
+            ConfigError::Invalid("agent.default_tier must be SMALL, MEDIUM or LARGE".to_owned())
+        })?;
+        Ok(AgentConfig {
+            provider: match self.provider {
+                AgentProvider::Ollama => ProviderKind::Ollama,
+                AgentProvider::Openai => ProviderKind::OpenAiCompat,
+            },
+            base_url: self.base_url.clone(),
+            api_key: self
+                .api_key
+                .as_ref()
+                .map(|key| ApiKey::new(key.expose()))
+                .filter(|key| !key.is_empty()),
+            models: TierModels {
+                small: self.models.small.clone(),
+                medium: self.models.medium.clone(),
+                large: self.models.large.clone(),
+            },
+            default_tier,
+            request_timeout: self.request_timeout,
+            connect_timeout: self.connect_timeout,
+            temperature: self.temperature,
+            max_output_tokens: self.max_output_tokens,
+            max_concurrency: self.max_concurrency,
+            max_response_bytes: self.max_response_bytes,
+            retry_backoff: self.retry_backoff,
+            prompt: PromptBudget {
+                max_tokens: self.prompt_max_tokens,
+                chars_per_token: self.prompt_chars_per_token,
+            },
+        })
+    }
+}
+
+/// `matches.*` — bounds of the match service.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MatchSettings {
+    /// Maximum matches ticking at once on this instance (start/resume beyond it → `429`).
+    pub max_running: usize,
+    /// Matches one principal (or one client address, when anonymous) may create per minute.
+    pub create_per_minute: u32,
+    /// Lower clamp of a match's `tickIntervalMs`.
+    #[serde(with = "humantime_serde")]
+    pub min_tick_interval: Duration,
+    /// Upper clamp of a match's `tickIntervalMs`.
+    #[serde(with = "humantime_serde")]
+    pub max_tick_interval: Duration,
+    /// A match without a running loop is dropped from memory after this long without a
+    /// read (it stays readable through the store).
+    #[serde(with = "humantime_serde")]
+    pub idle_evict_after: Duration,
+    /// Matches the in-memory store keeps (oldest finished ones are dropped first).
+    pub memory_store_max_games: usize,
+    /// A `KEYFRAME` snapshot is kept every this many ticks (`0` = never) so replay can seek.
+    pub keyframe_interval: u32,
+    /// Attempts for one tick commit that keeps failing transiently, before the match pauses.
+    pub commit_attempts: u32,
+    /// First back-off between commit attempts (doubles each time).
+    #[serde(with = "humantime_serde")]
+    pub commit_backoff: Duration,
+    /// Cap of the commit back-off.
+    #[serde(with = "humantime_serde")]
+    pub commit_backoff_max: Duration,
+    /// Replay frames cached across matches.
+    pub replay_cache_frames: usize,
+    /// Replay folds allowed to run at once.
+    pub replay_concurrency: usize,
+}
+
+impl Default for MatchSettings {
+    fn default() -> Self {
+        Self {
+            max_running: 64,
+            create_per_minute: 30,
+            min_tick_interval: Duration::from_millis(50),
+            max_tick_interval: Duration::from_secs(600),
+            idle_evict_after: Duration::from_secs(600),
+            memory_store_max_games: 512,
+            keyframe_interval: 64,
+            commit_attempts: 5,
+            commit_backoff: Duration::from_millis(100),
+            commit_backoff_max: Duration::from_secs(2),
+            replay_cache_frames: 512,
+            replay_concurrency: 2,
         }
     }
 }
@@ -290,8 +425,11 @@ pub struct DemoSettings {
     pub faction_count: u32,
     /// Balance profile name.
     pub balance_profile: String,
-    /// Game seed.
+    /// Game seed (at most 2^53 − 1 so it survives JSON).
     pub seed: u64,
+    /// Tick cadence of the demo match; absent ⇒ `tick.interval`.
+    #[serde(default, with = "humantime_serde::option")]
+    pub tick_interval: Option<Duration>,
 }
 
 impl Default for DemoSettings {
@@ -299,8 +437,9 @@ impl Default for DemoSettings {
         Self {
             autostart: false,
             faction_count: 4,
-            balance_profile: "default".to_owned(),
+            balance_profile: "small-default".to_owned(),
             seed: 42,
+            tick_interval: None,
         }
     }
 }
@@ -532,6 +671,47 @@ impl Settings {
         }
         if self.demo.autostart && self.demo.faction_count < 2 {
             return invalid("demo.faction_count must be at least 2 when demo.autostart is on");
+        }
+        if self.demo.seed > MAX_SAFE_SEED {
+            return invalid("demo.seed must be at most 2^53 - 1");
+        }
+        if self
+            .agent
+            .default_tier
+            .parse::<stellar_agent::chat::ModelTier>()
+            .is_err()
+        {
+            return invalid("agent.default_tier must be SMALL, MEDIUM or LARGE");
+        }
+        if self.agent.max_concurrency == 0
+            || self.agent.max_response_bytes == 0
+            || self.agent.max_output_tokens == 0
+            || self.agent.request_timeout.is_zero()
+            || self.agent.connect_timeout.is_zero()
+        {
+            return invalid(
+                "agent.max_concurrency, max_response_bytes, max_output_tokens, request_timeout \
+                 and connect_timeout must all be greater than zero",
+            );
+        }
+        let m = &self.matches;
+        if m.max_running == 0
+            || m.create_per_minute == 0
+            || m.memory_store_max_games == 0
+            || m.commit_attempts == 0
+            || m.replay_cache_frames == 0
+            || m.replay_concurrency == 0
+        {
+            return invalid(
+                "matches.max_running, create_per_minute, memory_store_max_games, \
+                 commit_attempts, replay_cache_frames and replay_concurrency must be at least 1",
+            );
+        }
+        if m.min_tick_interval.is_zero() || m.min_tick_interval > m.max_tick_interval {
+            return invalid(
+                "matches.min_tick_interval must be greater than zero and at most \
+                 matches.max_tick_interval",
+            );
         }
         if self.tiles.cache_capacity == 0 {
             return invalid("tiles.cache_capacity must be at least 1");

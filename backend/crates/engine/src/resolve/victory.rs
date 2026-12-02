@@ -44,27 +44,75 @@ impl VictoryEvaluation {
     }
 }
 
+/// The final pass of a tick, over the fully resolved snapshot, for a caller
+/// that does not know who was already eliminated: emits
+/// [`PublicEvent::FactionEliminated`] for *every* eliminated faction.
+///
+/// The resolver does not use this form — it would repeat the event on every
+/// tick a faction stays eliminated. It calls [`evaluate_since`] with the set
+/// eliminated when the tick began, so the event marks the tick of elimination
+/// and nothing else. Victory evaluation is identical in both.
+pub fn evaluate(state: &mut GameState, profile: &BalanceProfile, events: &mut Vec<PublicEvent>) {
+    evaluate_since(state, profile, events, &BTreeSet::new());
+}
+
+/// The factions [`is_eliminated`] holds for, in id order (empty when
+/// `victory.eliminationEnabled` is off). The resolver takes this at the start
+/// of a tick and hands it to [`evaluate_since`] at the end.
+#[must_use]
+pub fn eliminated(state: &GameState, profile: &BalanceProfile) -> BTreeSet<FactionId> {
+    if !profile.victory.elimination_enabled {
+        return BTreeSet::new();
+    }
+    state
+        .factions
+        .keys()
+        .filter(|fid| is_eliminated(state, fid))
+        .cloned()
+        .collect()
+}
+
 /// The final pass of a tick, over the fully resolved snapshot.
 ///
 /// * With `victory.eliminationEnabled`, emits
 ///   [`PublicEvent::FactionEliminated`] for every faction (id order) that holds
-///   no system and is not a protected vassal — every tick it remains so.
+///   no system, is not a protected vassal, and is not in
+///   `already_eliminated` — i.e. exactly once, on the tick it is eliminated.
+///   Its fleets are disbanded on that tick: with no system and no fleet it can
+///   never hold a system again, so elimination is terminal and the event is
+///   emitted once per faction per match. (A faction that begins a match with
+///   fleets but no system is in `already_eliminated` from the first tick and is
+///   left alone: only the transition disbands.)
 /// * With `victory.conditionEnabled` and a `RUNNING` match, evaluates the
 ///   active victory condition, then the hard tick limit (leader by score). If
 ///   there are winners, emits one [`PublicEvent::VictoryAchieved`] each and
-///   moves the match to `CONCLUDED`.
-pub fn evaluate(state: &mut GameState, profile: &BalanceProfile, events: &mut Vec<PublicEvent>) {
+///   moves the match to `CONCLUDED` — so the event, too, is emitted once: a
+///   concluded match is never evaluated again.
+///
+/// An eliminated faction cannot win on points: the economic target and the
+/// hard-limit leader are taken among the factions still in the game (when
+/// elimination is enabled and at least one survives).
+pub fn evaluate_since(
+    state: &mut GameState,
+    profile: &BalanceProfile,
+    events: &mut Vec<PublicEvent>,
+    already_eliminated: &BTreeSet<FactionId>,
+) {
     let cfg = &profile.victory;
     let tick = state.tick;
 
     if cfg.elimination_enabled {
-        for fid in state.factions.keys() {
-            if is_eliminated(state, fid) {
-                events.push(PublicEvent::FactionEliminated {
-                    faction: fid.clone(),
-                    tick,
-                });
-            }
+        let newly_out: Vec<FactionId> = state
+            .factions
+            .keys()
+            .filter(|fid| is_eliminated(state, fid) && !already_eliminated.contains(*fid))
+            .cloned()
+            .collect();
+        for faction in newly_out {
+            // Elimination is terminal: the faction's fleets go with it, so it
+            // has nothing left to colonise or conquer its way back in with.
+            state.fleets.retain(|_, fleet| fleet.owner != faction);
+            events.push(PublicEvent::FactionEliminated { faction, tick });
         }
     }
 
@@ -126,11 +174,32 @@ fn hard_timeout(state: &GameState, profile: &BalanceProfile, cfg: &Victory) -> V
     if limit <= 0 || state.tick < i64::from(limit) {
         return Vec::new();
     }
+    let out = out_of_the_game(state, cfg);
     scoring::rank(state, profile)
         .into_iter()
-        .next()
+        .find(|ranked| !out.contains(&ranked.faction))
         .map(|leader| vec![leader.faction])
         .unwrap_or_default()
+}
+
+/// The factions that cannot win on points: the eliminated ones, when
+/// elimination is enabled — unless that is everyone (then nobody is excluded
+/// and the plain leader stands).
+fn out_of_the_game(state: &GameState, cfg: &Victory) -> BTreeSet<FactionId> {
+    if !cfg.elimination_enabled {
+        return BTreeSet::new();
+    }
+    let out: BTreeSet<FactionId> = state
+        .factions
+        .keys()
+        .filter(|fid| is_eliminated(state, fid))
+        .cloned()
+        .collect();
+    if out.len() == state.factions.len() {
+        BTreeSet::new()
+    } else {
+        out
+    }
 }
 
 fn group_systems(state: &GameState, group: &[FactionId]) -> f64 {
@@ -158,9 +227,11 @@ fn economic(state: &GameState, cfg: &Victory) -> Vec<FactionId> {
     if target <= 0.0 {
         return Vec::new();
     }
+    let out = out_of_the_game(state, cfg);
     state
         .factions
         .iter()
+        .filter(|(fid, _)| !out.contains(*fid))
         .find(|(_, f)| f.stockpiles.influence >= target)
         .map(|(fid, _)| vec![fid.clone()])
         .unwrap_or_default()

@@ -1,16 +1,17 @@
 //! Rules of the actions addressed to another faction: messages, trades,
 //! treaties and tribute.
 
-use crate::state::{FactionId, MarketOrderId, ResourceBundle, TreatyId, TreatyStatus};
+use std::collections::BTreeMap;
 
-use super::{Ctx, MESSAGE_TEXT_CAP, TreatyVerb, counterparty, describe, is_empty_bundle, reject};
+use crate::state::{
+    FactionId, MarketOrderId, ResourceBundle, Treaty, TreatyId, TreatyStatus, TreatyType,
+};
+
+use super::{
+    Ctx, MESSAGE_TEXT_CAP, TREATY_TERMS_CAP, TreatyVerb, amount_problem, counterparty, describe,
+    exceeds_utf16_len, is_empty_bundle, reject,
+};
 use crate::validation::{RejectionReason, ValidationResult};
-
-/// True iff `text` is longer than `cap` UTF-16 code units.
-fn exceeds_utf16_len(text: &str, cap: usize) -> bool {
-    // A string of n bytes has at most n UTF-16 units: skip the count when short.
-    text.len() > cap && text.encode_utf16().count() > cap
-}
 
 pub(super) fn send_message(ctx: &Ctx<'_>, to: &FactionId, text: &str) -> ValidationResult {
     if let Err(rejected) = counterparty(
@@ -35,6 +36,7 @@ pub(super) fn propose_trade(
     to: &FactionId,
     give: ResourceBundle,
     receive: ResourceBundle,
+    expires_in: Option<i32>,
 ) -> ValidationResult {
     if let Err(rejected) = counterparty(
         ctx,
@@ -43,6 +45,17 @@ pub(super) fn propose_trade(
         "trade counterparty",
     ) {
         return rejected;
+    }
+    if let Some(rejected) = amount_problem(give, "The resources a trade gives")
+        .or_else(|| amount_problem(receive, "The resources a trade requests"))
+    {
+        return rejected;
+    }
+    if expires_in.is_some_and(|ticks| ticks <= 0) {
+        return reject(
+            RejectionReason::Malformed,
+            "A trade offer's expiresIn must be at least 1 tick.".to_owned(),
+        );
     }
     if is_empty_bundle(give) && is_empty_bundle(receive) {
         return reject(
@@ -63,8 +76,8 @@ pub(super) fn propose_trade(
 }
 
 /// Accept/Decline of a directed offer: it must exist, be addressed to the actor
-/// (an open book order has no addressee and is nobody's to answer) and not be
-/// expired.
+/// (an open book order has no addressee and is nobody's to answer), still be
+/// open (not filled or cancelled) and not be expired.
 pub(super) fn directed_offer(
     ctx: &Ctx<'_>,
     offer_id: &MarketOrderId,
@@ -82,20 +95,42 @@ pub(super) fn directed_offer(
             format!("Trade offer {offer_id} is not addressed to you to {verb}."),
         );
     }
+    if let Some(closed) = closed_offer(ctx, offer_id, offer) {
+        return closed;
+    }
+    ValidationResult::Valid
+}
+
+/// The rejection for an offer that can no longer be answered or withdrawn: its
+/// status is terminal (`FILLED`, `CANCELLED`) or its expiry tick has passed.
+fn closed_offer(
+    ctx: &Ctx<'_>,
+    offer_id: &MarketOrderId,
+    offer: &crate::state::MarketOrder,
+) -> Option<ValidationResult> {
+    if !offer.is_live() {
+        return Some(reject(
+            RejectionReason::OfferExpired,
+            format!(
+                "Trade offer {offer_id} is no longer open (it is {}).",
+                offer.status
+            ),
+        ));
+    }
     if offer.is_expired(ctx.state.tick) {
-        return reject(
+        return Some(reject(
             RejectionReason::OfferExpired,
             format!(
                 "Trade offer {offer_id} expired at tick {} (now tick {}).",
                 offer.expires_tick, ctx.state.tick
             ),
-        );
+        ));
     }
-    ValidationResult::Valid
+    None
 }
 
-/// Withdraw of the actor's own offer or order. No expiry gate: tidying up an
-/// expired offer is allowed.
+/// Withdraw of the actor's own offer or order: it must still be open. A filled,
+/// cancelled or expired offer is already closed and cannot be withdrawn again.
 pub(super) fn withdraw_offer(ctx: &Ctx<'_>, offer_id: &MarketOrderId) -> ValidationResult {
     let Some(offer) = ctx.state.market_orders.get(offer_id) else {
         return reject(
@@ -109,28 +144,95 @@ pub(super) fn withdraw_offer(ctx: &Ctx<'_>, offer_id: &MarketOrderId) -> Validat
             format!("Trade offer {offer_id} was not proposed by you."),
         );
     }
+    if let Some(closed) = closed_offer(ctx, offer_id, offer) {
+        return closed;
+    }
     ValidationResult::Valid
 }
 
-pub(super) fn propose_treaty(ctx: &Ctx<'_>, to: &FactionId) -> ValidationResult {
-    match counterparty(
+/// The first treaty (in id order) of `treaty_type` between exactly `a` and `b`
+/// whose status is one of `statuses`.
+fn treaty_between<'a>(
+    ctx: &'a Ctx<'_>,
+    treaty_type: TreatyType,
+    a: &FactionId,
+    b: &FactionId,
+    statuses: &[TreatyStatus],
+) -> Option<&'a Treaty> {
+    ctx.state.treaties.values().find(|t| {
+        t.treaty_type == treaty_type
+            && statuses.contains(&t.status)
+            && t.parties.len() == 2
+            && t.parties.contains(a)
+            && t.parties.contains(b)
+    })
+}
+
+pub(super) fn propose_treaty(
+    ctx: &Ctx<'_>,
+    to: &FactionId,
+    treaty_type: TreatyType,
+    terms: &BTreeMap<String, String>,
+    duration: Option<i32>,
+) -> ValidationResult {
+    if let Err(rejected) = counterparty(
         ctx,
         to,
         "Cannot propose a treaty to yourself.",
         "treaty counterparty",
     ) {
-        Ok(()) => ValidationResult::Valid,
-        Err(rejected) => rejected,
+        return rejected;
     }
+    if duration.is_some_and(|ticks| ticks <= 0) {
+        return reject(
+            RejectionReason::Malformed,
+            "A treaty's duration must be at least 1 tick.".to_owned(),
+        );
+    }
+    let terms_units: usize = terms
+        .iter()
+        .map(|(k, v)| k.encode_utf16().count() + v.encode_utf16().count())
+        .sum();
+    if terms.len() > TREATY_TERMS_CAP || terms_units > MESSAGE_TEXT_CAP {
+        return reject(
+            RejectionReason::Malformed,
+            format!(
+                "Treaty terms are too large (at most {TREATY_TERMS_CAP} entries and \
+                 {MESSAGE_TEXT_CAP} characters in total)."
+            ),
+        );
+    }
+    // One treaty of a type per pair: a second would stack its per-treaty
+    // benefits (influence, centrality) without limit, and a second pending
+    // proposal is just noise in the ledger.
+    if let Some(existing) = treaty_between(
+        ctx,
+        treaty_type,
+        ctx.actor,
+        to,
+        &[TreatyStatus::Active, TreatyStatus::Proposed],
+    ) {
+        return reject(
+            RejectionReason::Malformed,
+            format!(
+                "A {treaty_type} treaty with {to} already exists ({}, {}).",
+                existing.id, existing.status
+            ),
+        );
+    }
+    ValidationResult::Valid
 }
 
 /// Accept/Decline/Break of a treaty by id: it must exist, the actor must be a
-/// party, and it must be in the status the verb needs.
+/// party, and it must be in the status the verb needs. Only the *addressee* of
+/// a proposal may accept it — the proposer (the first party) cannot sign for
+/// the other side.
 pub(super) fn treaty_reference(
     ctx: &Ctx<'_>,
     treaty_id: &TreatyId,
     verb: TreatyVerb,
 ) -> ValidationResult {
+    let accepting = matches!(verb, TreatyVerb::Accept);
     let (verb, required) = match verb {
         TreatyVerb::Accept => ("accept", TreatyStatus::Proposed),
         TreatyVerb::Decline => ("decline", TreatyStatus::Proposed),
@@ -157,6 +259,33 @@ pub(super) fn treaty_reference(
             ),
         );
     }
+    if accepting {
+        if treaty.parties.first() == Some(ctx.actor) {
+            return reject(
+                RejectionReason::NotOwned,
+                format!(
+                    "You proposed treaty {treaty_id}; only the faction it was offered to can \
+                     accept it."
+                ),
+            );
+        }
+        if let Some(existing) = ctx.state.treaties.values().find(|t| {
+            t.id != treaty.id
+                && t.treaty_type == treaty.treaty_type
+                && t.status == TreatyStatus::Active
+                && t.parties.len() == treaty.parties.len()
+                && t.parties.iter().all(|p| treaty.parties.contains(p))
+        }) {
+            return reject(
+                RejectionReason::Malformed,
+                format!(
+                    "Cannot accept treaty {treaty_id}: an active {} treaty between the same \
+                     parties already exists ({}).",
+                    treaty.treaty_type, existing.id
+                ),
+            );
+        }
+    }
     ValidationResult::Valid
 }
 
@@ -171,6 +300,9 @@ pub(super) fn tribute(
         "Cannot pay tribute to yourself.",
         "tribute recipient",
     ) {
+        return rejected;
+    }
+    if let Some(rejected) = amount_problem(resources, "Tribute amounts") {
         return rejected;
     }
     if is_empty_bundle(resources) {
@@ -196,6 +328,7 @@ pub(super) fn demand_tribute(
     ctx: &Ctx<'_>,
     from: &FactionId,
     resources: ResourceBundle,
+    or_else: Option<&str>,
 ) -> ValidationResult {
     if let Err(rejected) = counterparty(
         ctx,
@@ -205,6 +338,15 @@ pub(super) fn demand_tribute(
     ) {
         return rejected;
     }
+    if let Some(rejected) = amount_problem(resources, "Demanded tribute amounts") {
+        return rejected;
+    }
+    if or_else.is_some_and(|text| exceeds_utf16_len(text, MESSAGE_TEXT_CAP)) {
+        return reject(
+            RejectionReason::Malformed,
+            format!("The orElse text exceeds the length cap of {MESSAGE_TEXT_CAP} characters."),
+        );
+    }
     if is_empty_bundle(resources) {
         return reject(
             RejectionReason::Malformed,
@@ -212,19 +354,4 @@ pub(super) fn demand_tribute(
         );
     }
     ValidationResult::Valid
-}
-
-#[cfg(test)]
-mod tests {
-    use super::exceeds_utf16_len;
-
-    #[test]
-    fn length_cap_counts_utf16_units() {
-        assert!(!exceeds_utf16_len(&"x".repeat(4), 4));
-        assert!(exceeds_utf16_len(&"x".repeat(5), 4));
-        // U+00E9 is two bytes but one unit; U+1F600 is four bytes and two units.
-        assert!(!exceeds_utf16_len(&"\u{e9}".repeat(4), 4));
-        assert!(!exceeds_utf16_len(&"\u{1F600}".repeat(2), 4));
-        assert!(exceeds_utf16_len(&"\u{1F600}".repeat(3), 4));
-    }
 }

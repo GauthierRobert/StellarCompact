@@ -134,14 +134,10 @@ fn run(
     seed: i64,
     tick: i64,
 ) -> GameState {
-    espionage::resolve(
-        &mut state,
-        &submit(op),
-        seed,
-        tick,
-        profile,
-        &mut SpendLedger::new(),
-    );
+    // The step only records costs and loot; settle them as the resolver would.
+    let mut ledger = SpendLedger::new();
+    espionage::resolve(&mut state, &submit(op), seed, tick, profile, &mut ledger);
+    ledger.settle_into(&mut state);
     state
 }
 
@@ -202,9 +198,11 @@ fn steal_intel_falls_back_to_resources_when_no_tech_to_steal() {
         ResourceBundle::new(0.0, 0.0, 0.0, 0.0, 100.0),
         BTreeMap::new(),
     );
-    let broke_spy = Faction::new(spy(), "Spy", 0.0, ResourceBundle::ZERO, BTreeMap::new());
+    // The spy holds exactly the operation's cost (15 Tech, 25 Influence).
+    let cost = profile.espionage.cost["stealIntel"];
+    let spy_with_cost = Faction::new(spy(), "Spy", 0.0, cost, BTreeMap::new());
     let next = run_one(
-        state_with(broke_spy, poor_mark),
+        state_with(spy_with_cost, poor_mark),
         &profile,
         EspionageOperation::StealIntel,
     );

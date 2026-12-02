@@ -8,7 +8,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::Instrument;
 
-use stellar_engine::action::Message;
+use stellar_engine::action::{Action, Message};
 use stellar_engine::resolve::{Resolver, SubmittedAction};
 use stellar_engine::state::{FactionId, GameState};
 
@@ -147,12 +147,35 @@ impl TickOrchestrator {
         drop(action_ctx);
 
         // --- The deterministic batch: seat order, then submission order.
+        // What a seat says in the action phase — free-text messages and validated
+        // `SendMessage` actions — is mail too: no round of this tick is left to
+        // read it, so it goes into the outbox for the next tick.
+        let limits = self.properties.inbox_limits;
         let mut batch = Vec::new();
         for seat in ordered {
             let decision = gathered
                 .decisions
                 .remove(seat.faction_id())
                 .unwrap_or_default();
+            let spoken: Vec<Message> = decision
+                .messages
+                .iter()
+                .cloned()
+                .chain(decision.valid_actions.iter().filter_map(|action| {
+                    if let Action::SendMessage { to, text } = action {
+                        Some(Message {
+                            to: to.clone(),
+                            text: text.clone(),
+                        })
+                    } else {
+                        None
+                    }
+                }))
+                .collect();
+            if !spoken.is_empty() {
+                outbox = outbox.route_within(seat.faction_id(), &spoken, tick, limits);
+                messages.extend(spoken);
+            }
             for (order, action) in (0u32..).zip(decision.valid_actions) {
                 batch.push(SubmittedAction::new(
                     seat.faction_id().clone(),

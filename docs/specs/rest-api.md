@@ -115,82 +115,142 @@ POST /api/galaxy/{gameSeed}/prebake?level=L&minX&minY&maxX&maxY     (authenticat
 Active-state overlay (separate, thin, dynamic — NOT baked into star tiles):
 ```
 GET /api/galaxy/{gameId}/overlay?bbox=minX,minY,maxX,maxY&sinceTick=N
-    → 200 { gameId, asOfTick, sinceTick, bbox,
-            systems[ {systemId, owner, tint, contested, fleets[], routes[ {toSystemId} ] } ],
+    → 200 { gameId, asOfTick, sinceTick, bbox{minX,minY,maxX,maxY},
+            systems[ {systemId, starId, x, y, owner, tint, contested, blockaded,
+                      fleets[], routes[ {toSystemId} ] } ],
             blockades[ {systemId} ] }
+    | 400 problem+json (bbox missing / malformed / non-finite) | 404 (unknown game)
 ```
-- `bbox` is required (`minX,minY,maxX,maxY` in galaxy units); the response contains only
-  active state whose system position falls inside the bbox.
-- `sinceTick` (optional, default 0) scopes the payload to systems whose state changed at a tick
-  `> sinceTick` — a thin diff, not a full snapshot. `asOfTick` is the latest tick reflected.
+- `{gameId}` is the match id (a UUID); anything else is `404`. `Cache-Control: no-store`.
+- `bbox` is required, in galaxy units, as `bbox=minX,minY,maxX,maxY` **or** as four separate
+  `minX`/`minY`/`maxX`/`maxY` parameters. Corners may come in either order (they are normalised);
+  a missing, short, non-numeric or non-finite bbox is `400`. The response contains only active
+  state whose system position falls inside the bbox (edges inclusive) and echoes the normalised
+  `bbox` as an object.
+- `asOfTick` is the overlay **revision**: the number of ticks committed so far (`0` for a match
+  that has not resolved a tick). It is the cursor a client stores.
+- `sinceTick` (optional, default `0`): `0` (or negative) ⇒ a **full snapshot** of every active
+  system in the bbox; `N > 0` ⇒ only systems whose public overlay record changed at a revision
+  `> N` — a thin diff. A system that **reverted** (lost its owner, its last fleet left) is part of
+  the diff with its now-empty record, so a client applying diffs always converges on the full
+  snapshot. After the match was reloaded from the store (restart, idle eviction) the change history
+  restarts conservatively: a diff may then contain unchanged systems, never fewer.
 - **Tile join.** Star tiles carry no active-system pointer (see *Galaxy tiles*). Each `systems[]`
-  entry therefore identifies its star by `starId` — the unsigned decimal string equal to the tile
-  star's `localId` — and the client joins overlay state onto tile stars by that id.
-- The overlay carries NO star/scenery data and is never routed over the websocket (E6-04 owns
-  the live push of this same thin shape). Heavy star tiles MUST NOT be designed to flow over WS.
+  entry identifies its star by `starId` — the unsigned decimal **string** equal to the tile star's
+  `localId` — and carries the star's world position `x`,`y`. The client joins overlay state onto
+  tile stars by `starId` (never by parsing it to a number).
+- Per system: `systemId` (`sys-<starId>`), `owner` (faction id or `null`), `tint` (the owner's
+  display colour `#RRGGBB`, `null` when unowned), `contested` (fleets at war with the owner or with
+  each other are present), `blockaded`, `fleets[]` (the ids of the factions with a fleet there —
+  presence only, never strength), `routes[]` (the far ends of this system's active trade routes).
+  `blockades[]` lists the blockaded systems of the bbox (the same fact as `blockaded`, kept for
+  clients of the first contract). Everything here is public common knowledge.
+- The overlay carries NO star/scenery data and is never routed over the websocket: the live topic
+  `/topic/games/{gameId}/overlay` only announces `{ asOfTick, changedSystems[] }` and the client
+  fetches this resource. Heavy star tiles MUST NOT be designed to flow over WS.
 
 ## Match lifecycle
 
 ```
 POST /api/games                      { seed?, size?, factionCount?, tickIntervalMs?, victoryCondition?, balanceProfile?, seats? } → 201 GameSummary { gameId, gameSeed, status:CREATED, tick, balanceProfile, factions[] }
+GET  /api/games[?status=&limit=]     → GameSummary[]  (newest first)
 GET  /api/games/{gameId}             → GameSummary
 POST /api/games/{gameId}/start       → GameSummary status:RUNNING
 POST /api/games/{gameId}/pause       → GameSummary status:PAUSED
 POST /api/games/{gameId}/resume      → GameSummary status:RUNNING
-GET  /api/games/{gameId}/state[?requester=factionId] → fog-applied snapshot per requester
-GET  /api/games/{gameId}/events?fromTick=&limit= → EventsPage (replay/spectate)
+GET  /api/games/{gameId}/state[?requester=factionId] → SpectatorView | (owner only) WorldView
+GET  /api/games/{gameId}/events?fromTick=&limit= → EventsPage { gameId, fromTick, events[ {tick, seq, type, parties[], systemId, techId?} ], nextFromTick }
 GET  /api/games/{gameId}/leaderboard → LeaderboardResponse { gameId, tick, entries[ {rank, factionId, score} ] }
+GET  /api/games/{gameId}/factions    → FactionRow[] { factionId, name, tint, seatType, status, score, rank, systems, configured }
+GET  /api/system/llm                 → { provider, reachable, defaultTier }   (informational)
 ```
 
-Implemented contract (E6-01):
-- **Create** (`POST /api/games`) seeds a small galaxy deterministically and returns `201` with the
-  `GameSummary`. Every field is optional: `seed` (omitted ⇒ service-derived, never wall-clock),
-  `factionCount` (default 2, clamped to `[2,8]`), `balanceProfile` (default `small-default`; an
-  unknown profile is `404`). The match starts in `CREATED`. `tickIntervalMs`/`size`/`victoryCondition`
-  are accepted but informational (the active victory condition and gameplay numbers live in the
-  balance profile, rule 6; tick pacing is orchestration timing, never an engine input — principle 1).
-- **Per-seat agent selection** (E11-04, 🔒 security-sensitive): the optional `seats` field is a
-  per-seat list of agent-type tokens from the **closed whitelist** `SCRIPTED` | `AGGRESSIVE` | `LLM`
-  (case-insensitive). It chooses which Sovereign sits each faction seat, in faction-id order
-  (`faction-1`, `faction-2`, …). Validation is the contract:
-  - **Whitelist only.** An unknown/blank token is rejected `400` (the body names the offending value
-    and the allowed set). Tokens are validated against the enum — a class name is **never** loaded
-    reflectively from request input (principle 5; no arbitrary instantiation).
-  - **Length.** When present, `seats.length` must equal the **clamped** `factionCount` (so each seat
-    maps unambiguously); otherwise `400`. An explicitly empty list `[]` is treated as "unspecified".
-  - **Default policy.** Omitted/empty ⇒ every seat is `SCRIPTED` (the existing all-scripted default;
-    the aggressive/LLM mix is opt-in).
-  - **`LLM` seats** are whitelisted but **not wired in this build** (the match API does not depend on
-    `agent-runtime`; no concrete LLM Sovereign adapter is on its classpath). An `LLM` seat is rejected
-    `400` ("LLM seats not available in this build") — never a silent fallback to a scripted bot.
-    Provider neutrality (Ollama default, principle 4) stays a config concern of `agent-runtime`, not
-    request input.
-- **Lifecycle transitions** are guarded by the engine `LifecycleTransitions` state machine (E1-15:
-  `CREATED→LOBBY→RUNNING→(PAUSED↔RUNNING)→CONCLUDED→ARCHIVED`). `start` drives `CREATED→LOBBY→RUNNING`
-  and kicks the tick loop; `pause` halts it (`RUNNING→PAUSED`); `resume` restarts it (`PAUSED→RUNNING`).
-  An **illegal transition is `409 Conflict`** (a 4xx) — e.g. resuming a non-paused match, starting a
-  paused/concluded match, pausing a non-running match. The orchestrator concludes the match itself
-  (`RUNNING→CONCLUDED`) when a victory condition fires.
-- **State read** (`GET …/state`) is fog-applied server-side. With `?requester=factionId` it returns
-  that faction's fog-filtered `WorldView` (own state full; everyone else fog-limited to ownership +
-  rough strength, default-deny) built by the authoritative `WorldViewBuilder` (E3-02). With no
-  `requester` it returns a strictly-public `SpectatorView` `{ gameId, tick, status, reputations[] }` —
-  no private faction state at all. An unknown match or a `requester` that is not a seat is `404`.
-- **Events** (`GET …/events`) page the append-only public event log (E1-16 `PublicEvent`):
-  `fromTick` is an inclusive lower bound (every returned event has `tick ≥ fromTick`), ordered by
-  `(tick, seq)`; `limit` caps the page (default 200, max 1000). `nextFromTick` is the forward cursor
-  (the tick after the last returned, or `-1` at the end of the log).
-- **Leaderboard** (`GET …/leaderboard`) is the engine's config-weighted `Scoring.rank` (E1-15) at the
-  last resolved snapshot: `entries[]` ranked rank-1-first (score desc, faction id asc on ties). Public
-  by construction (no hidden state leaks through the weighted roll-up).
-- All match-state reads carry `Cache-Control: no-store` (game state changes every tick). The live
-  push of ticks/events/overlay over the websocket is **E6-04** (this card is REST-only).
+Implemented contract (Rust server, `crates/server/src/matches`). Every response is
+`Cache-Control: no-store`; errors are RFC 9457 `application/problem+json`.
+
+- **Identity and authorisation of writes.** `gameId` is a UUID. With `auth.require_login_for_writes`
+  (default **true**) `POST /api/games` requires an authenticated principal (`401` otherwise) and
+  records it as the match creator. `start` / `pause` / `resume` are restricted to **the creator or
+  the owner of a seat** of that match: no principal ⇒ `401`, anyone else ⇒ `403`. (The Java service
+  left all four open.) With the setting off, a match created anonymously has no creator and may be
+  driven by anyone; a match created by a principal stays restricted. The demo match has no creator
+  and is driven only by the server. Reads are public.
+- **Create** (`POST /api/games`) seeds a small galaxy deterministically in
+  `(seed, factionCount, balanceProfile, size)` and returns `201` with the `GameSummary`. The body
+  is optional (absent/empty ⇒ all defaults) and limited to 16 KiB (`413` beyond). Fields: `seed`
+  (an **integer** within ±(2^53 − 1) so it survives JSON; out of range, fractional or non-numeric ⇒
+  `400`; omitted ⇒ drawn from the operating system's random source at the API edge, never
+  wall-clock), `factionCount` (default 2, **clamped** to `[2,8]`), `balanceProfile` (default
+  `small-default`; unknown ⇒ `404`), `size` (`SMALL`|`MEDIUM`|`LARGE`, default by profile; unknown ⇒
+  `400`), `tickIntervalMs` (wall-clock cadence of this match, clamped to
+  `matches.min_tick_interval..max_tick_interval`, default `tick.interval`; orchestration timing,
+  never an engine input), `victoryCondition` (informational: victory rules live in the balance
+  profile, rule 6). The match starts in `CREATED`, `tick` 0.
+  Creation is rate-limited per principal (per client address when anonymous):
+  `matches.create_per_minute`, `429` beyond.
+- **Per-seat agent selection** (🔒 security-sensitive): the optional `seats` field is a per-seat
+  list of tokens from the **closed whitelist** `SCRIPTED` | `AGGRESSIVE` | `LLM` (case-insensitive),
+  in faction-id order (`faction-1`, `faction-2`, …).
+  - **Whitelist only.** An unknown/blank token ⇒ `400`
+    `unknown seat type: X (allowed: [SCRIPTED, AGGRESSIVE, LLM])`. Tokens select an enum variant;
+    nothing is ever instantiated from request input.
+  - **Length.** When present, `seats.length` must equal the **clamped** `factionCount`, else `400`
+    `seats length (n) must equal the (clamped) factionCount (m)`. `[]` means "unspecified".
+  - **Default.** Omitted/empty ⇒ every seat is `SCRIPTED`.
+  - **`LLM` seats are available.** An `LLM` seat is played by a model through the provider-neutral
+    agent runtime (`agent.*` settings: provider, base URL, per-tier model names; Ollama by default —
+    never request input). Its persona, goals, hard constraints and model tier are the Sovereign
+    configuration attached to the seat (below); an `LLM` seat without one plays the default persona
+    at `agent.default_tier`. The model's answer is validated against the closed action schema;
+    invalid ⇒ one re-prompt with the reason ⇒ Hold. A provider that is slow, down or unreachable
+    never stalls the match: at the phase deadline the seat Holds for that tick.
+    `GET /api/system/llm` reports whether the configured provider endpoint accepts connections; it
+    is informational and independent of `/readyz`.
+- **List** (`GET /api/games`) returns summaries newest first. `status` filters by lifecycle status
+  (case-insensitive; unknown ⇒ `400`); `limit` is clamped to `1..=200` (default 50).
+- **`tick` in a summary** is the number of ticks resolved so far (the tick the match will resolve
+  next); once `CONCLUDED` it stays at the concluding tick.
+- **Lifecycle transitions** follow the engine state machine
+  (`CREATED→LOBBY→RUNNING→(PAUSED↔RUNNING)→CONCLUDED→ARCHIVED`). `start` drives
+  `CREATED→LOBBY→RUNNING` and starts the tick loop; `pause` stops it after the tick in flight
+  (`RUNNING→PAUSED`); `resume` restarts it from the stored state (`PAUSED→RUNNING`). An **illegal
+  transition is `409 Conflict`**. The match concludes itself (`RUNNING→CONCLUDED`) when a victory
+  condition fires. At most `matches.max_running` matches tick at once: a `start`/`resume` beyond it
+  is `429` and changes nothing.
+- **Durability.** Every tick is committed in one transaction (validated actions, messages, events,
+  state snapshot, status, bot memory) **before** anything of it is published or readable. A tick
+  that cannot be committed is discarded: the match is marked `PAUSED` and can be resumed once the
+  store is back. With `database.url` set, `RUNNING` matches are resumed at boot and continue
+  exactly as an uninterrupted run would (same per-tick state hashes); without it matches live in a
+  bounded in-memory store and are lost on restart.
+- **State read** (`GET …/state`). Without `requester`: the strictly public `SpectatorView`
+  `{ gameId, tick, status, reputations[ {factionId, reputation} ], factions[ {factionId, name, tint} ] }`
+  — no private faction state at all. With `?requester=factionId`: that faction's fog-filtered
+  `WorldView`, built by the authoritative `WorldViewBuilder`, **only for the verified owner of that
+  seat**: no authenticated principal ⇒ `401`; a principal that does not own the seat (including a
+  seat nobody owns) ⇒ `403`; a `requester` that is not a seat of the match ⇒ `404`.
+  🔒 The Java service returned any faction's private view to whoever named it in the query string;
+  that hole is closed.
+- **Events** (`GET …/events`) page the append-only public event log: `fromTick` is an inclusive
+  lower bound (negative ⇒ 0), events are ordered by `(tick, seq)` and each carries its `seq` (its
+  position within its tick). `limit` is **clamped** to `1..=1000` (default 200), never rejected.
+  A page ends on a tick boundary (a tick is never split; a single tick larger than the limit is
+  returned whole). `nextFromTick` is the forward cursor, or `-1` at the end of the log. `systemId`
+  is always present (`null` when the event has no system); `techId` only on `TechUnlocked`.
+- **Leaderboard** (`GET …/leaderboard`) is the engine's config-weighted ranking at the last
+  resolved state: `entries[]` rank-1-first (score desc, faction id asc on ties). Public by
+  construction.
+- **Factions** (`GET …/factions`) lists the seats in faction-id order: `factionId` (the seat id,
+  e.g. `faction-1`), `name`, `tint` (`#RRGGBB`, stable per seat), `seatType`
+  (`SCRIPTED`|`AGGRESSIVE`|`LLM`), `status` (`ACTIVE`|`ELIMINATED`), `score` and `rank` (as the
+  leaderboard), `systems` (owned system count) and `configured` (the seat has an owner). The owner's
+  identity and configuration are never listed.
 
 ## Replay / spectator-from-(seed, action-log)
 
 ```
 GET /api/games/{gameId}/replay           → ReplayManifest { gameId, gameSeed, profile, firstTick, lastTick, tickCount }
-GET /api/games/{gameId}/replay/{tick}     → ReplayFrame    { gameId, tick, status, events[], leaderboard[], reputations[] }
+GET /api/games/{gameId}/replay/{tick}     → ReplayFrame    { gameId, tick, status, events[], leaderboard[], reputations[], stateHash }
 ```
 
 Implemented contract (E9-02 — deterministic replay; game-design 07 §5; architecture 03 §4):
@@ -234,40 +294,36 @@ GET  /api/factions/{factionId}       → FactionConfigView (owner-only sensitive
 PATCH/api/factions/{factionId}       update standing directives (between matches only for persistent galaxies)
 ```
 
-Implemented contract (E6-02 — security-sensitive, owner-only redaction):
-- **Attach** (`POST /api/games/{gameId}/factions`) creates/attaches a Sovereign config to the
-  first free seat in the match and **binds the calling principal as that seat's owner**, returning
-  `201 { factionId, gameId, seatId }`. `factionId` is the globally-unique seat handle
-  `gameId:seatId` (seat ids like `faction-1` repeat across matches, so a single path param needs to
-  embed the match). The body is `{ personaPreset|customPersona, goals[], hardConstraints[], modelTier }`:
-  `customPersona` wins over `personaPreset`; `modelTier ∈ {SMALL,MEDIUM,LARGE}` (an *orchestration*
-  tier, never a vendor/model name — principle 4) defaults to `SMALL`. Re-attaching as the **same**
-  owner updates that owner's existing seat; an unknown match is `404`; a request with no resolved
-  owner is `403`; a match with no free seat is `403`. The body is normalised once into the
-  agent-runtime `SovereignConfig` — the exact type `PromptAssembler` (E4-02) and the orchestrator
-  `LlmSeat` consume — so a configured seat **feeds prompt assembly** directly (its stored persona/
-  goals/constraints render into that seat's system prompt for its tier). Config is **never** engine
-  state and never enters the deterministic resolver (principle 1).
-- **Owner is resolved server-side, never from the body (the security crux).** The owning principal
-  is `(1)` the authenticated request `Principal`, else `(2)` the documented `X-Owner-Token` header
-  stand-in (until session auth lands), else `(3)` null = unauthenticated. The resolved name is the
-  key in the existing `FactionOwnershipRegistry` (E6-04) — one binding governs both the live
-  per-faction WS stream and this config surface. A body-supplied owner is **ignored** (a client must
-  not be able to claim a seat).
-- **Read** (`GET /api/factions/{factionId}`) returns a `FactionConfigView`. Public identity
-  (`factionId, gameId, seatId, configured`) is always present; **owner-only sensitive fields**
-  (`persona, goals[], hardConstraints[], modelTier`) are populated **only** when the requester is the
-  seat's registered owner. For a non-owner (or unauthenticated) requester the view is **redacted**:
-  `owner=false`, `persona=null`, `goals/hardConstraints=[]`, `modelTier=null` — no sensitive text is
-  ever placed into a redacted view. A non-owner read is **not** an error (the seat's public identity
-  stays discoverable); only the sensitive fields are stripped. An unknown handle is `404`.
-- **PATCH directives** (`PATCH /api/factions/{factionId}`) edits standing directives for persistent
-  galaxies. **Owner-gated** (non-owner → `403`) and **lifecycle-gated**: allowed only *between*
-  matches — a PATCH while the owning match is `RUNNING` is `409 Conflict` (mirrors the E6-01
-  lifecycle guard; re-steering mid-match would also be an unfair timing channel). PATCH semantics:
-  only present (non-null) fields are applied; the updated config feeds prompt assembly identically.
-- **Not cacheable.** Every config read carries `Cache-Control: no-store` (owner-sensitive; a shared
-  cache must never serve one principal's owner view to another — defence in depth behind redaction).
+Implemented contract (security-sensitive, owner-only redaction):
+- **Attach** (`POST /api/games/{gameId}/factions`) attaches a Sovereign config to a seat of the
+  match and **binds the calling principal as that seat's owner**, returning
+  `201 { factionId, gameId, seatId }`. `factionId` is the globally unique seat handle
+  `gameId:seatId` (seat ids like `faction-1` repeat across matches). Seat choice: the caller's
+  existing seat if they have one (re-attaching **updates** it), else a free `LLM` seat, else any
+  free seat; two principals attaching concurrently always get different seats. The body (optional,
+  ≤ 64 KiB) is `{ personaPreset|customPersona, goals[], hardConstraints[], modelTier }`:
+  `customPersona` wins over `personaPreset`; `modelTier ∈ {SMALL,MEDIUM,LARGE}` (an orchestration
+  tier, never a vendor/model name — principle 4) defaults to `agent.default_tier`. Errors: unknown
+  match `404`; **no authenticated principal `401`** (the Java service answered `403`); no free seat
+  `403`; over-long text `400`; re-configuring an owned seat while the match is `RUNNING` `409`.
+  The configuration is normalised into the agent runtime's `SovereignConfig` — what an `LLM` seat
+  renders into its system prompt. It is **never** engine state and never enters the resolver.
+- **Owner is resolved server-side, never from the body (the security crux).** The owner is the
+  verified request principal (`Authorization: Bearer <jwt>`; in dev mode also `X-Owner-Token`). The
+  binding is stored with the seat and mirrored in the ownership index the STOMP gate reads — one
+  binding governs the live per-faction stream, the private `state?requester=` read and this
+  surface. A body-supplied owner is ignored.
+- **Read** (`GET /api/factions/{factionId}`) returns
+  `FactionConfigView { factionId, gameId, seatId, configured, owner, persona, goals[], hardConstraints[], modelTier }`.
+  Public identity (`factionId, gameId, seatId, configured`) is always present; the sensitive fields
+  are populated **only** for the seat's owner. Anyone else (anonymous included) gets the redacted
+  view: `owner=false`, `persona=null`, `goals/hardConstraints=[]`, `modelTier=null`. A non-owner
+  read is not an error; an unknown handle is `404`.
+- **PATCH directives** (`PATCH /api/factions/{factionId}`): only the present fields are applied.
+  **Owner-gated** (no principal ⇒ `401`, non-owner ⇒ `403`) and **lifecycle-gated** (`409` while the
+  match is `RUNNING` — re-steering mid-match would be an unfair timing channel). Authorisation is
+  decided before the body is looked at.
+- **Not cacheable.** Every config read carries `Cache-Control: no-store`.
 
 ## Authentication (dev) — username-only JWT
 
@@ -297,9 +353,8 @@ Implemented contract (dev auth):
   `sub` claim, so the **existing** owner resolution (`Principal` wins over `X-Owner-Token`) makes a
   logged-in user the owner of any seat they attach — **no controller change**. An invalid/expired
   token on an authenticated endpoint is `401`.
-- **My games** (`GET /api/me/games`) is the dashboard read: a **reverse lookup** of the
-  `FactionOwnershipRegistry` for every seat the authenticated principal owns, enriched with each
-  match's live summary. Response: `{ username, games:[ { gameId, factionId, seatId, status, tick,
+- **My games** (`GET /api/me/games`) is the dashboard read: every seat the authenticated principal
+  owns (read from the match store, so it survives restarts), enriched with each match's summary. Response: `{ username, games:[ { gameId, factionId, seatId, status, tick,
   gameSeed, balanceProfile, factionCount } ] }`, ascending by `gameId`. `factionId` is the
   `gameId:seatId` handle (subscribe key); `seatId` is the per-match seat (the STOMP owner-view id).
   Only games where the caller owns a seat appear — no other game's private state is exposed.
@@ -308,12 +363,11 @@ Implemented contract (dev auth):
   where `?principal=alice` was trusted verbatim — a spectator may still connect anonymously (no
   token, no owner-view), but the owner-only `/user/queue/faction/{id}/view` requires a verified
   token whose `sub` owns that faction (the `OwnerViewAuthorizationInterceptor` is unchanged).
-- **Endpoint protection (dev posture).** `POST /api/auth/**` and all public spectator reads
-  (`GET /api/games/**`, tiles, `/ws/**`) are open; `/api/me/**` and `GET /api/auth/me` require a
-  valid token. Config writes (`POST .../factions`, `PATCH /api/factions/**`) remain open at the
-  filter level and continue to resolve the owner from `Principal` → `X-Owner-Token` → null, so the
-  documented dev stand-in keeps working alongside JWT. Tightening these to token-required is a
-  one-line `authorizeHttpRequests` change once the frontend always logs in.
+- **Endpoint protection.** `POST /api/auth/**` and all public spectator reads (`GET /api/games/**`,
+  the overlay, tiles, `/ws`) are open. `/api/me/**`, `GET /api/auth/me`, the tile pre-bake, config
+  writes (`POST …/factions`, `PATCH /api/factions/**`) and the private `state?requester=` read
+  require a verified principal (`401` otherwise). Match creation and `start`/`pause`/`resume`
+  require one unless `auth.require_login_for_writes=false` (see *Match lifecycle*).
 
 ## Catalog / lookup
 

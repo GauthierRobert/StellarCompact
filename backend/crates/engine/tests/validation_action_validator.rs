@@ -100,7 +100,22 @@ fn explore_already_revealed_does_not_leak_other_systems() {
 /// PLANET_A is in ALPHA-owned SYS_A; colonising within one's own system is legal.
 #[test]
 fn colonize_neutral_with_own_fleet_valid() {
-    assert_valid(&validate(colonize(planet_a(), fleet_a())));
+    let frontier = PlanetId::new("planetN");
+    let state = base_state().with_system(neutral_system(
+        sys_neutral(),
+        vec![planet_with_slots(frontier.clone(), 2, Vec::new())],
+    ));
+    assert_valid(&validate_in(&state, colonize(frontier, fleet_a())));
+}
+
+/// PLANET_A sits in SYS_A, which ALPHA already owns: there is nothing left to
+/// colonise, and accepting it would found the same colony every tick.
+#[test]
+fn colonize_in_own_system_rejected_malformed() {
+    assert_rejected(
+        &validate(colonize(planet_a(), fleet_a())),
+        RejectionReason::Malformed,
+    );
 }
 
 #[test]
@@ -282,8 +297,23 @@ fn build_fleet_with_active_shipyard_valid() {
     assert_valid(&validate_as(
         &state,
         &alpha(),
-        build_fleet(sys_a(), "cruiser"),
+        build_fleet(sys_a(), "scout"),
     ));
+}
+
+/// The fixture profile rates only the `scout` tier.
+#[test]
+fn build_fleet_unknown_ship_spec_rejected() {
+    let state = base_state_with(
+        Vec::new(),
+        rich(),
+        BTreeMap::new(),
+        vec![active_building(0, BuildingType::Shipyard)],
+    );
+    assert_rejected(
+        &validate_as(&state, &alpha(), build_fleet(sys_a(), "deathStar")),
+        RejectionReason::TargetUnknown,
+    );
 }
 
 #[test]
@@ -587,9 +617,12 @@ fn accept_open_book_order_with_no_addressee_rejected_not_owned() {
 
 /// A proposer may tidy up its own expired offer: Withdraw has no expiry gate.
 #[test]
-fn withdraw_expired_own_offer_still_valid() {
+fn withdraw_expired_own_offer_rejected_offer_expired() {
     let state = base_state_with_offer(offer_to(offer_1(), beta(), alpha(), 4));
-    assert_valid(&validate_as(&state, &beta(), withdraw_trade(offer_1())));
+    assert_rejected(
+        &validate_as(&state, &beta(), withdraw_trade(offer_1())),
+        RejectionReason::OfferExpired,
+    );
 }
 
 // ===== ProposeTreaty =====
@@ -620,12 +653,27 @@ fn propose_treaty_unknown_party_rejected() {
 #[test]
 fn accept_proposed_treaty_as_party_valid() {
     let state = base_state_with(
-        vec![proposed_treaty(TreatyType::Alliance, alpha(), beta())],
+        vec![proposed_treaty(TreatyType::Alliance, beta(), alpha())],
         rich(),
         BTreeMap::new(),
         Vec::new(),
     );
     assert_valid(&validate_as(&state, &alpha(), accept_treaty(treaty_1())));
+}
+
+/// ALPHA proposed the treaty (first party): it cannot also sign for BETA.
+#[test]
+fn accept_own_proposal_rejected_not_owned() {
+    let state = base_state_with(
+        vec![proposed_treaty(TreatyType::Alliance, alpha(), beta())],
+        rich(),
+        BTreeMap::new(),
+        Vec::new(),
+    );
+    assert_rejected(
+        &validate_as(&state, &alpha(), accept_treaty(treaty_1())),
+        RejectionReason::NotOwned,
+    );
 }
 
 #[test]

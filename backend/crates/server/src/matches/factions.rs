@@ -1,0 +1,446 @@
+//! Sovereign configuration and seat ownership: attach, read (redacted for non-owners),
+//! patch, "my games", the public faction list and the owner-only world view.
+//!
+//! The owner of a seat is always the *verified* request principal — never a value from a
+//! request body or query string.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use stellar_agent::{
+    chat::ModelTier,
+    prompt::{SovereignConfig, SovereignDraft},
+};
+use stellar_engine::state::GameStatus;
+use stellar_orchestrator::{WorldView, WorldViewBuilder};
+use uuid::Uuid;
+
+use super::{
+    model::{FactionRowDto, public_tick},
+    seats::{SeatType, sovereign_config},
+    service::{LiveMatch, MatchService, blocking, parse_game_id, store_error},
+    store::{FactionConfig, MAX_SEATS_PAGE, SeatWrite},
+};
+use crate::error::ApiError;
+
+/// `POST /api/games/{id}/factions` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachedDto {
+    /// The globally unique seat handle `gameId:seatId`.
+    pub faction_id: String,
+    /// The game.
+    pub game_id: String,
+    /// The seat within the game.
+    pub seat_id: String,
+}
+
+/// `FactionConfigView`. The sensitive fields are populated only for the seat's owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactionConfigViewDto {
+    /// The seat handle `gameId:seatId`.
+    pub faction_id: String,
+    /// The game.
+    pub game_id: String,
+    /// The seat within the game.
+    pub seat_id: String,
+    /// Whether a principal has attached a configuration to the seat.
+    pub configured: bool,
+    /// Whether the requester is the seat's owner.
+    pub owner: bool,
+    /// Owner-only.
+    pub persona: Option<String>,
+    /// Owner-only (empty otherwise).
+    pub goals: Vec<String>,
+    /// Owner-only (empty otherwise).
+    pub hard_constraints: Vec<String>,
+    /// Owner-only.
+    pub model_tier: Option<&'static str>,
+}
+
+/// `PATCH /api/factions/{id}` body: only present fields are applied.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DirectivesPatch {
+    /// A built-in persona preset.
+    pub persona_preset: Option<String>,
+    /// Free persona text (wins over the preset).
+    pub custom_persona: Option<String>,
+    /// Replacement goals.
+    pub goals: Option<Vec<String>>,
+    /// Replacement hard constraints.
+    pub hard_constraints: Option<Vec<String>>,
+    /// Replacement orchestration tier.
+    pub model_tier: Option<ModelTier>,
+}
+
+/// One row of `GET /api/me/games`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MyGameDto {
+    /// The game.
+    pub game_id: String,
+    /// The seat handle `gameId:seatId`.
+    pub faction_id: String,
+    /// The seat within the game.
+    pub seat_id: String,
+    /// Lifecycle status.
+    pub status: &'static str,
+    /// The current tick.
+    pub tick: i64,
+    /// The seed.
+    pub game_seed: i64,
+    /// Balance profile name.
+    pub balance_profile: String,
+    /// Seats in the match.
+    pub faction_count: u64,
+}
+
+/// `GET /api/me/games` response.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MyGamesDto {
+    /// The caller.
+    pub username: String,
+    /// The games the caller owns a seat in, ascending by game id.
+    pub games: Vec<MyGameDto>,
+}
+
+fn handle(game_id: &str, seat_id: &str) -> String {
+    format!("{game_id}:{seat_id}")
+}
+
+/// Splits a `gameId:seatId` handle.
+fn parse_handle(faction_id: &str) -> Result<(Uuid, &str), ApiError> {
+    let not_found = || ApiError::not_found("no such faction");
+    let (game, seat) = faction_id.split_once(':').ok_or_else(not_found)?;
+    let id = Uuid::parse_str(game).map_err(|_| not_found())?;
+    if seat.is_empty() {
+        return Err(not_found());
+    }
+    Ok((id, seat))
+}
+
+fn view(
+    row: &FactionConfig,
+    default_tier: ModelTier,
+    requester: Option<&str>,
+) -> FactionConfigViewDto {
+    let game_id = row.game_id.to_string();
+    let is_owner = requester.is_some() && row.owner_principal.as_deref() == requester;
+    let config = is_owner.then(|| sovereign_config(Some(row), default_tier));
+    FactionConfigViewDto {
+        faction_id: handle(&game_id, &row.seat_id),
+        game_id,
+        seat_id: row.seat_id.clone(),
+        configured: row.owner_principal.is_some(),
+        owner: is_owner,
+        persona: config.as_ref().map(|c| c.persona().to_owned()),
+        goals: config
+            .as_ref()
+            .map(|c| c.goals().to_vec())
+            .unwrap_or_default(),
+        hard_constraints: config
+            .as_ref()
+            .map(|c| c.hard_constraints().to_vec())
+            .unwrap_or_default(),
+        model_tier: config.as_ref().map(|c| c.model_tier().as_str()),
+    }
+}
+
+fn write_of(row: &FactionConfig, config: &SovereignConfig) -> SeatWrite {
+    SeatWrite {
+        game_id: row.game_id,
+        seat_id: row.seat_id.clone(),
+        persona: config.persona().to_owned(),
+        goals: Value::from(config.goals().to_vec()),
+        hard_constraints: Value::from(config.hard_constraints().to_vec()),
+        model_tier: config.model_tier().as_str().to_owned(),
+        seat_type: row.seat_type.clone(),
+    }
+}
+
+impl MatchService {
+    fn default_tier(&self) -> ModelTier {
+        self.agents().models().default_tier()
+    }
+
+    /// Attaches a Sovereign configuration to a seat and binds `principal` as its owner.
+    /// The caller's existing seat is updated; otherwise a free `LLM` seat is preferred, then
+    /// any free seat.
+    ///
+    /// # Errors
+    /// `400` for an over-long configuration, `403` when no seat is free, `404` for an unknown
+    /// match, `409` when re-configuring an owned seat of a `RUNNING` match.
+    pub async fn attach(
+        &self,
+        game_id: &str,
+        principal: &str,
+        draft: SovereignDraft,
+    ) -> Result<AttachedDto, ApiError> {
+        let live = self.entry_by_str(game_id).await?;
+        let explicit_tier = draft.model_tier;
+        let config = SovereignConfig::try_from_draft(draft)
+            .map_err(|e| ApiError::bad_request(e.to_string()))?
+            .with_model_tier(explicit_tier.unwrap_or_else(|| self.default_tier()));
+        let store = self.store();
+        let id = live.meta.id;
+
+        let rows = store.seats(id).await.map_err(store_error)?;
+        let already_owns = rows
+            .iter()
+            .any(|row| row.owner_principal.as_deref() == Some(principal));
+        if already_owns && live.published().status == GameStatus::Running {
+            return Err(ApiError::conflict(
+                "a Sovereign configuration cannot be changed while its match is RUNNING",
+            ));
+        }
+        let llm = SeatType::Llm.name();
+        let claimed = match store
+            .claim_free_seat(id, principal, Some(llm))
+            .await
+            .map_err(store_error)?
+        {
+            Some(seat) => Some(seat),
+            None => store
+                .claim_free_seat(id, principal, None)
+                .await
+                .map_err(store_error)?,
+        };
+        let Some(seat) = claimed else {
+            return Err(ApiError::forbidden("this match has no free seat"));
+        };
+        let written = store
+            .upsert_seat(write_of(&seat, &config))
+            .await
+            .map_err(store_error)?;
+        if self
+            .deps()
+            .ownership
+            .bind(principal, &live.meta.game_id, &written.seat_id)
+            .is_err()
+        {
+            return Err(ApiError::unauthorized("authentication is required"));
+        }
+        tracing::info!(game_id = %live.meta.game_id, seat = %written.seat_id, "Sovereign configuration attached");
+        self.notify_seat_changed(&live, &written.seat_id).await;
+        Ok(AttachedDto {
+            faction_id: handle(&live.meta.game_id, &written.seat_id),
+            game_id: live.meta.game_id.clone(),
+            seat_id: written.seat_id,
+        })
+    }
+
+    async fn seat_row(
+        &self,
+        faction_id: &str,
+    ) -> Result<(std::sync::Arc<LiveMatch>, FactionConfig), ApiError> {
+        let (id, seat_id) = parse_handle(faction_id)?;
+        let live = match self.entry(id).await {
+            Ok(live) => live,
+            Err(ApiError::NotFound(_)) => return Err(ApiError::not_found("no such faction")),
+            Err(other) => return Err(other),
+        };
+        let row = self
+            .store()
+            .seat(id, seat_id)
+            .await
+            .map_err(store_error)?
+            .ok_or_else(|| ApiError::not_found("no such faction"))?;
+        Ok((live, row))
+    }
+
+    /// The configuration view of a seat, redacted unless `requester` owns it.
+    ///
+    /// # Errors
+    /// `404` for an unknown handle.
+    pub async fn faction_view(
+        &self,
+        faction_id: &str,
+        requester: Option<&str>,
+    ) -> Result<FactionConfigViewDto, ApiError> {
+        let (_, row) = self.seat_row(faction_id).await?;
+        Ok(view(&row, self.default_tier(), requester))
+    }
+
+    /// Applies the present fields of `patch` to a seat's standing directives.
+    ///
+    /// # Errors
+    /// `401` without a principal, `403` for a non-owner, `404` for an unknown handle, `409`
+    /// while the match is `RUNNING`, `400` for an over-long configuration.
+    pub async fn patch_faction(
+        &self,
+        faction_id: &str,
+        requester: Option<&str>,
+        patch: DirectivesPatch,
+    ) -> Result<FactionConfigViewDto, ApiError> {
+        let (live, row) = self.seat_row(faction_id).await?;
+        let Some(requester) = requester else {
+            return Err(ApiError::unauthorized("authentication is required"));
+        };
+        if row.owner_principal.as_deref() != Some(requester) {
+            return Err(ApiError::forbidden(
+                "only the seat owner may edit standing directives",
+            ));
+        }
+        let head = self.store().get(live.meta.id).await.map_err(store_error)?;
+        if head.status == GameStatus::Running {
+            return Err(ApiError::conflict(
+                "standing directives are editable only while the match is not RUNNING",
+            ));
+        }
+        let current = sovereign_config(Some(&row), self.default_tier());
+        let keeps_persona = patch.custom_persona.is_none() && patch.persona_preset.is_none();
+        let draft = SovereignDraft {
+            persona_preset: patch.persona_preset,
+            custom_persona: if keeps_persona {
+                Some(current.persona().to_owned())
+            } else {
+                patch.custom_persona
+            },
+            goals: patch.goals.unwrap_or_else(|| current.goals().to_vec()),
+            hard_constraints: patch
+                .hard_constraints
+                .unwrap_or_else(|| current.hard_constraints().to_vec()),
+            model_tier: Some(patch.model_tier.unwrap_or_else(|| current.model_tier())),
+        };
+        let tier = draft.model_tier.unwrap_or_else(|| current.model_tier());
+        let config = SovereignConfig::try_from_draft(draft)
+            .map_err(|e| ApiError::bad_request(e.to_string()))?
+            .with_model_tier(tier);
+        let written = self
+            .store()
+            .upsert_seat(write_of(&row, &config))
+            .await
+            .map_err(store_error)?;
+        Ok(view(&written, self.default_tier(), Some(requester)))
+    }
+
+    /// The games `principal` owns a seat in, ascending by game id.
+    ///
+    /// # Errors
+    /// `503` when the store is unavailable.
+    pub async fn my_games(&self, principal: &str) -> Result<MyGamesDto, ApiError> {
+        let store = self.store();
+        let seats = store
+            .seats_owned_by(principal, MAX_SEATS_PAGE)
+            .await
+            .map_err(store_error)?;
+        let mut games = Vec::with_capacity(seats.len());
+        let mut head = None;
+        for seat in seats {
+            if head
+                .as_ref()
+                .is_none_or(|h: &super::store::GameSummary| h.id != seat.game_id)
+            {
+                head = match store.get(seat.game_id).await {
+                    Ok(found) => Some(found),
+                    Err(error) if error.is_not_found() => None,
+                    Err(error) => return Err(store_error(error)),
+                };
+            }
+            let Some(game) = head.as_ref().filter(|h| h.id == seat.game_id) else {
+                continue;
+            };
+            let game_id = game.id.to_string();
+            games.push(MyGameDto {
+                faction_id: handle(&game_id, &seat.seat_id),
+                game_id,
+                seat_id: seat.seat_id,
+                status: game.status.name(),
+                tick: public_tick(game),
+                game_seed: game.seed,
+                balance_profile: game.balance_profile.clone(),
+                faction_count: game
+                    .params
+                    .get("factionCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            });
+        }
+        games.sort_by(|a, b| (&a.game_id, &a.seat_id).cmp(&(&b.game_id, &b.seat_id)));
+        Ok(MyGamesDto {
+            username: principal.to_owned(),
+            games,
+        })
+    }
+
+    /// The public faction list of a match.
+    ///
+    /// # Errors
+    /// `404` for an unknown match.
+    pub async fn factions(&self, game_id: &str) -> Result<Vec<FactionRowDto>, ApiError> {
+        let live = self.entry_by_str(game_id).await?;
+        let published = live.published();
+        let ownership = &self.deps().ownership;
+        Ok(live
+            .meta
+            .seats
+            .iter()
+            .zip(published.standings.iter())
+            .map(|(seat, standing)| FactionRowDto {
+                faction_id: seat.faction.as_str().to_owned(),
+                name: seat.name.clone(),
+                tint: seat.tint,
+                seat_type: seat.seat_type.name(),
+                status: if standing.eliminated {
+                    "ELIMINATED"
+                } else {
+                    "ACTIVE"
+                },
+                score: standing.score,
+                rank: standing.rank,
+                systems: standing.systems,
+                configured: ownership
+                    .owner_of(&live.meta.game_id, seat.faction.as_str())
+                    .is_some(),
+            })
+            .collect())
+    }
+
+    /// A faction's fog-filtered `WorldView`, for the verified owner of that seat only.
+    ///
+    /// # Errors
+    /// `404` for an unknown match or a requester that is not a seat, `401` without a
+    /// principal, `403` when the principal does not own the seat.
+    pub async fn world_view(
+        &self,
+        game_id: &str,
+        requester: &str,
+        principal: Option<&str>,
+    ) -> Result<WorldView, ApiError> {
+        let id = parse_game_id(game_id)?;
+        let live = self.entry(id).await?;
+        let Some(principal) = principal else {
+            return Err(ApiError::unauthorized(
+                "a faction's view is available only to the authenticated owner of that seat",
+            ));
+        };
+        let Some(seat) = live.meta.seat(requester) else {
+            return Err(ApiError::not_found("no such faction in this match"));
+        };
+        let row = self
+            .store()
+            .seat(id, requester)
+            .await
+            .map_err(store_error)?;
+        if row.and_then(|r| r.owner_principal).as_deref() != Some(principal) {
+            return Err(ApiError::forbidden(
+                "a faction's view is available only to the owner of that seat",
+            ));
+        }
+        let published = live.published();
+        let meta = std::sync::Arc::clone(&live.meta);
+        let faction = seat.faction.clone();
+        blocking(move || {
+            WorldViewBuilder::build(
+                &published.state,
+                &meta.scene.adjacency,
+                &faction,
+                published.inbox.for_recipient(&faction),
+            )
+        })
+        .await?
+        .map_err(|_| ApiError::not_found("no such faction in this match"))
+    }
+}

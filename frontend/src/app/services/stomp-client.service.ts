@@ -103,6 +103,8 @@ interface OverlayResyncDto {
 
 interface OverlayResyncSystem {
   readonly systemId: string | number;
+  /** Catalog star id (unsigned decimal string) — the join key to the star tiles. */
+  readonly starId?: string | number;
   readonly owner?: string | null;
   readonly tint?: string | null;
   readonly contested?: boolean;
@@ -640,8 +642,11 @@ export function mapResyncDtoToOverlayDelta(dto: OverlayResyncDto): OverlayDelta 
     const contested = s.contested === true;
     const fleets = Array.isArray(s.fleets) ? s.fleets : [];
     const hasFleet = fleets.some((f) => (typeof f === 'string' ? true : (f?.count ?? 0) > 0));
+    // A JSON number above 2^53 has already lost precision: only a string joins.
+    const starId = typeof s.starId === 'string' && /^\d{1,20}$/.test(s.starId) ? s.starId : undefined;
     changedSystems.push({
       systemId,
+      ...(starId !== undefined ? { starId } : {}),
       ownerFactionId: owner,
       activityLevel: hasFleet ? 1 : 0,
       blockaded: blockadedIds.has(systemId),

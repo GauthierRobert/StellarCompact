@@ -1,5 +1,7 @@
 //! Loader for the JVM reference matches (`fixtures/*.jsonl.gz`), produced by
-//! `fixtures/OrchestratorReferenceDump.java` from the original Java orchestrator.
+//! `fixtures/OrchestratorReferenceDump.java` from the original Java orchestrator,
+//! and for the Rust-golden sidecars (`fixtures/*.rust_golden.txt`) that pin what
+//! the same recorded inputs produce now. See `fixtures/README.md`.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -151,4 +153,159 @@ pub fn bot(spec: &BotSpec) -> Box<dyn Sovereign> {
 fn parse<T: serde::de::DeserializeOwned>(line: &str) -> T {
     let value: Value = serde_json::from_str(line).expect("reference line is JSON");
     serde_json::from_value(value).expect("reference line has the expected shape")
+}
+
+// ------------------------------------------------------------- Rust golden
+
+/// One resolved tick, as pinned in a Rust-golden sidecar (and as computed from
+/// a JVM reference line, for comparison).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoldenTick {
+    pub tick: i64,
+    /// Canonical SHA-256 of the resolved state.
+    pub state_hash: String,
+    /// Digest of the validated batch.
+    pub batch: String,
+    /// Digest of the tick's public events.
+    pub events: String,
+}
+
+/// What a recorded scenario's inputs (initial state, lanes, bots, tick budget)
+/// produce with the current bots, validator and resolver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RustGolden {
+    pub ticks: Vec<GoldenTick>,
+    pub outcome: String,
+    pub final_state_hash: String,
+}
+
+/// A short digest of anything serialisable (batches and event lists).
+pub fn digest<T: serde::Serialize + ?Sized>(value: &T) -> String {
+    let json = serde_json::to_string(value).expect("serialisable");
+    let mut hex = stellar_engine::hash::sha256_hex(&json);
+    hex.truncate(16);
+    hex
+}
+
+pub fn bless_requested() -> bool {
+    std::env::var_os("BLESS").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+impl RustGolden {
+    fn path(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(format!("{name}.rust_golden.txt"))
+    }
+
+    /// What the JVM recorded for the same scenario, in the sidecar's terms.
+    pub fn of_jvm(reference: &Reference) -> Self {
+        Self {
+            ticks: reference
+                .ticks
+                .iter()
+                .map(|line| GoldenTick {
+                    tick: line.tick,
+                    state_hash: line.state_hash.clone(),
+                    batch: digest(&line.batch),
+                    events: digest(&line.events),
+                })
+                .collect(),
+            outcome: reference.end.outcome.clone(),
+            final_state_hash: reference.end.final_state_hash.clone(),
+        }
+    }
+
+    pub fn load(name: &str) -> Self {
+        let path = Self::path(name);
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            panic!(
+                "{}: {e} (run the jvm_parity tests with BLESS=1 to create it)",
+                path.display()
+            )
+        });
+        let mut ticks = Vec::new();
+        let mut end = None;
+        for line in text
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+        {
+            let fields: Vec<&str> = line.split(' ').collect();
+            match fields.as_slice() {
+                ["tick", tick, state_hash, batch, events] => ticks.push(GoldenTick {
+                    tick: tick.parse().expect("tick number"),
+                    state_hash: (*state_hash).to_owned(),
+                    batch: (*batch).to_owned(),
+                    events: (*events).to_owned(),
+                }),
+                ["end", outcome, final_state_hash] => {
+                    end = Some(((*outcome).to_owned(), (*final_state_hash).to_owned()));
+                }
+                other => panic!("{}: unexpected line {other:?}", path.display()),
+            }
+        }
+        let (outcome, final_state_hash) = end.expect("end line");
+        Self {
+            ticks,
+            outcome,
+            final_state_hash,
+        }
+    }
+
+    /// Writes the sidecar and returns the one-line parity summary against the
+    /// JVM recording.
+    pub fn bless(&self, name: &str, reference: &Reference) -> String {
+        let jvm = Self::of_jvm(reference);
+        let summary = self.parity_summary(&jvm);
+        let mut text = format!(
+            "# Rust-golden results of the recorded inputs of {name}.jsonl.gz (see README.md).\n\
+             # Re-bless with: BLESS=1 cargo test -p stellar-orchestrator --test jvm_parity\n\
+             # vs JVM: {summary}\n\
+             # tick <n> <state sha256> <batch digest> <events digest>\n"
+        );
+        for t in &self.ticks {
+            text.push_str(&format!(
+                "tick {} {} {} {}\n",
+                t.tick, t.state_hash, t.batch, t.events
+            ));
+        }
+        text.push_str(&format!("end {} {}\n", self.outcome, self.final_state_hash));
+        std::fs::write(Self::path(name), text).expect("write sidecar");
+        summary
+    }
+
+    /// "N of M ticks JVM-exact; first divergence at tick T in [...]".
+    pub fn parity_summary(&self, jvm: &Self) -> String {
+        let exact = self
+            .ticks
+            .iter()
+            .zip(&jvm.ticks)
+            .take_while(|(ours, theirs)| ours == theirs)
+            .count();
+        let first = self.ticks.iter().zip(&jvm.ticks).nth(exact).map_or_else(
+            || "none within the common ticks".to_owned(),
+            |(ours, theirs)| {
+                let mut what = Vec::new();
+                if ours.batch != theirs.batch {
+                    what.push("batch");
+                }
+                if ours.events != theirs.events {
+                    what.push("events");
+                }
+                if ours.state_hash != theirs.state_hash {
+                    what.push("state hash");
+                }
+                format!("tick {} in [{}]", ours.tick, what.join(", "))
+            },
+        );
+        format!(
+            "{exact} of {} JVM ticks reproduced exactly; first divergence: {first}; \
+             JVM ran {} ticks to {}, Rust runs {} ticks to {}",
+            jvm.ticks.len(),
+            jvm.ticks.len(),
+            jvm.outcome,
+            self.ticks.len(),
+            self.outcome
+        )
+    }
 }

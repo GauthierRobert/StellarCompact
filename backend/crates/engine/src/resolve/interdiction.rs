@@ -20,8 +20,9 @@ use super::ledger::SpendLedger;
 /// * A raid on another faction's route steals
 ///   `volume * market.raidStealFraction * roll`, split evenly over the route's
 ///   cargo list; the roll is one draw seeded by `(gameSeed, tick, routeId)`.
-///   The haul is escrowed from the route's owner and credited to the raider,
-///   and a [`PublicEvent::RouteRaided`] is emitted.
+///   The haul moves from the route's owner to the raider through the ledger,
+///   capped at what the owner still has uncommitted this tick, and a
+///   [`PublicEvent::RouteRaided`] is emitted.
 pub fn resolve(
     state: &mut GameState,
     slice: &[impl Borrow<SubmittedAction>],
@@ -103,7 +104,7 @@ fn resolve_raid(
     let Some(route) = state.routes.get(route_id) else {
         return;
     };
-    if route.owner == *actor {
+    if route.owner == *actor || !state.factions.contains_key(actor) {
         return;
     }
     let max_fraction = profile.market.raid_steal_fraction;
@@ -118,7 +119,7 @@ fn resolve_raid(
         SaltDomain::hash_string(route_id.as_str()),
     );
     let total_stolen = route.volume * max_fraction * roll.next_double();
-    if total_stolen <= 0.0 {
+    if !total_stolen.is_finite() || total_stolen <= 0.0 {
         return;
     }
     let per_resource = total_stolen / jmath::len_to_f64(cargo.len());
@@ -126,8 +127,11 @@ fn resolve_raid(
     for resource in cargo {
         haul = haul.plus(bundle_of(*resource, per_resource));
     }
-    ledger.escrow(&route.owner, haul);
-    ledger.credit(actor, haul);
+    let victim_stock = state
+        .factions
+        .get(&route.owner)
+        .map_or(ResourceBundle::ZERO, |f| f.stockpiles);
+    ledger.transfer(&route.owner, victim_stock, actor, haul);
     events.push(PublicEvent::RouteRaided {
         raider: actor.clone(),
         victim: route.owner.clone(),

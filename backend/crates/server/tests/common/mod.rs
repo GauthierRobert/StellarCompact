@@ -3,6 +3,8 @@
 
 #![allow(dead_code)]
 
+pub mod game;
+
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};

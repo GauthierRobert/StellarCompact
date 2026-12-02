@@ -6,6 +6,7 @@
 //!
 //! * [`app::AppState`] — shared state (add fields + builder setters);
 //! * [`http::api_routes`] / [`http::build_router_with`] — where REST routes are mounted;
+//! * [`matches`] — the match service: store, actors, seats, replay and the game REST API;
 //! * [`tiles`] — the galaxy tile service ([`tiles::TileCache`], [`tiles::ActiveSystemIndex`]);
 //! * [`stomp::Hub`] — `publish` / `publish_to_user` for the live stream;
 //! * [`stomp::SubscriptionAuthorizer`], [`stomp::AppMessageHandler`],
@@ -21,6 +22,7 @@ pub mod error;
 pub mod extract;
 pub mod health;
 pub mod http;
+pub mod matches;
 pub mod ownership;
 pub mod stomp;
 pub mod telemetry;

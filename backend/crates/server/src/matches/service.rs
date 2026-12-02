@@ -1,0 +1,1402 @@
+//! The match service: the registry of matches held in memory, their lifecycle, creation,
+//! loading from the store, resume on boot, the demo match and eviction.
+//!
+//! * REST reads never talk to an actor: they read the immutable [`PublishedMatch`] of a
+//!   [`LiveMatch`] (a `watch` channel the actor replaces after each committed tick).
+//! * Lifecycle operations are serialised per match by the match's control lock and run in
+//!   their own task, so a dropped HTTP request cannot leave one half-done.
+//! * The game row in the store is the lifecycle authority. An actor is always started from a
+//!   fresh read of the store — a pause/resume and a crash/restart take the same path.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    future::Future,
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use bytes::Bytes;
+use serde_json::{Value, json};
+use stellar_engine::{
+    config::BalanceProfile,
+    state::{GameState, GameStatus},
+};
+use stellar_orchestrator::{Inbox, SeatHandle};
+use tokio::sync::{mpsc, watch};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use uuid::Uuid;
+
+use super::{
+    actor::{Actor, ActorInit, Command, Exit, STOP_TIMEOUT, advance},
+    bootstrap::{self, GalaxySize, MAX_FACTIONS, MIN_FACTIONS},
+    model::{GameSummaryDto, Head, MatchMeta, MatchParams, PublishedMatch, public_tick},
+    replay::ReplayCache,
+    seats::{AgentRuntime, build_seat, parse_seats},
+    store::{
+        FactionConfig, GameSummary, MAX_GAMES_PAGE, MatchStore, NewMatch, NewSeat, StateSnapshot,
+        StoreConflict, StoreError,
+    },
+    telemetry,
+};
+use crate::{
+    clock::Clock,
+    config::{MAX_SAFE_SEED, Settings},
+    error::ApiError,
+    ownership::OwnershipRegistry,
+    stomp::{Delivery, Hub, topics},
+};
+
+/// The balance profile of a match that names none.
+pub const DEFAULT_BALANCE_PROFILE: &str = "small-default";
+/// Factions of a match that names no count.
+pub const DEFAULT_FACTION_COUNT: usize = 2;
+/// How often idle matches are swept from memory.
+const JANITOR_PERIOD: Duration = Duration::from_secs(30);
+/// Distinct rate-limit keys remembered at once.
+const MAX_LIMITER_KEYS: usize = 10_000;
+
+/// The collaborators every part of the match service shares.
+pub struct Deps {
+    /// Validated configuration.
+    pub settings: Arc<Settings>,
+    /// Durable storage.
+    pub store: Arc<dyn MatchStore>,
+    /// The live-stream broker.
+    pub hub: Hub,
+    /// The write-through seat-ownership index the STOMP gate reads.
+    pub ownership: Arc<dyn OwnershipRegistry>,
+    /// Wall clock (server edge only).
+    pub clock: Arc<dyn Clock>,
+    /// The shared model runtime of LLM seats.
+    pub agents: AgentRuntime,
+    /// Cancelled once on shutdown.
+    pub shutdown: CancellationToken,
+}
+
+impl fmt::Debug for Deps {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Deps")
+            .field("store", &self.store.kind())
+            .finish_non_exhaustive()
+    }
+}
+
+struct ActorHandle {
+    commands: mpsc::Sender<Command>,
+    task: tokio::task::JoinHandle<Exit>,
+}
+
+/// The control state of a match, guarded by its control lock.
+#[derive(Default)]
+pub(super) struct Control {
+    actor: Option<ActorHandle>,
+    /// Set (under the lock) when the entry was removed from the registry: an operation that
+    /// then acquires the lock must look the match up again.
+    evicted: bool,
+}
+
+impl Control {
+    fn actor_alive(&self) -> bool {
+        self.actor.as_ref().is_some_and(|a| !a.task.is_finished())
+    }
+}
+
+/// A match held in memory: its static metadata plus the published read snapshot.
+pub struct LiveMatch {
+    /// Immutable facts of the match.
+    pub meta: Arc<MatchMeta>,
+    published: watch::Sender<Arc<PublishedMatch>>,
+    control: Arc<tokio::sync::Mutex<Control>>,
+    stale: AtomicBool,
+    last_access_ms: AtomicU64,
+}
+
+impl fmt::Debug for LiveMatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LiveMatch")
+            .field("game_id", &self.meta.game_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LiveMatch {
+    /// The current read snapshot.
+    #[must_use]
+    pub fn published(&self) -> Arc<PublishedMatch> {
+        Arc::clone(&self.published.borrow())
+    }
+
+    /// A receiver that observes every snapshot swap (tests, long-poll style waiters).
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<Arc<PublishedMatch>> {
+        self.published.subscribe()
+    }
+
+    pub(super) fn publish(&self, snapshot: PublishedMatch) {
+        self.published.send_replace(Arc::new(snapshot));
+    }
+
+    pub(super) fn mark_stale(&self) {
+        self.stale.store(true, Ordering::Release);
+    }
+}
+
+/// A claimed slot under `matches.max_running`; released when dropped.
+struct RunningSlot(Arc<AtomicUsize>);
+
+impl Drop for RunningSlot {
+    fn drop(&mut self) {
+        let now = self.0.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+        metrics::gauge!(telemetry::MATCHES_RUNNING).set(now as f64);
+    }
+}
+
+/// Per-key token bucket for match creation.
+struct CreateLimiter {
+    per_minute: f64,
+    buckets: HashMap<String, (f64, Instant)>,
+}
+
+impl CreateLimiter {
+    fn try_take(&mut self, key: &str, now: Instant) -> bool {
+        if self.buckets.len() >= MAX_LIMITER_KEYS {
+            let horizon = Duration::from_secs(120);
+            self.buckets
+                .retain(|_, (_, seen)| now.duration_since(*seen) < horizon);
+            if self.buckets.len() >= MAX_LIMITER_KEYS {
+                // Still saturated with fresh keys: refuse rather than grow without bound.
+                return false;
+            }
+        }
+        let (tokens, seen) = self
+            .buckets
+            .entry(key.to_owned())
+            .or_insert((self.per_minute, now));
+        let refill = now.duration_since(*seen).as_secs_f64() * self.per_minute / 60.0;
+        *tokens = (*tokens + refill).min(self.per_minute);
+        *seen = now;
+        if *tokens >= 1.0 {
+            *tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// A validated request to create a match.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateMatch {
+    /// The seed, or `None` to derive one from the OS random source.
+    pub seed: Option<i64>,
+    /// Requested faction count (clamped to `2..=8`).
+    pub faction_count: Option<i64>,
+    /// Balance profile name.
+    pub balance_profile: Option<String>,
+    /// Neutral-space size name.
+    pub size: Option<String>,
+    /// Tick cadence in milliseconds (clamped to the configured bounds).
+    pub tick_interval_ms: Option<i64>,
+    /// Informational.
+    pub victory_condition: Option<String>,
+    /// Requested seat types.
+    pub seats: Vec<String>,
+    /// The authenticated creator, if any.
+    pub created_by: Option<String>,
+    /// Whether this is the demo match.
+    pub demo: bool,
+}
+
+struct Inner {
+    deps: Arc<Deps>,
+    live: RwLock<HashMap<Uuid, Arc<LiveMatch>>>,
+    load_lock: tokio::sync::Mutex<()>,
+    running: Arc<AtomicUsize>,
+    tasks: TaskTracker,
+    limiter: Mutex<CreateLimiter>,
+    replay: ReplayCache,
+    booted: AtomicBool,
+    epoch: Instant,
+}
+
+/// The match service handle. Cloning is cheap.
+#[derive(Clone)]
+pub struct MatchService {
+    inner: Arc<Inner>,
+}
+
+impl fmt::Debug for MatchService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MatchService")
+            .field("store", &self.inner.deps.store.kind())
+            .field("loaded", &self.loaded_count())
+            .field("running", &self.running_count())
+            .finish()
+    }
+}
+
+/// What the store holds for a match, decoded.
+struct Stored {
+    head: GameSummary,
+    meta: Arc<MatchMeta>,
+    /// The state the next tick resolves from (or the concluded / initial state).
+    state: Arc<GameState>,
+    state_hash: String,
+    inbox: Arc<Inbox>,
+    seat_memory: BTreeMap<String, Value>,
+    seats: Vec<FactionConfig>,
+}
+
+/// Maps a store failure onto the API's error vocabulary.
+pub(super) fn store_error(error: StoreError) -> ApiError {
+    match error {
+        StoreError::NotFound(_) => ApiError::not_found("no such match"),
+        StoreError::Conflict(StoreConflict::SeatOwned) => {
+            ApiError::forbidden("the seat is owned by another principal")
+        }
+        StoreError::Conflict(conflict) => ApiError::conflict(conflict.to_string()),
+        StoreError::Full(reason) => ApiError::too_many_requests(reason),
+        StoreError::Unavailable { message, .. } => {
+            tracing::warn!(error = %message, "the match store is unavailable");
+            ApiError::unavailable("the match store is unavailable; retry shortly")
+        }
+        other @ (StoreError::Corrupt(_) | StoreError::Invalid(_)) => ApiError::internal(other),
+    }
+}
+
+/// Runs `operation` in its own task so that dropping the caller (a timed-out or aborted
+/// request) cannot interrupt it half-way.
+async fn detached<T, F>(operation: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, ApiError>> + Send + 'static,
+{
+    match tokio::spawn(operation).await {
+        Ok(result) => result,
+        Err(join) => Err(ApiError::internal(join)),
+    }
+}
+
+/// Runs CPU-bound work on the blocking pool.
+pub(super) async fn blocking<T, F>(work: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(ApiError::internal)
+}
+
+/// A seed from the operating system's random source, within ±(2^53 − 1). Never wall-clock.
+fn derive_seed() -> i64 {
+    let bits = Uuid::new_v4().as_u128();
+    let magnitude = (bits as u64) & MAX_SAFE_SEED;
+    i64::try_from(magnitude).unwrap_or(0)
+}
+
+impl MatchService {
+    /// Assembles the service. Nothing is read or spawned until [`MatchService::boot`].
+    #[must_use]
+    pub fn new(deps: Deps) -> Self {
+        let cfg = &deps.settings.matches;
+        let limiter = CreateLimiter {
+            per_minute: f64::from(cfg.create_per_minute),
+            buckets: HashMap::new(),
+        };
+        let replay = ReplayCache::new(cfg.replay_cache_frames, cfg.replay_concurrency);
+        Self {
+            inner: Arc::new(Inner {
+                deps: Arc::new(deps),
+                live: RwLock::new(HashMap::new()),
+                load_lock: tokio::sync::Mutex::new(()),
+                running: Arc::new(AtomicUsize::new(0)),
+                tasks: TaskTracker::new(),
+                limiter: Mutex::new(limiter),
+                replay,
+                booted: AtomicBool::new(false),
+                epoch: Instant::now(),
+            }),
+        }
+    }
+
+    pub(super) fn deps(&self) -> &Arc<Deps> {
+        &self.inner.deps
+    }
+
+    pub(super) fn replay_cache(&self) -> &ReplayCache {
+        &self.inner.replay
+    }
+
+    /// The store behind the service.
+    #[must_use]
+    pub fn store(&self) -> &Arc<dyn MatchStore> {
+        &self.inner.deps.store
+    }
+
+    /// The model runtime of LLM seats.
+    #[must_use]
+    pub fn agents(&self) -> &AgentRuntime {
+        &self.inner.deps.agents
+    }
+
+    /// Matches with a running tick loop.
+    #[must_use]
+    pub fn running_count(&self) -> usize {
+        self.inner.running.load(Ordering::Acquire)
+    }
+
+    /// Matches held in memory.
+    #[must_use]
+    pub fn loaded_count(&self) -> usize {
+        self.live_read().len()
+    }
+
+    /// Whether boot (resume + demo) has completed.
+    #[must_use]
+    pub fn booted(&self) -> bool {
+        self.inner.booted.load(Ordering::Acquire)
+    }
+
+    fn live_read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<Uuid, Arc<LiveMatch>>> {
+        self.inner.live.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn live_write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<Uuid, Arc<LiveMatch>>> {
+        self.inner.live.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.inner.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn cached(&self, id: Uuid) -> Option<Arc<LiveMatch>> {
+        let live = self.live_read().get(&id).cloned()?;
+        live.last_access_ms.store(self.now_ms(), Ordering::Relaxed);
+        Some(live)
+    }
+
+    /// Whether a star is an active system of a loaded match with this seed.
+    #[must_use]
+    pub fn is_active_star(&self, seed: i64, star_id: &str) -> bool {
+        self.live_read()
+            .values()
+            .any(|live| live.meta.seed == seed && live.published().overlay.contains_star(star_id))
+    }
+
+    // ---- loading -----------------------------------------------------------------
+
+    /// The in-memory entry of a match, loading it from the store when needed.
+    ///
+    /// # Errors
+    /// `404` for an unknown match; `503`/`500` when the store fails or holds corrupt data.
+    pub async fn entry(&self, id: Uuid) -> Result<Arc<LiveMatch>, ApiError> {
+        if let Some(live) = self.cached(id) {
+            if live.stale.load(Ordering::Acquire) {
+                self.refresh(&live).await?;
+            }
+            return Ok(live);
+        }
+        let _loading = self.inner.load_lock.lock().await;
+        if let Some(live) = self.cached(id) {
+            return Ok(live);
+        }
+        let stored = self.read_stored(id, None).await?;
+        self.install(stored).await
+    }
+
+    /// Parses a path segment as a game id and resolves its entry (`404` when it is not one).
+    ///
+    /// # Errors
+    /// As [`MatchService::entry`].
+    pub async fn entry_by_str(&self, game_id: &str) -> Result<Arc<LiveMatch>, ApiError> {
+        let id = parse_game_id(game_id)?;
+        self.entry(id).await
+    }
+
+    /// Re-reads a stale entry from the store (after a failed tick, the memory copy may lag).
+    async fn refresh(&self, live: &Arc<LiveMatch>) -> Result<(), ApiError> {
+        let control = live.control.lock().await;
+        if !live.stale.load(Ordering::Acquire) || control.actor_alive() {
+            return Ok(());
+        }
+        let mut stored = self
+            .read_stored(live.meta.id, Some(Arc::clone(&live.meta)))
+            .await?;
+        if stored.head.status == GameStatus::Running {
+            // The loop died without being able to pause the match (the store was down):
+            // no loop of this process is running it, so say so durably. Resume restarts it.
+            match self
+                .inner
+                .deps
+                .store
+                .update_status(live.meta.id, GameStatus::Paused, stored.head.version)
+                .await
+            {
+                Ok(head) => {
+                    tracing::warn!(game_id = %live.meta.game_id, tick = public_tick(&head), "a match left RUNNING without a loop was marked PAUSED");
+                    stored.head = head;
+                }
+                Err(error) => {
+                    tracing::error!(game_id = %live.meta.game_id, %error, "could not pause a match left RUNNING without a loop");
+                    return Err(store_error(error));
+                }
+            }
+        }
+        let snapshot = self.derive(&stored, stored.head.status, None).await?;
+        live.publish(snapshot);
+        self.hydrate_ownership(&stored);
+        live.stale.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Reads and decodes everything the store holds about a match.
+    async fn read_stored(
+        &self,
+        id: Uuid,
+        meta: Option<Arc<MatchMeta>>,
+    ) -> Result<Stored, ApiError> {
+        let store = &self.inner.deps.store;
+        let head = store.get(id).await.map_err(store_error)?;
+        let latest = store.load_latest(id).await.map_err(store_error)?;
+        let seats = store.seats(id).await.map_err(store_error)?;
+
+        let (inbox, seat_memory) = if head.committed_ticks > 0 {
+            let rows = store
+                .tick_log_range(id, head.tick, head.tick, 1)
+                .await
+                .map_err(store_error)?;
+            let row = rows.into_iter().next().ok_or_else(|| {
+                ApiError::internal(StoreError::Corrupt(format!(
+                    "game {id}: no tick-log row for the last committed tick {}",
+                    head.tick
+                )))
+            })?;
+            if row.state_hash != latest.state_hash || latest.tick != head.tick {
+                return Err(ApiError::internal(StoreError::Corrupt(format!(
+                    "game {id}: the latest snapshot does not match the tick log at tick {}",
+                    head.tick
+                ))));
+            }
+            decode_envelope(id, &row.messages)
+        } else {
+            (Inbox::empty(), BTreeMap::new())
+        };
+
+        let meta = match meta {
+            Some(meta) => meta,
+            None => Arc::new(self.meta_of(&head).await?),
+        };
+        // The scene is recomputed, not stored: make sure it still describes this match.
+        if let Some(stray) = latest
+            .state
+            .systems
+            .keys()
+            .find(|id| !meta.scene.network.contains(id))
+            .filter(|_| head.committed_ticks == 0)
+        {
+            return Err(ApiError::internal(StoreError::Corrupt(format!(
+                "game {id}: system {stray} is not on the regenerated lane network"
+            ))));
+        }
+        let state = if head.committed_ticks == 0 {
+            latest.state
+        } else {
+            advance(latest.state)
+        };
+        Ok(Stored {
+            head,
+            meta,
+            state: Arc::new(state),
+            state_hash: latest.state_hash,
+            inbox: Arc::new(inbox),
+            seat_memory,
+            seats,
+        })
+    }
+
+    /// Rebuilds the static metadata (profile, seats, scene) of a stored match.
+    async fn meta_of(&self, head: &GameSummary) -> Result<MatchMeta, ApiError> {
+        let corrupt = |what: String| ApiError::internal(StoreError::Corrupt(what));
+        let params: MatchParams = serde_json::from_value(head.params.clone())
+            .map_err(|e| corrupt(format!("game {}: unreadable params: {e}", head.id)))?;
+        let profile = BalanceProfile::embedded(&head.balance_profile)
+            .map_err(|e| corrupt(format!("game {}: {e}", head.id)))?;
+        let seat_types = parse_seats(&params.seats, params.faction_count)
+            .map_err(|e| corrupt(format!("game {}: {e}", head.id)))?;
+        let size = GalaxySize::from_name(&params.size)
+            .ok_or_else(|| corrupt(format!("game {}: unknown size {}", head.id, params.size)))?;
+        let (id, seed) = (head.id, head.seed);
+        let faction_count = params.faction_count;
+        let profile = Arc::new(profile);
+        let build_profile = Arc::clone(&profile);
+        let boot = blocking(move || bootstrap::build(seed, faction_count, &build_profile, size))
+            .await?
+            .map_err(|e| corrupt(format!("game {id}: {e}")))?;
+        Ok(MatchMeta::new(
+            id,
+            seed,
+            profile,
+            &params,
+            &seat_types,
+            size,
+            boot.scene,
+        ))
+    }
+
+    /// Derives the read snapshot of stored data (on the blocking pool).
+    async fn derive(
+        &self,
+        stored: &Stored,
+        status: GameStatus,
+        previous: Option<Arc<PublishedMatch>>,
+    ) -> Result<PublishedMatch, ApiError> {
+        let head = Head {
+            status,
+            resolved_ticks: stored.head.committed_ticks,
+            last_resolved_tick: (stored.head.committed_ticks > 0).then_some(stored.head.tick),
+            state_hash: stored.state_hash.clone(),
+            version: stored.head.version,
+        };
+        let (meta, state, inbox) = (
+            Arc::clone(&stored.meta),
+            Arc::clone(&stored.state),
+            Arc::clone(&stored.inbox),
+        );
+        blocking(move || {
+            // Keep the overlay's change history when the stored head is the one in memory.
+            let same = previous.as_ref().filter(|p| {
+                p.resolved_ticks == head.resolved_ticks && p.state_hash == head.state_hash
+            });
+            PublishedMatch::derive(&meta, head, state, inbox, same.map(|p| p.overlay.as_ref())).0
+        })
+        .await
+    }
+
+    fn hydrate_ownership(&self, stored: &Stored) {
+        let ownership = &self.inner.deps.ownership;
+        for seat in &stored.seats {
+            if let Some(owner) = &seat.owner_principal
+                && ownership
+                    .bind(owner, &stored.meta.game_id, &seat.seat_id)
+                    .is_err()
+            {
+                tracing::warn!(game_id = %stored.meta.game_id, seat = %seat.seat_id, "ignoring a blank stored seat owner");
+            }
+        }
+    }
+
+    /// Puts a loaded match into the registry (evicting idle entries beyond the bound).
+    async fn install(&self, stored: Stored) -> Result<Arc<LiveMatch>, ApiError> {
+        let snapshot = self.derive(&stored, stored.head.status, None).await?;
+        self.hydrate_ownership(&stored);
+        let (published, _) = watch::channel(Arc::new(snapshot));
+        let live = Arc::new(LiveMatch {
+            meta: Arc::clone(&stored.meta),
+            published,
+            control: Arc::new(tokio::sync::Mutex::new(Control::default())),
+            stale: AtomicBool::new(false),
+            last_access_ms: AtomicU64::new(self.now_ms()),
+        });
+        let loaded = {
+            let mut map = self.live_write();
+            map.insert(stored.meta.id, Arc::clone(&live));
+            map.len()
+        };
+        metrics::gauge!(telemetry::MATCHES_LOADED).set(loaded as f64);
+        if loaded > self.max_loaded() {
+            self.evict(Duration::ZERO, loaded - self.max_loaded());
+        }
+        Ok(live)
+    }
+
+    fn max_loaded(&self) -> usize {
+        self.inner.deps.settings.matches.max_running * 2 + 256
+    }
+
+    /// Drops up to `at_most` matches without a running loop that were idle for `idle`,
+    /// least recently used first. They stay readable through the store.
+    fn evict(&self, idle: Duration, at_most: usize) -> usize {
+        let now = self.now_ms();
+        let idle_ms = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX);
+        let mut candidates: Vec<(u64, Uuid, Arc<LiveMatch>)> = self
+            .live_read()
+            .iter()
+            .map(|(id, live)| {
+                (
+                    live.last_access_ms.load(Ordering::Relaxed),
+                    *id,
+                    Arc::clone(live),
+                )
+            })
+            .filter(|(seen, _, _)| now.saturating_sub(*seen) >= idle_ms)
+            .collect();
+        candidates.sort_by_key(|(seen, id, _)| (*seen, *id));
+        let mut evicted = 0;
+        for (_, id, live) in candidates {
+            if evicted >= at_most {
+                break;
+            }
+            // An operation in progress or a running loop pins the entry.
+            let Ok(mut control) = live.control.try_lock() else {
+                continue;
+            };
+            if control.actor_alive() {
+                continue;
+            }
+            control.evicted = true;
+            self.live_write().remove(&id);
+            self.inner.deps.ownership.clear_game(&live.meta.game_id);
+            self.inner.replay.forget(id);
+            evicted += 1;
+        }
+        if evicted > 0 {
+            metrics::gauge!(telemetry::MATCHES_LOADED).set(self.loaded_count() as f64);
+            tracing::debug!(evicted, "idle matches dropped from memory");
+        }
+        evicted
+    }
+}
+
+/// Parses a game id path segment (`404` when it cannot name a match).
+///
+/// # Errors
+/// [`ApiError::NotFound`].
+pub fn parse_game_id(game_id: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(game_id).map_err(|_| ApiError::not_found("no such match"))
+}
+
+fn decode_envelope(id: Uuid, messages: &Value) -> (Inbox, BTreeMap<String, Value>) {
+    let inbox = match messages.get("outbox") {
+        Some(outbox) => serde_json::from_value(outbox.clone()).unwrap_or_else(|error| {
+            tracing::warn!(game_id = %id, %error, "unreadable stored inbox; resuming with an empty one");
+            Inbox::empty()
+        }),
+        None => Inbox::empty(),
+    };
+    let memory = messages
+        .get("seatMemory")
+        .and_then(Value::as_object)
+        .map(|map| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    (inbox, memory)
+}
+
+type ControlGuard = tokio::sync::OwnedMutexGuard<Control>;
+
+/// Who is asking for a lifecycle change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Caller {
+    /// The server itself (boot resume, demo).
+    System,
+    /// A request, with its verified principal if it has one.
+    Request(Option<String>),
+}
+
+impl MatchService {
+    /// The entry of a match with its control lock held.
+    async fn with_control(&self, id: Uuid) -> Result<(Arc<LiveMatch>, ControlGuard), ApiError> {
+        loop {
+            let live = self.entry(id).await?;
+            let control = Arc::clone(&live.control).lock_owned().await;
+            if !control.evicted {
+                return Ok((live, control));
+            }
+        }
+    }
+
+    // ---- creation ----------------------------------------------------------------
+
+    /// Applies the per-caller creation rate limit (`429` when exhausted).
+    ///
+    /// # Errors
+    /// [`ApiError::TooManyRequests`].
+    pub fn check_create_rate(&self, key: &str) -> Result<(), ApiError> {
+        let allowed = self
+            .inner
+            .limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_take(key, Instant::now());
+        if allowed {
+            Ok(())
+        } else {
+            Err(ApiError::too_many_requests(
+                "match creation rate limit reached; retry in a minute",
+            ))
+        }
+    }
+
+    /// Creates a match in `CREATED`.
+    ///
+    /// # Errors
+    /// `400` for invalid input, `404` for an unknown balance profile, `429` when the store
+    /// is full, `503` when the store is unavailable.
+    pub async fn create(&self, request: CreateMatch) -> Result<GameSummaryDto, ApiError> {
+        let this = self.clone();
+        detached(async move {
+            this.create_inner(request)
+                .await
+                .map(|live| live.published().summary(&live.meta))
+        })
+        .await
+    }
+
+    async fn create_inner(&self, request: CreateMatch) -> Result<Arc<LiveMatch>, ApiError> {
+        let cfg = &self.inner.deps.settings;
+        let seed = match request.seed {
+            Some(seed) if seed.unsigned_abs() > MAX_SAFE_SEED => {
+                return Err(ApiError::bad_request(
+                    "seed must be an integer within ±(2^53 − 1)",
+                ));
+            }
+            Some(seed) => seed,
+            None => derive_seed(),
+        };
+        let faction_count = request.faction_count.map_or(DEFAULT_FACTION_COUNT, |n| {
+            usize::try_from(n.clamp(MIN_FACTIONS as i64, MAX_FACTIONS as i64))
+                .unwrap_or(DEFAULT_FACTION_COUNT)
+        });
+        let seat_types =
+            parse_seats(&request.seats, faction_count).map_err(ApiError::bad_request)?;
+        let profile_name = request
+            .balance_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(DEFAULT_BALANCE_PROFILE);
+        let profile = BalanceProfile::embedded(profile_name)
+            .map_err(|_| ApiError::not_found("unknown balance profile"))?;
+        let size = match request
+            .size
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(name) => GalaxySize::from_name(name).ok_or_else(|| {
+                ApiError::bad_request("unknown size (allowed: [SMALL, MEDIUM, LARGE])")
+            })?,
+            None => GalaxySize::of_profile(&profile),
+        };
+        let bounds = &cfg.matches;
+        let (min_ms, max_ms) = (
+            u64::try_from(bounds.min_tick_interval.as_millis())
+                .unwrap_or(u64::MAX)
+                .max(1),
+            u64::try_from(bounds.max_tick_interval.as_millis()).unwrap_or(u64::MAX),
+        );
+        let default_ms = u64::try_from(cfg.tick.interval.as_millis()).unwrap_or(u64::MAX);
+        let tick_interval_ms = request
+            .tick_interval_ms
+            .map_or(default_ms, |ms| u64::try_from(ms).unwrap_or(0))
+            .clamp(min_ms, max_ms.max(min_ms));
+
+        let params = MatchParams {
+            faction_count,
+            seats: seat_types.iter().map(|s| s.name().to_owned()).collect(),
+            size: size.name().to_owned(),
+            tick_interval_ms,
+            created_by: request.created_by,
+            demo: request.demo,
+            victory_condition: request
+                .victory_condition
+                .map(|v| v.chars().filter(|c| !c.is_control()).take(64).collect()),
+        };
+        let profile = Arc::new(profile);
+        let build_profile = Arc::clone(&profile);
+        let (boot, snapshot) = blocking(move || {
+            let boot = bootstrap::build(seed, faction_count, &build_profile, size)?;
+            let snapshot = StateSnapshot::encode(&boot.state)
+                .map_err(|e| bootstrap::BootstrapError::Generation(e.to_string()))?;
+            Ok::<_, bootstrap::BootstrapError>((boot, snapshot))
+        })
+        .await?
+        .map_err(|error| {
+            tracing::warn!(seed, faction_count, %error, "match bootstrap failed");
+            ApiError::bad_request("this seed cannot seat the requested factions; try another seed")
+        })?;
+
+        let id = Uuid::new_v4();
+        let default_tier = self.inner.deps.agents.models().default_tier().as_str();
+        let seats = bootstrap::faction_ids(faction_count)
+            .into_iter()
+            .zip(&seat_types)
+            .map(|(faction, seat_type)| NewSeat {
+                seat_id: faction.into_string(),
+                seat_type: seat_type.name().to_owned(),
+                model_tier: default_tier.to_owned(),
+            })
+            .collect();
+        let params_json = serde_json::to_value(&params).map_err(ApiError::internal)?;
+        let state_hash = snapshot.hash().to_owned();
+        let head = self
+            .inner
+            .deps
+            .store
+            .create_match(NewMatch {
+                id,
+                initial: Arc::new(snapshot),
+                params: params_json,
+                seats,
+            })
+            .await
+            .map_err(store_error)?;
+
+        let meta = Arc::new(MatchMeta::new(
+            id,
+            seed,
+            profile,
+            &params,
+            &seat_types,
+            size,
+            boot.scene,
+        ));
+        tracing::info!(game_id = %id, seed, faction_count, profile = %meta.profile.name, seats = ?params.seats, "match created");
+        let _loading = self.inner.load_lock.lock().await;
+        self.install(Stored {
+            head,
+            meta,
+            state: Arc::new(boot.state),
+            state_hash,
+            inbox: Arc::new(Inbox::empty()),
+            seat_memory: BTreeMap::new(),
+            seats: Vec::new(),
+        })
+        .await
+    }
+
+    // ---- lifecycle ---------------------------------------------------------------
+
+    /// `CREATED → LOBBY → RUNNING` and starts the tick loop.
+    ///
+    /// # Errors
+    /// `401`/`403` when the caller may not control the match, `404`, `409` for an illegal
+    /// transition, `429` at the running-match cap.
+    pub async fn start(&self, id: Uuid, caller: Caller) -> Result<GameSummaryDto, ApiError> {
+        let this = self.clone();
+        detached(async move { this.start_inner(id, &caller).await }).await
+    }
+
+    /// `RUNNING → PAUSED` and stops the tick loop.
+    ///
+    /// # Errors
+    /// As [`MatchService::start`].
+    pub async fn pause(&self, id: Uuid, caller: Caller) -> Result<GameSummaryDto, ApiError> {
+        let this = self.clone();
+        detached(async move { this.pause_inner(id, &caller).await }).await
+    }
+
+    /// `PAUSED → RUNNING` and restarts the tick loop from the store.
+    ///
+    /// # Errors
+    /// As [`MatchService::start`].
+    pub async fn resume(&self, id: Uuid, caller: Caller) -> Result<GameSummaryDto, ApiError> {
+        let this = self.clone();
+        detached(async move { this.resume_inner(id, &caller).await }).await
+    }
+
+    /// Only the creator or a seat owner may drive a match. When `auth.require_login_for_writes`
+    /// is off, a match nobody is recorded as having created is open to anyone.
+    async fn authorize_control(&self, live: &LiveMatch, caller: &Caller) -> Result<(), ApiError> {
+        let principal = match caller {
+            Caller::System => return Ok(()),
+            Caller::Request(principal) => principal.as_deref(),
+        };
+        let open = !self.inner.deps.settings.auth.require_login_for_writes
+            && live.meta.created_by.is_none();
+        if open {
+            return Ok(());
+        }
+        let Some(principal) = principal else {
+            return Err(ApiError::unauthorized("authentication is required"));
+        };
+        if live.meta.created_by.as_deref() == Some(principal) {
+            return Ok(());
+        }
+        let seats = self
+            .inner
+            .deps
+            .store
+            .seats(live.meta.id)
+            .await
+            .map_err(store_error)?;
+        if seats
+            .iter()
+            .any(|s| s.owner_principal.as_deref() == Some(principal))
+        {
+            return Ok(());
+        }
+        Err(ApiError::forbidden(
+            "only the match creator or a seat owner may control this match",
+        ))
+    }
+
+    fn claim_slot(&self) -> Result<RunningSlot, ApiError> {
+        let max = self.inner.deps.settings.matches.max_running;
+        let running = &self.inner.running;
+        let mut current = running.load(Ordering::Acquire);
+        loop {
+            if current >= max {
+                return Err(ApiError::too_many_requests(
+                    "the server is running its maximum number of matches; retry later",
+                ));
+            }
+            match running.compare_exchange(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    metrics::gauge!(telemetry::MATCHES_RUNNING).set((current + 1) as f64);
+                    return Ok(RunningSlot(Arc::clone(running)));
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    async fn start_inner(&self, id: Uuid, caller: &Caller) -> Result<GameSummaryDto, ApiError> {
+        let (live, mut control) = self.with_control(id).await?;
+        self.authorize_control(&live, caller).await?;
+        let store = &self.inner.deps.store;
+        let mut head = store.get(id).await.map_err(store_error)?;
+        if !matches!(head.status, GameStatus::Created | GameStatus::Lobby) {
+            return Err(ApiError::conflict(format!(
+                "cannot start a match that is {}",
+                head.status
+            )));
+        }
+        let slot = self.claim_slot()?;
+        if head.status == GameStatus::Created {
+            head = store
+                .update_status(id, GameStatus::Lobby, head.version)
+                .await
+                .map_err(store_error)?;
+        }
+        store
+            .update_status(id, GameStatus::Running, head.version)
+            .await
+            .map_err(store_error)?;
+        self.launch(&live, &mut control, slot).await?;
+        Ok(live.published().summary(&live.meta))
+    }
+
+    async fn pause_inner(&self, id: Uuid, caller: &Caller) -> Result<GameSummaryDto, ApiError> {
+        let (live, mut control) = self.with_control(id).await?;
+        self.authorize_control(&live, caller).await?;
+        let store = &self.inner.deps.store;
+        let head = store.get(id).await.map_err(store_error)?;
+        if head.status != GameStatus::Running {
+            return Err(ApiError::conflict(format!(
+                "cannot pause a match that is {}",
+                head.status
+            )));
+        }
+        self.stop_actor(&live, &mut control).await;
+        // The loop is down: whatever it committed last is what gets paused.
+        let head = store.get(id).await.map_err(store_error)?;
+        let head = match head.status {
+            GameStatus::Running => store
+                .update_status(id, GameStatus::Paused, head.version)
+                .await
+                .map_err(store_error)?,
+            // The loop paused itself after a failed tick while we were stopping it.
+            GameStatus::Paused => head,
+            other => {
+                return Err(ApiError::conflict(format!(
+                    "cannot pause a match that is {other}"
+                )));
+            }
+        };
+        let snapshot = live
+            .published()
+            .with_status(GameStatus::Paused, head.version);
+        let tick = snapshot.tick;
+        live.publish(snapshot);
+        self.heartbeat(&live.meta.game_id, tick, GameStatus::Paused);
+        tracing::info!(game_id = %live.meta.game_id, tick, "match paused");
+        Ok(live.published().summary(&live.meta))
+    }
+
+    async fn resume_inner(&self, id: Uuid, caller: &Caller) -> Result<GameSummaryDto, ApiError> {
+        let (live, mut control) = self.with_control(id).await?;
+        self.authorize_control(&live, caller).await?;
+        let store = &self.inner.deps.store;
+        let head = store.get(id).await.map_err(store_error)?;
+        match head.status {
+            GameStatus::Paused => {
+                let slot = self.claim_slot()?;
+                store
+                    .update_status(id, GameStatus::Running, head.version)
+                    .await
+                    .map_err(store_error)?;
+                self.launch(&live, &mut control, slot).await?;
+            }
+            // RUNNING in the store without a loop here: a crash, a shutdown or a failed
+            // tick left it stalled. Resuming restarts the loop.
+            GameStatus::Running if !control.actor_alive() => {
+                let slot = self.claim_slot()?;
+                self.launch(&live, &mut control, slot).await?;
+            }
+            other => {
+                return Err(ApiError::conflict(format!(
+                    "cannot resume a match that is {other}"
+                )));
+            }
+        }
+        tracing::info!(game_id = %live.meta.game_id, "match resumed");
+        Ok(live.published().summary(&live.meta))
+    }
+
+    /// Stops the tick loop of a match, if it has one, and waits for it.
+    async fn stop_actor(&self, live: &LiveMatch, control: &mut Control) {
+        let Some(mut actor) = control.actor.take() else {
+            return;
+        };
+        // A full or closed channel means the loop is already on its way out.
+        let _ = actor.commands.try_send(Command::Stop);
+        if tokio::time::timeout(STOP_TIMEOUT, &mut actor.task)
+            .await
+            .is_err()
+        {
+            tracing::error!(game_id = %live.meta.game_id, "the match loop did not stop in time; aborting it");
+            actor.task.abort();
+            let _ = actor.task.await;
+            live.mark_stale();
+        }
+    }
+
+    /// Starts a tick loop from a fresh read of the store. The game row must be `RUNNING`.
+    async fn launch(
+        &self,
+        live: &Arc<LiveMatch>,
+        control: &mut Control,
+        slot: RunningSlot,
+    ) -> Result<(), ApiError> {
+        if control.actor_alive() {
+            return Err(ApiError::conflict("the match is already running"));
+        }
+        control.actor = None;
+        let deps = &self.inner.deps;
+        let stored = self
+            .read_stored(live.meta.id, Some(Arc::clone(&live.meta)))
+            .await?;
+        if stored.head.status != GameStatus::Running {
+            return Err(ApiError::conflict(format!(
+                "cannot run a match that is {}",
+                stored.head.status
+            )));
+        }
+        self.hydrate_ownership(&stored);
+
+        let mut seats: Vec<SeatHandle> = Vec::with_capacity(live.meta.seats.len());
+        for seat in &live.meta.seats {
+            let row = stored
+                .seats
+                .iter()
+                .find(|row| row.seat_id == seat.faction.as_str());
+            let handle = build_seat(&seat.faction, seat.seat_type, row, &deps.agents);
+            if let Some(memory) = stored.seat_memory.get(seat.faction.as_str())
+                && let Err(error) = handle.restore(memory).await
+            {
+                tracing::warn!(game_id = %live.meta.game_id, seat = %seat.faction, %error, "stored seat memory does not fit the seat; starting it fresh");
+            }
+            seats.push(handle);
+        }
+
+        // The engine only concludes a match whose state says RUNNING; the stored initial
+        // state says CREATED, so the first run flips it (replay applies the same rule).
+        let mut state = Arc::clone(&stored.state);
+        if stored.head.committed_ticks == 0 && state.status != GameStatus::Running {
+            let mut running = (*state).clone();
+            running.status = GameStatus::Running;
+            state = Arc::new(running);
+        }
+        let stored = Stored { state, ..stored };
+
+        let snapshot = self
+            .derive(&stored, GameStatus::Running, Some(live.published()))
+            .await?;
+        let tick = snapshot.tick;
+        live.publish(snapshot);
+        live.stale.store(false, Ordering::Release);
+
+        let (commands, inbox) = mpsc::channel(16);
+        let actor = Actor::new(
+            Arc::clone(deps),
+            Arc::clone(live),
+            inbox,
+            ActorInit {
+                seats,
+                state: Arc::clone(&stored.state),
+                inbox: Arc::clone(&stored.inbox),
+                version: stored.head.version,
+                resolved_ticks: stored.head.committed_ticks,
+            },
+        );
+        let task = self.inner.tasks.spawn(async move {
+            let exit = actor.run().await;
+            drop(slot);
+            exit
+        });
+        control.actor = Some(ActorHandle { commands, task });
+        self.heartbeat(&live.meta.game_id, tick, GameStatus::Running);
+        Ok(())
+    }
+
+    fn heartbeat(&self, game_id: &str, tick: i64, status: GameStatus) {
+        let started_at = self
+            .inner
+            .deps
+            .clock
+            .now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let body = json!({ "tick": tick, "status": status.name(), "startedAt": started_at });
+        self.inner.deps.hub.publish_with(
+            &topics::ticks(game_id),
+            Bytes::from(body.to_string()),
+            Delivery::BestEffort,
+        );
+    }
+
+    /// Tells a running loop that a seat's stored configuration changed.
+    pub(super) async fn notify_seat_changed(&self, live: &LiveMatch, seat_id: &str) {
+        let control = live.control.lock().await;
+        if let Some(actor) = control.actor.as_ref().filter(|a| !a.task.is_finished()) {
+            let _ = actor
+                .commands
+                .try_send(Command::SeatChanged(seat_id.to_owned()));
+        }
+    }
+
+    // ---- listing -----------------------------------------------------------------
+
+    /// The `GameSummary` of a stored head (no state is loaded).
+    #[must_use]
+    pub fn summary_of(head: &GameSummary) -> GameSummaryDto {
+        let faction_count = head
+            .params
+            .get("factionCount")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0)
+            .min(MAX_FACTIONS);
+        GameSummaryDto {
+            game_id: head.id.to_string(),
+            game_seed: head.seed,
+            status: head.status.name(),
+            tick: public_tick(head),
+            balance_profile: head.balance_profile.clone(),
+            factions: bootstrap::faction_ids(faction_count)
+                .into_iter()
+                .map(stellar_engine::state::FactionId::into_string)
+                .collect(),
+        }
+    }
+
+    /// Matches, newest first.
+    ///
+    /// # Errors
+    /// `503` when the store is unavailable.
+    pub async fn list(
+        &self,
+        status: Option<GameStatus>,
+        limit: u32,
+    ) -> Result<Vec<GameSummaryDto>, ApiError> {
+        let heads = self
+            .inner
+            .deps
+            .store
+            .list(status, limit.clamp(1, MAX_GAMES_PAGE))
+            .await
+            .map_err(store_error)?;
+        Ok(heads.iter().map(Self::summary_of).collect())
+    }
+
+    // ---- boot, upkeep, shutdown ----------------------------------------------------
+
+    /// Resumes stored matches, starts the demo match when configured, and starts the
+    /// janitor. Readiness reports "booted" once this has returned.
+    pub async fn boot(&self) {
+        let resumed = self.resume_stored().await;
+        if self.inner.deps.settings.demo.autostart
+            && let Err(error) = self.ensure_demo().await
+        {
+            tracing::error!(%error, "the demo match could not be started");
+        }
+        let this = self.clone();
+        self.inner.tasks.spawn(async move { this.janitor().await });
+        self.inner.booted.store(true, Ordering::Release);
+        tracing::info!(
+            store = self.inner.deps.store.kind(),
+            resumed,
+            running = self.running_count(),
+            "match service ready"
+        );
+    }
+
+    /// Restarts the loop of every match the store says is `RUNNING` (paused ones are loaded
+    /// and stay paused). Returns how many loops were started.
+    async fn resume_stored(&self) -> usize {
+        let store = &self.inner.deps.store;
+        let mut after = None;
+        let mut resumed = 0;
+        loop {
+            let page = match store.list_resumable(after, MAX_GAMES_PAGE).await {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::error!(%error, "could not list resumable matches");
+                    break;
+                }
+            };
+            let Some(last) = page.last() else { break };
+            after = Some(last.id);
+            let full = page.len() >= MAX_GAMES_PAGE as usize;
+            for head in page {
+                if self.inner.deps.shutdown.is_cancelled() {
+                    return resumed;
+                }
+                let outcome = match head.status {
+                    GameStatus::Running => self.resume(head.id, Caller::System).await.map(|_| true),
+                    _ => self.entry(head.id).await.map(|_| false),
+                };
+                match outcome {
+                    Ok(true) => {
+                        resumed += 1;
+                        tracing::info!(game_id = %head.id, tick = public_tick(&head), "match resumed from the store");
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::error!(game_id = %head.id, %error, "a stored match could not be resumed");
+                    }
+                }
+            }
+            if !full {
+                break;
+            }
+        }
+        resumed
+    }
+
+    /// Creates and starts the demo match unless a resumable one already exists.
+    async fn ensure_demo(&self) -> Result<(), ApiError> {
+        let store = &self.inner.deps.store;
+        let mut after = None;
+        loop {
+            let page = store
+                .list_resumable(after, MAX_GAMES_PAGE)
+                .await
+                .map_err(store_error)?;
+            if let Some(existing) = page
+                .iter()
+                .find(|g| g.params.get("demo").and_then(Value::as_bool) == Some(true))
+            {
+                tracing::info!(game_id = %existing.id, status = %existing.status, "reusing the existing demo match");
+                return Ok(());
+            }
+            match page.last() {
+                Some(last) if page.len() >= MAX_GAMES_PAGE as usize => after = Some(last.id),
+                _ => break,
+            }
+        }
+        let demo = &self.inner.deps.settings.demo;
+        let profile = match demo.balance_profile.as_str() {
+            // The historical default name of the demo profile.
+            "default" | "" => DEFAULT_BALANCE_PROFILE.to_owned(),
+            name => name.to_owned(),
+        };
+        let live = self
+            .create_inner(CreateMatch {
+                seed: Some(i64::try_from(demo.seed).unwrap_or(0)),
+                faction_count: Some(i64::from(demo.faction_count)),
+                balance_profile: Some(profile),
+                size: None,
+                tick_interval_ms: demo
+                    .tick_interval
+                    .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
+                victory_condition: None,
+                seats: Vec::new(),
+                created_by: None,
+                demo: true,
+            })
+            .await?;
+        self.start(live.meta.id, Caller::System).await?;
+        tracing::info!(game_id = %live.meta.game_id, "demo match started");
+        Ok(())
+    }
+
+    async fn janitor(&self) {
+        let idle = self.inner.deps.settings.matches.idle_evict_after;
+        let mut tick =
+            tokio::time::interval(JANITOR_PERIOD.min(idle.max(Duration::from_millis(50))));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = self.inner.deps.shutdown.cancelled() => break,
+                _ = tick.tick() => {
+                    self.evict(idle, usize::MAX);
+                    // Reconcile matches whose loop stopped on a failed tick.
+                    let stale: Vec<Arc<LiveMatch>> = self
+                        .live_read()
+                        .values()
+                        .filter(|live| live.stale.load(Ordering::Acquire))
+                        .cloned()
+                        .collect();
+                    for live in stale {
+                        let _ = self.refresh(&live).await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Waits for every match loop to finish its in-flight tick and exit (bounded by `grace`),
+    /// then stops queued model calls. Call after the shutdown token is cancelled.
+    pub async fn drain(&self, grace: Duration) {
+        self.inner.tasks.close();
+        if tokio::time::timeout(grace, self.inner.tasks.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                ?grace,
+                "match loops still running at the end of the shutdown grace period"
+            );
+        }
+        self.inner.deps.agents.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derived_seeds_fit_a_json_number() {
+        for _ in 0..1000 {
+            let seed = derive_seed();
+            assert!((0..=MAX_SAFE_SEED as i64).contains(&seed));
+        }
+    }
+
+    #[test]
+    fn the_create_limiter_refills_per_minute() {
+        let mut limiter = CreateLimiter {
+            per_minute: 2.0,
+            buckets: HashMap::new(),
+        };
+        let start = Instant::now();
+        assert!(limiter.try_take("alice", start));
+        assert!(limiter.try_take("alice", start));
+        assert!(!limiter.try_take("alice", start));
+        assert!(limiter.try_take("bob", start), "keys are independent");
+        assert!(limiter.try_take("alice", start + Duration::from_secs(31)));
+        assert!(!limiter.try_take("alice", start + Duration::from_secs(32)));
+    }
+}

@@ -1,5 +1,6 @@
 import {
   SPECTRAL_PALETTE,
+  activeSystemIdOf,
   type GalaxyDrawLayer,
   type RenderScene,
   type RenderStar,
@@ -467,7 +468,7 @@ export class CanvasDrawLayer implements GalaxyDrawLayer {
     const DPR = view.dpr;
     ctx.save();
     for (const st of scene.stars) {
-      if (st.activeSystemId === null) {
+      if (activeSystemIdOf(st) === null) {
         continue;
       }
       const p = view.w2s(st.x, st.y);

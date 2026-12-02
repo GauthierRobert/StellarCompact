@@ -17,7 +17,10 @@ use super::ledger::SpendLedger;
 /// Resolves the ordered diplomatic-state slice; any other action is skipped.
 ///
 /// * `ProposeTreaty` records a `PROPOSED` treaty under a minted id
-///   (`treaty:<from>:<to>:<type>:<tick>:<submissionOrder>`).
+///   (`treaty:<from>:<to>:<type>:<tick>:<submissionOrder>`) — unless a
+///   proposed or active treaty of that type between the two already exists, or
+///   the proposal is to oneself or an unknown faction: then nothing happens,
+///   which also bounds the ledger at one treaty per pair and type.
 /// * `AcceptTreaty` activates a proposed treaty and emits `TreatySigned` (plus
 ///   `AllianceFormed` for an alliance); `DeclineTreaty` expires it.
 /// * `BreakTreaty` marks an active treaty broken, costs the breaker reputation
@@ -25,7 +28,12 @@ use super::ledger::SpendLedger;
 ///   `TreatyBroken`.
 /// * `DeclareWar` records the war, costs the declarer the unprovoked-war
 ///   penalty and emits `WarDeclared`; declaring an existing war does nothing.
-/// * `Tribute` escrows the resources from the actor and credits the recipient.
+/// * `Tribute` moves the resources from the actor to the recipient through the
+///   ledger, all or nothing: a tribute the actor cannot cover in full this
+///   tick (or that is not a real amount, or names an unknown recipient) does
+///   not happen.
+///
+/// Before the slice, the treaty ledger is swept (see [`sweep_treaties`]).
 pub fn resolve(
     state: &mut GameState,
     slice: &[impl Borrow<SubmittedAction>],
@@ -34,6 +42,7 @@ pub fn resolve(
     ledger: &mut SpendLedger,
     events: &mut Vec<PublicEvent>,
 ) {
+    sweep_treaties(state, tick);
     for sa in slice {
         let sa = sa.borrow();
         let actor = &sa.actor;
@@ -62,7 +71,7 @@ pub fn resolve(
             Action::DeclareWar { target } => {
                 declare_war(state, actor, target, tick, profile, events)
             }
-            Action::Tribute { to, resources } => tribute(actor, to, *resources, ledger),
+            Action::Tribute { to, resources } => tribute(state, actor, to, *resources, ledger),
             Action::Explore { .. }
             | Action::Colonize { .. }
             | Action::Build { .. }
@@ -101,6 +110,19 @@ fn propose_treaty(
     tick: i64,
     submission_order: u32,
 ) {
+    if actor == to || !state.factions.contains_key(actor) || !state.factions.contains_key(to) {
+        return;
+    }
+    let exists = state.treaties.values().any(|t| {
+        t.treaty_type == treaty_type
+            && matches!(t.status, TreatyStatus::Proposed | TreatyStatus::Active)
+            && t.parties.len() == 2
+            && t.parties.contains(actor)
+            && t.parties.contains(to)
+    });
+    if exists {
+        return;
+    }
     let id = TreatyId::new(format!(
         "treaty:{actor}:{to}:{}:{tick}:{submission_order}",
         treaty_type.config_key()
@@ -123,10 +145,26 @@ fn accept_treaty(
     tick: i64,
     events: &mut Vec<PublicEvent>,
 ) {
-    let Some(treaty) = state.treaties.get_mut(treaty_id) else {
+    let Some(treaty) = state.treaties.get(treaty_id) else {
         return;
     };
     if treaty.status != TreatyStatus::Proposed {
+        return;
+    }
+    // A second treaty of the same type between the same parties would stack
+    // its benefits (and announce the same alliance twice): the first stands.
+    let duplicate = state.treaties.values().any(|other| {
+        other.id != *treaty_id
+            && other.status == TreatyStatus::Active
+            && other.treaty_type == treaty.treaty_type
+            && other.parties.len() == treaty.parties.len()
+            && other.parties.iter().all(|p| treaty.parties.contains(p))
+    });
+    let Some(treaty) = state.treaties.get_mut(treaty_id) else {
+        return;
+    };
+    if duplicate {
+        treaty.status = TreatyStatus::Expired;
         return;
     }
     events.push(PublicEvent::TreatySigned {
@@ -206,9 +244,40 @@ fn declare_war(
     });
 }
 
-fn tribute(actor: &FactionId, to: &FactionId, resources: ResourceBundle, ledger: &mut SpendLedger) {
-    ledger.escrow(actor, resources);
-    ledger.credit(to, resources);
+fn tribute(
+    state: &GameState,
+    actor: &FactionId,
+    to: &FactionId,
+    resources: ResourceBundle,
+    ledger: &mut SpendLedger,
+) {
+    let Some(giver) = state.factions.get(actor) else {
+        return;
+    };
+    if actor == to || !state.factions.contains_key(to) {
+        return;
+    }
+    // All or nothing, against what the giver still has this tick: two
+    // tributes cannot hand over the same resources twice.
+    let _paid = ledger.try_transfer(actor, giver.stockpiles, to, resources);
+}
+
+/// The start-of-tick sweep that keeps the treaty ledger bounded and current,
+/// in treaty-id order:
+///
+/// * a treaty that was already terminal (`EXPIRED`, `BROKEN`) when the tick
+///   began is dropped — it stayed visible for the one tick after it ended;
+/// * a `PROPOSED` or `ACTIVE` treaty whose `expiresTick` has passed
+///   becomes `EXPIRED` (and is dropped by the next tick's sweep).
+pub fn sweep_treaties(state: &mut GameState, tick: i64) {
+    state
+        .treaties
+        .retain(|_, treaty| !matches!(treaty.status, TreatyStatus::Expired | TreatyStatus::Broken));
+    for treaty in state.treaties.values_mut() {
+        if treaty.expires_tick < tick {
+            treaty.status = TreatyStatus::Expired;
+        }
+    }
 }
 
 fn adjust_reputation(state: &mut GameState, id: &FactionId, delta: f64) {

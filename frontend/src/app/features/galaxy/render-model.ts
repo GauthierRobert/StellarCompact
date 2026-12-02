@@ -107,8 +107,19 @@ export interface RenderStar {
   readonly sz: number;
   /** Giant flag: 1 if a luminous giant (longer diffraction spikes), else 0. */
   readonly g: number;
-  /** Live system id if promoted (activeSystemId), else null (procedural scenery). */
+  /**
+   * Live system id stamped by the in-process demo world only, else null. Server
+   * tiles never carry it (an immutable tile cannot hold a pointer that changes
+   * during a match): a server star becomes active through the overlay join on
+   * `starId`, which sets {@link RenderStar.systemId}.
+   */
   readonly activeSystemId: number | null;
+  /**
+   * The live system this star currently is, set by joining the overlay's
+   * `starId` to this star's `starId` (see overlay-layer `activateStars`).
+   * Absent for pure scenery.
+   */
+  readonly systemId?: string;
   /**
    * LOD cross-fade weight in [0,1]. 1 = fully shown; <1 during a zoom-boundary
    * transition while this star's tile-level fades in/out. Defaults to 1 (no
@@ -116,6 +127,17 @@ export interface RenderStar {
    * brightness/alpha by this so the two blended levels never pop.
    */
   readonly a?: number;
+}
+
+/**
+ * The live system id of a rendered star, or null for pure scenery: the overlay
+ * join (`systemId`) for server stars, the demo world's `activeSystemId` otherwise.
+ */
+export function activeSystemIdOf(star: RenderStar): string | null {
+  if (star.systemId !== undefined) {
+    return star.systemId;
+  }
+  return star.activeSystemId === null ? null : String(star.activeSystemId);
 }
 
 /** A density impostor from an aggregate (coarse-zoom) tile. */
@@ -143,7 +165,7 @@ export interface RenderColorStats {
  * A single active-overlay mark to composite ON TOP of a rendered star (E8-06).
  *
  * Built by joining an `OverlayStore` `SystemOverlay` to the rendered star that
- * carries the matching `activeSystemId` (join-by-system-id), so the mark always
+ * is that system (joined on the catalog star id), so the mark always
  * sits at the star's *world* position. The renderer draws these in a separate
  * compositing pass over the instanced star field — the heavy star tiles never
  * carry this live state (they stay CDN-cacheable; see lod-tiling skill).

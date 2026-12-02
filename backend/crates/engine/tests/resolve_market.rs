@@ -254,12 +254,16 @@ fn expired_order_does_not_match() {
     let mut expired = sell("s", hub1(), 10.0, 2.0, 1);
     expired.expires_tick = 4;
     let after = resolve_market(usual(vec![expired, buy("b", hub1(), 10.0, 3.0, 2)]));
-    assert_eq!(
-        order(&after, "s").status,
-        OrderStatus::Open,
-        "expired order never matches"
+    assert!(
+        !after.market_orders.contains_key(&MarketOrderId::new("s")),
+        "an order already expired when the tick began is dropped from the book"
     );
-    assert_eq!(order(&after, "b").status, OrderStatus::Open);
+    assert_eq!(
+        order(&after, "b").status,
+        OrderStatus::Open,
+        "and it never matched"
+    );
+    close(order(&after, "b").quantity, 10.0);
 }
 
 #[test]

@@ -29,6 +29,7 @@ import { TileManager, viewKey, type LayeredScene } from './tile-manager';
 import { CanvasDrawLayer, proceduralPlanets } from './canvas-draw-layer';
 import { WebglDrawLayer } from './webgl-draw-layer';
 import {
+  activateStars,
   buildFogReveals,
   buildOverlayMarks,
   buildOverlayRoutes,
@@ -48,6 +49,7 @@ import {
 } from './sectors';
 import {
   SPECTRAL_ORDER,
+  activeSystemIdOf,
   type GalaxyDrawLayer,
   type RenderAggregate,
   type RenderFog,
@@ -286,6 +288,12 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
 
   // resolved render-input from the most recent tile fetch
   private sceneStars: readonly RenderStar[] = [];
+  /** Memo of {@link joinedStars}: the tile stars stamped with their live system. */
+  private joinedMemo: {
+    stars: readonly RenderStar[];
+    systems: readonly SystemOverlay[];
+    value: readonly RenderStar[];
+  } | null = null;
   private sceneAggregates: readonly RenderAggregate[] = [];
 
   // sector grid hover (only tracked while the grid overlay is enabled)
@@ -667,8 +675,8 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     const w2s = this.camera.w2s();
     let best: RenderStar | null = null;
     let bestD = 26 * 26; // screen px hit radius (squared)
-    for (const st of this.sceneStars) {
-      if (st.activeSystemId === null) {
+    for (const st of this.joinedStars()) {
+      if (activeSystemIdOf(st) === null) {
         continue;
       }
       const px = w2s.x(st.x);
@@ -799,7 +807,7 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
 
   /** Compose a SelectedSystemInfo for a tapped active star (display-only). */
   private toSelectedSystem(star: RenderStar): SelectedSystemInfo {
-    const idStr = String(star.activeSystemId);
+    const idStr = activeSystemIdOf(star) ?? '';
     const ov = this.overlay.getSystem(idStr);
     const demoSys = this.demo.systemById(idStr);
     const name = demoSys?.name ?? `System ${idStr}`;
@@ -1039,7 +1047,7 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     }
     const overlay = this.buildOverlay();
     return {
-      stars: this.sceneStars,
+      stars: this.joinedStars(),
       aggregates: this.sceneAggregates,
       routes: overlay.routes,
       overlayMarks: overlay.marks,
@@ -1152,6 +1160,22 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
   }
 
   /**
+   * The visible tile stars, with those that are live systems stamped with their
+   * system id (joined to the overlay on the catalog star id). Memoised on the
+   * star-set and overlay identities, so it is rebuilt only when either changes.
+   */
+  private joinedStars(): readonly RenderStar[] {
+    const systems = this.overlay.allSystems();
+    const m = this.joinedMemo;
+    if (m && m.stars === this.sceneStars && m.systems === systems) {
+      return m.value;
+    }
+    const value = activateStars(this.sceneStars, systems);
+    this.joinedMemo = { stars: this.sceneStars, systems, value };
+    return value;
+  }
+
+  /**
    * Join the active overlay to the visible star field by system id (E8-06).
    * Indexes the visible promoted stars once, then asks the pure overlay-layer
    * helpers to produce ownership/fleet/blockade marks and route segments. The
@@ -1216,7 +1240,7 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
         fog: { enabled: fogEnabled, reveals: [] },
       };
     }
-    const byId = indexStarsBySystemId(this.sceneStars);
+    const byId = indexStarsBySystemId(this.sceneStars, systems);
     const colourOf = (id: string) => this.factions.getById(id)?.colour;
     return {
       marks: this.settings.showConflict()

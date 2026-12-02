@@ -12,7 +12,7 @@
 //! `/api` responses default to `Cache-Control: no-store`; a handler that wants caching (tiles)
 //! simply sets its own `Cache-Control`.
 
-use std::{net::SocketAddr, path::Path, time::Duration};
+use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 use axum::{
     Router,
@@ -38,7 +38,9 @@ use crate::{
     auth,
     config::{ConfigError, ServerSettings, Settings},
     error::ApiError,
-    health, stomp,
+    health::{self, ReadinessCheck},
+    matches::{self, MatchService, MatchStore, PostgresStore, StoreError},
+    stomp,
     telemetry::{self, REQUEST_ID_HEADER},
     tiles,
 };
@@ -52,12 +54,18 @@ pub enum ServeError {
     /// The listener could not be bound, or the accept loop failed.
     #[error("server I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// The database could not be reached or migrated at boot.
+    #[error("match store error: {0}")]
+    Store(#[from] StoreError),
 }
 
 /// Every REST route of the foundation, relative to `/api`.
 /// **Extension seam:** merge new route groups here.
 pub fn api_routes() -> Router<AppState> {
-    Router::new().merge(auth::routes()).merge(tiles::routes())
+    Router::new()
+        .merge(auth::routes())
+        .merge(tiles::routes())
+        .merge(matches::api::routes())
 }
 
 /// The complete application router with the default routes.
@@ -286,12 +294,71 @@ async fn shutdown_signal() {
     }
 }
 
-/// Boots the default server from `settings` and runs until SIGINT/SIGTERM.
+/// Ready once the match store answers.
+#[derive(Debug)]
+struct StoreReady(Arc<dyn MatchStore>);
+
+#[async_trait::async_trait]
+impl ReadinessCheck for StoreReady {
+    async fn check(&self) -> Result<(), String> {
+        self.0.ping().await.map_err(|e| e.to_string())
+    }
+}
+
+/// Ready once stored matches were resumed (and the demo match, if any, started).
+#[derive(Debug)]
+struct BootReady(MatchService);
+
+#[async_trait::async_trait]
+impl ReadinessCheck for BootReady {
+    async fn check(&self) -> Result<(), String> {
+        if self.0.booted() {
+            Ok(())
+        } else {
+            Err("matches are still being resumed".to_owned())
+        }
+    }
+}
+
+/// Boots the default server from `settings` and runs until SIGINT/SIGTERM: connects and
+/// migrates the database when `database.url` is set (in-memory store otherwise), resumes
+/// stored matches in the background (`/readyz` is 503 until that is done), serves, drains.
 ///
 /// # Errors
-/// [`ServeError`] on invalid configuration or when the listener cannot be bound.
+/// [`ServeError`] on invalid configuration, an unreachable database, or when the listener
+/// cannot be bound.
 pub async fn serve(settings: Settings) -> Result<(), ServeError> {
-    let state = AppState::new(settings)?;
+    settings.validate()?;
+    let postgres = match &settings.database.url {
+        Some(url) => {
+            let store = PostgresStore::connect(
+                url.expose(),
+                settings.database.max_connections,
+                settings.matches.keyframe_interval,
+            )
+            .await?;
+            tracing::info!("database connected and migrated");
+            Some(Arc::new(store))
+        }
+        None => {
+            tracing::warn!(
+                "database.url is not set: matches are kept in memory and lost on restart"
+            );
+            None
+        }
+    };
+    let mut builder = AppState::builder(settings);
+    if let Some(store) = &postgres {
+        builder = builder.store(store.clone());
+    }
+    let state = builder.build()?;
+    state
+        .readiness
+        .register("store", Arc::new(StoreReady(state.matches.store().clone())));
+    state
+        .readiness
+        .register("matches", Arc::new(BootReady(state.matches.clone())));
+
     let listener = TcpListener::bind(state.settings.server.bind).await?;
     let shutdown = state.shutdown.clone();
     tokio::spawn(async move {
@@ -299,13 +366,20 @@ pub async fn serve(settings: Settings) -> Result<(), ServeError> {
         tracing::info!("shutdown signal received");
         shutdown.cancel();
     });
+    let matches = state.matches.clone();
+    tokio::spawn(async move { matches.boot().await });
     let router = build_router(state.clone());
-    serve_on(listener, state, router).await
+    let result = serve_on(listener, state, router).await;
+    if let Some(store) = postgres {
+        store.close().await;
+    }
+    result
 }
 
 /// Serves `router` on `listener` until `state.shutdown` is cancelled, then drains:
 /// the listener stops accepting, live STOMP sessions receive an ERROR frame and a close,
-/// in-flight requests finish — all bounded by `server.shutdown_grace`.
+/// in-flight requests finish, match loops commit their in-flight tick — all bounded by
+/// `server.shutdown_grace`.
 ///
 /// **Extension seam:** build your own state/router (extra routes, match service, …) and call
 /// this instead of [`serve`].
@@ -325,6 +399,7 @@ pub async fn serve_on(
     }
 
     let sessions = state.sessions.clone();
+    let matches = state.matches.clone();
     let drain = async {
         axum::serve(
             listener,
@@ -334,6 +409,8 @@ pub async fn serve_on(
         .await?;
         sessions.close();
         sessions.wait().await;
+        // Match loops finish (and commit) their in-flight tick before the process exits.
+        matches.drain(grace).await;
         Ok::<(), std::io::Error>(())
     };
     let deadline = async {

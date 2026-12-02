@@ -11,13 +11,14 @@ use crate::{
     clock::{Clock, SystemClock},
     config::{ConfigError, Settings},
     health::Readiness,
-    ownership::{InMemoryOwnershipRegistry, OwnershipLookup, OwnershipRegistry},
-    stomp::{
-        AppMessageHandler, DefaultSubscriptionPolicy, Hub, HubConfig, NoopAppMessageHandler,
-        SubscriptionAuthorizer,
+    matches::{
+        AgentRuntime, Deps, MatchService, MatchStore, MemoryStore,
+        live::{MatchSubscriptionAuthorizer, SpectateHandler, active_index},
     },
+    ownership::{InMemoryOwnershipRegistry, OwnershipLookup, OwnershipRegistry},
+    stomp::{AppMessageHandler, DefaultSubscriptionPolicy, Hub, HubConfig, SubscriptionAuthorizer},
     telemetry,
-    tiles::{ActiveSystemIndex, NoActiveSystems, TileCache},
+    tiles::{ActiveSystemIndex, TileCache},
 };
 
 /// Everything handlers and background tasks share. Cloning is cheap: every field is an `Arc`
@@ -55,6 +56,8 @@ pub struct AppState {
     /// Which procedural stars are live systems. Supplied by the match service; never an
     /// input of a cached tile body (see [`ActiveSystemIndex`]).
     pub active_systems: Arc<dyn ActiveSystemIndex>,
+    /// The match service: registry of live matches over the [`MatchStore`].
+    pub matches: MatchService,
 }
 
 impl AppState {
@@ -78,6 +81,8 @@ impl AppState {
             shutdown: None,
             tiles: None,
             active_systems: None,
+            store: None,
+            agents: None,
         }
     }
 }
@@ -93,6 +98,8 @@ pub struct AppStateBuilder {
     shutdown: Option<CancellationToken>,
     tiles: Option<TileCache>,
     active_systems: Option<Arc<dyn ActiveSystemIndex>>,
+    store: Option<Arc<dyn MatchStore>>,
+    agents: Option<AgentRuntime>,
 }
 
 impl AppStateBuilder {
@@ -146,6 +153,20 @@ impl AppStateBuilder {
         self
     }
 
+    /// Sets the match store (default: a bounded [`MemoryStore`]).
+    #[must_use]
+    pub fn store(mut self, store: Arc<dyn MatchStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// Sets the model runtime of LLM seats (default: built from `settings.agent`).
+    #[must_use]
+    pub fn agents(mut self, agents: AgentRuntime) -> Self {
+        self.agents = Some(agents);
+        self
+    }
+
     /// Validates the settings and assembles the state.
     ///
     /// # Errors
@@ -174,19 +195,44 @@ impl AppStateBuilder {
         let ownership = self
             .ownership
             .unwrap_or_else(|| Arc::new(InMemoryOwnershipRegistry::new()));
+        let shutdown = self.shutdown.unwrap_or_default();
+        let settings = Arc::new(self.settings);
+        let store = self.store.unwrap_or_else(|| {
+            Arc::new(MemoryStore::new(
+                settings.matches.memory_store_max_games,
+                settings.matches.keyframe_interval,
+            ))
+        });
+        let agents = match self.agents {
+            Some(agents) => agents,
+            None => AgentRuntime::from_settings(&settings.agent)?,
+        };
+        let matches = MatchService::new(Deps {
+            settings: settings.clone(),
+            store,
+            hub: hub.clone(),
+            ownership: ownership.clone(),
+            clock: clock.clone(),
+            agents,
+            shutdown: shutdown.clone(),
+        });
         let authorizer = self.authorizer.unwrap_or_else(|| {
             let lookup: Arc<dyn OwnershipLookup> = ownership.clone();
-            Arc::new(DefaultSubscriptionPolicy::new(lookup))
+            Arc::new(MatchSubscriptionAuthorizer::new(
+                matches.clone(),
+                DefaultSubscriptionPolicy::new(lookup),
+            ))
         });
         let tiles = self
             .tiles
-            .unwrap_or_else(|| TileCache::new(self.settings.tiles.cache_capacity));
+            .unwrap_or_else(|| TileCache::new(settings.tiles.cache_capacity));
         Ok(AppState {
             tiles,
             active_systems: self
                 .active_systems
-                .unwrap_or_else(|| Arc::new(NoActiveSystems)),
-            settings: Arc::new(self.settings),
+                .unwrap_or_else(|| active_index(&matches)),
+            matches,
+            settings,
             clock,
             jwt,
             hub,
@@ -194,12 +240,18 @@ impl AppStateBuilder {
             authorizer,
             app_messages: self
                 .app_messages
-                .unwrap_or_else(|| Arc::new(NoopAppMessageHandler)),
+                .unwrap_or_else(|| Arc::new(SpectateHandler)),
             readiness: Readiness::default(),
-            shutdown: self.shutdown.unwrap_or_default(),
+            shutdown,
             sessions: TaskTracker::new(),
             metrics: telemetry::metrics_handle(),
         })
+    }
+}
+
+impl FromRef<AppState> for MatchService {
+    fn from_ref(state: &AppState) -> Self {
+        state.matches.clone()
     }
 }
 

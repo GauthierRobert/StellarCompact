@@ -17,6 +17,20 @@
 //! 3. Every resource spend and gain recorded in the tick-wide [`SpendLedger`]
 //!    is settled once, per faction, floored at zero.
 //!
+//! Around the steps, the state is kept bounded: market orders that were
+//! already closed or expired when the tick began are dropped before step 1
+//! (treaties are swept the same way by the diplomatic step), and fleets left
+//! with no ships are removed after the last step.
+//!
+//! # Trust
+//!
+//! The batch is expected to be validated, but nothing here relies on it for
+//! safety: every step re-checks what it needs (ownership, affordability
+//! against the ledger, real amounts) and treats anything it cannot apply as a
+//! no-op. The resolver never panics, never produces a negative or non-finite
+//! stockpile from finite input, and never moves a resource except through the
+//! ledger.
+//!
 //! The resolver does not advance `GameState::tick`; the caller does, after
 //! committing the result.
 //!
@@ -59,7 +73,7 @@ use crate::map::LaneNetwork;
 use crate::state::{FactionId, GameState, PlanetId, SystemId};
 
 pub use event::PublicEvent;
-pub use ledger::SpendLedger;
+pub use ledger::{LedgerFlows, SpendLedger};
 pub use movement::PendingBattle;
 pub use scoring::{FactionScore, Scoring};
 pub use victory::VictoryEvaluation;
@@ -228,8 +242,22 @@ pub struct ResolveResult {
     pub events: Vec<PublicEvent>,
 }
 
+/// [`ResolveResult`] together with the tick's settled ledger, for audits and
+/// conservation checks (see [`Resolver::resolve_audited`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolveAudit {
+    /// What [`Resolver::resolve_result`] returns for the same input.
+    pub result: ResolveResult,
+    /// Every escrow, credit and transfer of the tick, as settled into
+    /// `result.state`.
+    pub ledger: SpendLedger,
+}
+
 /// What every step shares during one tick.
 struct StepContext<'a> {
+    /// The factions already eliminated when the tick began (they are not
+    /// announced again).
+    eliminated_before: std::collections::BTreeSet<FactionId>,
     profile: &'a BalanceProfile,
     seed: i64,
     tick: i64,
@@ -254,12 +282,33 @@ impl Resolver {
     /// * `network` — the lane graph; with [`LaneNetwork::empty`] no fleet moves.
     #[must_use]
     pub fn resolve_result(
-        mut state: GameState,
+        state: GameState,
         validated_actions: &[SubmittedAction],
         profile: &BalanceProfile,
         seed: i64,
         network: &LaneNetwork,
     ) -> ResolveResult {
+        Self::resolve_audited(state, validated_actions, profile, seed, network).result
+    }
+
+    /// [`resolve_result`](Self::resolve_result), also returning the tick's
+    /// ledger: per faction,
+    /// `after = max(0, before + credited - escrowed)`, and over all factions
+    /// `sum(after) = sum(before) + minted - burned + sum(shortfall)` (see
+    /// [`SpendLedger::flows`] and [`SpendLedger::shortfall`]). Influence is the
+    /// one stockpile component that also changes outside the ledger (accrual
+    /// and decay in the influence step).
+    #[must_use]
+    pub fn resolve_audited(
+        mut state: GameState,
+        validated_actions: &[SubmittedAction],
+        profile: &BalanceProfile,
+        seed: i64,
+        network: &LaneNetwork,
+    ) -> ResolveAudit {
+        let eliminated_before = victory::eliminated(&state, profile);
+        prune_closed_orders(&mut state);
+
         let mut ordered: Vec<&SubmittedAction> = validated_actions
             .iter()
             .filter(|sa| sa.step().is_some())
@@ -267,6 +316,7 @@ impl Resolver {
         ordered.sort_by(|a, b| resolution_order(a, b));
 
         let mut ctx = StepContext {
+            eliminated_before,
             profile,
             seed,
             tick: state.tick,
@@ -285,11 +335,16 @@ impl Resolver {
             apply_step(step, &mut state, slice, &mut ctx);
         }
 
+        prune_dead_fleets(&mut state);
+
         // The single settlement pass: stockpile + credited - escrowed, floored at 0.
         ctx.ledger.settle_into(&mut state);
-        ResolveResult {
-            state,
-            events: ctx.events,
+        ResolveAudit {
+            result: ResolveResult {
+                state,
+                events: ctx.events,
+            },
+            ledger: ctx.ledger,
         }
     }
 
@@ -365,24 +420,36 @@ fn apply_step(
                     &mut ctx.events,
                 );
             }
-            combat::resolve(
-                state,
-                slice,
-                ctx.seed,
-                ctx.tick,
-                ctx.profile,
-                &mut ctx.events,
-            );
+            // One at a time: a fleet in range when the step begins may be
+            // destroyed by an earlier assault of the same step.
+            for sa in slice {
+                if combat::kinetic_action_in_range(state, ctx.network, &sa.action) {
+                    combat::resolve(
+                        state,
+                        std::slice::from_ref(sa),
+                        ctx.seed,
+                        ctx.tick,
+                        ctx.profile,
+                        &mut ctx.events,
+                    );
+                }
+            }
         }
-        ResolutionStep::Interdiction => interdiction::resolve(
-            state,
-            slice,
-            ctx.seed,
-            ctx.tick,
-            ctx.profile,
-            &mut ctx.ledger,
-            &mut ctx.events,
-        ),
+        ResolutionStep::Interdiction => {
+            for sa in slice {
+                if combat::kinetic_action_in_range(state, ctx.network, &sa.action) {
+                    interdiction::resolve(
+                        state,
+                        std::slice::from_ref(sa),
+                        ctx.seed,
+                        ctx.tick,
+                        ctx.profile,
+                        &mut ctx.ledger,
+                        &mut ctx.events,
+                    );
+                }
+            }
+        }
         ResolutionStep::Development => {
             // Begins precede the sweep: an item queued this tick also receives
             // this tick's progress.
@@ -396,7 +463,9 @@ fn apply_step(
         }
         ResolutionStep::Production => economy::resolve(state, ctx.profile, &mut ctx.ledger),
         ResolutionStep::Influence => influence::resolve(state, ctx.profile),
-        ResolutionStep::Events => victory::evaluate(state, ctx.profile, &mut ctx.events),
+        ResolutionStep::Events => {
+            victory::evaluate_since(state, ctx.profile, &mut ctx.events, &ctx.eliminated_before)
+        }
     }
 }
 
@@ -459,19 +528,7 @@ fn apply_action(state: &mut GameState, sa: &SubmittedAction, ctx: &mut StepConte
                 tick: ctx.tick,
             });
         }
-        Action::Colonize {
-            planet,
-            via_fleet: _,
-        } => {
-            // Ownership does not transfer; founding the colony is announced.
-            if let Some(host) = host_system_of(state, planet) {
-                ctx.events.push(PublicEvent::ColonyFounded {
-                    coloniser: actor.clone(),
-                    system: host,
-                    tick: ctx.tick,
-                });
-            }
-        }
+        Action::Colonize { planet, via_fleet } => colonise(state, actor, planet, via_fleet, ctx),
 
         // Accepted by the validator but without a resolution effect.
         Action::BuildFleet { .. }
@@ -508,6 +565,69 @@ fn explore(state: &mut GameState, actor: &FactionId, target: &SystemId, ctx: &mu
     if let Some(faction) = state.factions.get_mut(actor) {
         faction.explored_systems.insert(target.clone());
     }
+}
+
+/// Founds a colony: the unowned system hosting `planet` becomes the actor's
+/// (and is on its map), and [`PublicEvent::ColonyFounded`] is emitted — once,
+/// because a system that already has an owner cannot be colonised.
+///
+/// A no-op when the planet is unknown, its system is owned (by anyone,
+/// including an earlier coloniser of the same tick: lowest faction id wins the
+/// race), the fleet is missing or not the actor's, or — with a lane graph —
+/// the fleet is not stationed at the system.
+fn colonise(
+    state: &mut GameState,
+    actor: &FactionId,
+    planet: &PlanetId,
+    via_fleet: &crate::state::FleetId,
+    ctx: &mut StepContext<'_>,
+) {
+    let Some(host) = host_system_of(state, planet) else {
+        return;
+    };
+    let Some(fleet) = state.fleets.get(via_fleet) else {
+        return;
+    };
+    if fleet.owner != *actor || !state.factions.contains_key(actor) {
+        return;
+    }
+    if !ctx.network.is_empty() && (fleet.en_route() || fleet.location.as_ref() != Some(&host)) {
+        return;
+    }
+    let Some(system) = state.systems.get_mut(&host) else {
+        return;
+    };
+    if system.owner.is_some() {
+        return;
+    }
+    system.owner = Some(actor.clone());
+    if let Some(faction) = state.factions.get_mut(actor) {
+        faction.explored_systems.insert(host.clone());
+    }
+    ctx.events.push(PublicEvent::ColonyFounded {
+        coloniser: actor.clone(),
+        system: host,
+        tick: ctx.tick,
+    });
+}
+
+/// Drops every market order that was already closed (`FILLED`, `CANCELLED`) or
+/// past its expiry when the tick began. Such an order can never trade or be
+/// answered again; keeping it would let the book grow without bound. An order
+/// that closes *during* a tick stays visible in that tick's result.
+fn prune_closed_orders(state: &mut GameState) {
+    let tick = state.tick;
+    state
+        .market_orders
+        .retain(|_, order| order.is_live() && !order.is_expired(tick));
+}
+
+/// Removes every fleet with no ships left (destroyed in battle or worn away by
+/// attrition). A fleet that never had a ship stack is removed too.
+fn prune_dead_fleets(state: &mut GameState) {
+    state
+        .fleets
+        .retain(|_, fleet| fleet.ships.iter().any(|ship| ship.count > 0));
 }
 
 /// The id of the system (first in id order) hosting `planet`.

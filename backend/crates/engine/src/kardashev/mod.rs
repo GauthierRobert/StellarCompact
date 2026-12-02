@@ -11,7 +11,6 @@
 //! megastructures deliver their rated output regardless, so a megastructure
 //! alone can lift a faction a full tier.
 
-use crate::compat::java_str_cmp;
 use crate::config::BalanceProfile;
 use crate::state::{ActiveSystem, BuildingStatus, FactionId, GameState, TechStatus};
 
@@ -106,22 +105,20 @@ pub fn k_from_watts(watts: f64) -> f64 {
     if k < 0.0 { 0.0 } else { k }
 }
 
-/// The systems `faction` owns, in the summation order of the original engine.
+/// The systems `faction` owns, in system-id order — the order every other
+/// engine pass iterates systems in, and the fixed order the watt sums
+/// accumulate in.
 ///
-/// That engine sorted by the *record rendering* of the id (`SystemId[value=X]`),
-/// i.e. by `X` followed by `]`. This differs from plain id order only when one id
-/// is a prefix of another and the next character sorts below `]` (digits and
-/// upper-case letters do), and it matters only through floating-point summation
-/// order — but it is reproduced so both engines agree to the last bit.
+/// (The JVM engine sorted by the *record rendering* of the id, `X]`, which put
+/// `s10` before `s1`. Nothing depended on that order but the last bits of a
+/// floating-point sum; it was an accident, not a rule.)
 fn owned_systems_sorted<'a>(state: &'a GameState, faction: &FactionId) -> Vec<&'a ActiveSystem> {
-    let mut owned: Vec<(String, &ActiveSystem)> = state
+    // `systems` is a `BTreeMap` keyed by id: already in id order.
+    state
         .systems
         .values()
         .filter(|s| s.is_owned_by(faction))
-        .map(|s| (format!("{}]", s.id), s))
-        .collect();
-    owned.sort_by(|(a, _), (b, _)| java_str_cmp(a, b));
-    owned.into_iter().map(|(_, s)| s).collect()
+        .collect()
 }
 
 #[cfg(test)]
@@ -303,9 +300,9 @@ mod tests {
     }
 
     #[test]
-    fn systems_are_summed_in_reference_order() {
-        // "s1" is a prefix of "s10": plain order puts "s1" first, the reference
-        // order ("s1]" vs "s10]") puts "s10" first because '0' < ']'.
+    fn systems_are_summed_in_id_order() {
+        // "s1" is a prefix of "s10": id order puts "s1" first. (The JVM engine
+        // compared "s1]" with "s10]" and put "s10" first.)
         let state = GameState::new(1, 0, GameStatus::Running, "small-default", 1)
             .with_system(system("s1", vec![]))
             .with_system(system("s10", vec![]))
@@ -314,6 +311,6 @@ mod tests {
             .into_iter()
             .map(|s| s.id.as_str())
             .collect();
-        assert_eq!(order, ["s10", "s1", "s2"]);
+        assert_eq!(order, ["s1", "s10", "s2"]);
     }
 }

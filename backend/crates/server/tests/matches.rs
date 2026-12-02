@@ -1,0 +1,722 @@
+//! Router-level tests of the game REST API (`docs/specs/rest-api.md`), each run on the
+//! in-memory store and — when `STELLAR_TEST_DATABASE_URL` is set — on PostgreSQL.
+
+mod common;
+
+use common::game::App;
+use http::{Method, Request, StatusCode};
+use serde_json::{Value, json};
+
+const UNKNOWN: &str = "7f1c2a52-5d8e-4c53-9d1b-0f6c1a2b3c4d";
+
+/// Declares every case once per store.
+macro_rules! on_both_stores {
+    ($($name:ident),* $(,)?) => {
+        mod memory {
+            $(
+                #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+                async fn $name() {
+                    super::$name(super::App::memory()).await;
+                }
+            )*
+        }
+        mod postgres {
+            $(
+                #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+                async fn $name() {
+                    let Some(app) = super::App::postgres().await else { return };
+                    super::$name(app).await;
+                }
+            )*
+        }
+    };
+}
+
+on_both_stores!(
+    create_returns_the_summary_and_is_deterministic_in_the_seed,
+    create_without_a_body_uses_the_defaults,
+    create_validates_its_input,
+    create_requires_login_and_reads_require_none,
+    list_is_newest_first_and_filters_by_status,
+    lifecycle_transitions_and_conflicts,
+    lifecycle_is_restricted_to_creator_and_seat_owners,
+    spectator_state_is_strictly_public,
+    world_view_only_for_the_verified_seat_owner,
+    events_page_with_a_forward_cursor,
+    leaderboard_ranks_every_faction,
+    factions_listing_reports_seats,
+    replay_is_deterministic_and_hash_verified,
+    faction_config_attach_view_and_patch,
+    two_owners_get_separate_seats_and_a_full_match_refuses,
+    my_games_lists_owned_seats,
+    overlay_snapshot_and_diff,
+    unknown_matches_are_404_everywhere,
+);
+
+fn fast(extra: Value) -> Value {
+    let mut body = json!({ "tickIntervalMs": 2 });
+    if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+        body.extend(extra.clone());
+    }
+    body
+}
+
+async fn create_returns_the_summary_and_is_deterministic_in_the_seed(app: App) {
+    let body = json!({ "seed": 7, "factionCount": 3, "balanceProfile": "small-default" });
+    let reply = app.post("alice", "/api/games", &body).await;
+    let created = reply.ok(StatusCode::CREATED);
+    assert_eq!(created["gameSeed"], 7);
+    assert_eq!(created["status"], "CREATED");
+    assert_eq!(created["tick"], 0);
+    assert_eq!(created["balanceProfile"], "small-default");
+    assert_eq!(created["factions"], json!(["faction-1", "faction-2", "faction-3"]));
+    let first = created["gameId"].as_str().expect("id").to_owned();
+
+    let second = app.create("alice", &body).await;
+    assert_ne!(first, second);
+    // Same (seed, factionCount, profile) ⇒ the same opening position.
+    let overlay = |id: &str| format!("/api/galaxy/{id}/overlay?bbox=-1e9,-1e9,1e9,1e9");
+    let a = app.get(&overlay(&first)).await.ok(StatusCode::OK);
+    let b = app.get(&overlay(&second)).await.ok(StatusCode::OK);
+    assert_eq!(a["systems"], b["systems"]);
+    assert!(!a["systems"].as_array().expect("systems").is_empty());
+
+    // The largest seed a JSON number carries exactly round-trips.
+    let max = json!({ "seed": 9_007_199_254_740_991_i64 });
+    let created = app.post("alice", "/api/games", &max).await.ok(StatusCode::CREATED);
+    assert_eq!(created["gameSeed"], 9_007_199_254_740_991_i64);
+    let min = json!({ "seed": -9_007_199_254_740_991_i64 });
+    let created = app.post("alice", "/api/games", &min).await.ok(StatusCode::CREATED);
+    assert_eq!(created["gameSeed"], -9_007_199_254_740_991_i64);
+}
+
+async fn create_without_a_body_uses_the_defaults(app: App) {
+    let created = app
+        .post_empty("alice", "/api/games")
+        .await
+        .ok(StatusCode::CREATED);
+    assert_eq!(created["balanceProfile"], "small-default");
+    assert_eq!(created["factions"], json!(["faction-1", "faction-2"]));
+    let seed = created["gameSeed"].as_i64().expect("a derived seed");
+    assert!(seed.unsigned_abs() <= 9_007_199_254_740_991);
+    let other = app
+        .post("alice", "/api/games", &json!({}))
+        .await
+        .ok(StatusCode::CREATED);
+    assert_ne!(other["gameSeed"], created["gameSeed"], "seeds come from the OS RNG");
+}
+
+async fn create_validates_its_input(app: App) {
+    let bad = |body: Value| {
+        let app = app.clone();
+        async move { app.post("alice", "/api/games", &body).await }
+    };
+    let detail = bad(json!({ "seats": ["SCRIPTED", "HUMAN"] }))
+        .await
+        .problem(StatusCode::BAD_REQUEST);
+    assert_eq!(
+        detail,
+        "unknown seat type: HUMAN (allowed: [SCRIPTED, AGGRESSIVE, LLM])"
+    );
+    let detail = bad(json!({ "factionCount": 3, "seats": ["SCRIPTED"] }))
+        .await
+        .problem(StatusCode::BAD_REQUEST);
+    assert_eq!(
+        detail,
+        "seats length (1) must equal the (clamped) factionCount (3)"
+    );
+    for seed in [
+        json!(9_007_199_254_740_992_i64),
+        json!(-9_007_199_254_740_992_i64),
+        json!(1.5),
+        json!("42"),
+        json!(1e300),
+    ] {
+        bad(json!({ "seed": seed })).await.problem(StatusCode::BAD_REQUEST);
+    }
+    bad(json!({ "balanceProfile": "no-such-profile" }))
+        .await
+        .problem(StatusCode::NOT_FOUND);
+    bad(json!({ "size": "GIGANTIC" })).await.problem(StatusCode::BAD_REQUEST);
+    bad(json!([1, 2, 3])).await.problem(StatusCode::BAD_REQUEST);
+
+    // factionCount is clamped, never rejected.
+    let clamped = bad(json!({ "factionCount": 99 })).await.ok(StatusCode::CREATED);
+    assert_eq!(clamped["factions"].as_array().map(Vec::len), Some(8));
+    let clamped = bad(json!({ "factionCount": -3 })).await.ok(StatusCode::CREATED);
+    assert_eq!(clamped["factions"].as_array().map(Vec::len), Some(2));
+
+    // A body over the per-route limit is refused before it is parsed.
+    let huge = json!({ "seats": vec!["SCRIPTED"; 4000] });
+    bad(huge).await.problem(StatusCode::PAYLOAD_TOO_LARGE);
+    let malformed = Request::builder()
+        .method(Method::POST)
+        .uri("/api/games")
+        .header("authorization", format!("Bearer {}", app.token("alice")))
+        .body(axum::body::Body::from("{not json"))
+        .expect("request");
+    app.send(malformed).await.problem(StatusCode::BAD_REQUEST);
+}
+
+async fn create_requires_login_and_reads_require_none(app: App) {
+    app.call(Method::POST, "/api/games", None, Some(&json!({})))
+        .await
+        .problem(StatusCode::UNAUTHORIZED);
+    let id = app.create("alice", &json!({})).await;
+    for path in [
+        format!("/api/games/{id}"),
+        format!("/api/games/{id}/state"),
+        format!("/api/games/{id}/events"),
+        format!("/api/games/{id}/leaderboard"),
+        format!("/api/games/{id}/factions"),
+        "/api/games".to_owned(),
+    ] {
+        app.get(&path).await.ok(StatusCode::OK);
+    }
+    app.get("/api/me/games").await.problem(StatusCode::UNAUTHORIZED);
+}
+
+async fn list_is_newest_first_and_filters_by_status(app: App) {
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        ids.push(app.create("alice", &fast(json!({}))).await);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    app.post_empty("alice", &format!("/api/games/{}/start", ids[1]))
+        .await
+        .ok(StatusCode::OK);
+    app.post_empty("alice", &format!("/api/games/{}/pause", ids[1]))
+        .await
+        .ok(StatusCode::OK);
+
+    let listed = app.get("/api/games").await.ok(StatusCode::OK);
+    let listed: Vec<&str> = listed
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter_map(|g| g["gameId"].as_str())
+        .collect();
+    assert_eq!(listed, [&ids[2], &ids[1], &ids[0]]);
+
+    let paused = app.get("/api/games?status=paused").await.ok(StatusCode::OK);
+    assert_eq!(paused.as_array().map(Vec::len), Some(1));
+    assert_eq!(paused[0]["gameId"], ids[1].as_str());
+    assert_eq!(paused[0]["status"], "PAUSED");
+    let created = app.get("/api/games?status=CREATED&limit=1").await.ok(StatusCode::OK);
+    assert_eq!(created.as_array().map(Vec::len), Some(1));
+    assert_eq!(created[0]["gameId"], ids[2].as_str());
+    // limit is clamped, an unknown status is a client error.
+    assert_eq!(
+        app.get("/api/games?limit=0").await.ok(StatusCode::OK).as_array().map(Vec::len),
+        Some(1)
+    );
+    app.get("/api/games?limit=100000").await.ok(StatusCode::OK);
+    app.get("/api/games?status=BOGUS").await.problem(StatusCode::BAD_REQUEST);
+}
+
+async fn lifecycle_transitions_and_conflicts(app: App) {
+    let id = app.create("alice", &fast(json!({ "seed": 11 }))).await;
+    let path = |verb: &str| format!("/api/games/{id}/{verb}");
+    app.post_empty("alice", &path("pause")).await.problem(StatusCode::CONFLICT);
+    app.post_empty("alice", &path("resume")).await.problem(StatusCode::CONFLICT);
+
+    let started = app.post_empty("alice", &path("start")).await.ok(StatusCode::OK);
+    assert_eq!(started["status"], "RUNNING");
+    app.post_empty("alice", &path("start")).await.problem(StatusCode::CONFLICT);
+    app.post_empty("alice", &path("resume")).await.problem(StatusCode::CONFLICT);
+    app.until_tick(&id, 3).await;
+
+    let paused = app.post_empty("alice", &path("pause")).await.ok(StatusCode::OK);
+    assert_eq!(paused["status"], "PAUSED");
+    let at = paused["tick"].as_i64().expect("tick");
+    assert!(at >= 3);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(app.summary(&id).await["tick"], at, "a paused match does not advance");
+    app.post_empty("alice", &path("pause")).await.problem(StatusCode::CONFLICT);
+    app.post_empty("alice", &path("start")).await.problem(StatusCode::CONFLICT);
+
+    let resumed = app.post_empty("alice", &path("resume")).await.ok(StatusCode::OK);
+    assert_eq!(resumed["status"], "RUNNING");
+    app.until_tick(&id, at + 3).await;
+    app.post_empty("alice", &path("pause")).await.ok(StatusCode::OK);
+}
+
+async fn lifecycle_is_restricted_to_creator_and_seat_owners(app: App) {
+    let id = app.create("alice", &fast(json!({}))).await;
+    let start = format!("/api/games/{id}/start");
+    app.call(Method::POST, &start, None, None)
+        .await
+        .problem(StatusCode::UNAUTHORIZED);
+    app.post_empty("mallory", &start).await.problem(StatusCode::FORBIDDEN);
+    // A seat owner may drive the match too.
+    app.post("bob", &format!("/api/games/{id}/factions"), &json!({}))
+        .await
+        .ok(StatusCode::CREATED);
+    app.post_empty("bob", &start).await.ok(StatusCode::OK);
+    app.post_empty("mallory", &format!("/api/games/{id}/pause"))
+        .await
+        .problem(StatusCode::FORBIDDEN);
+    app.post_empty("alice", &format!("/api/games/{id}/pause"))
+        .await
+        .ok(StatusCode::OK);
+}
+
+async fn spectator_state_is_strictly_public(app: App) {
+    let id = app.create("alice", &fast(json!({ "factionCount": 3 }))).await;
+    app.post_empty("alice", &format!("/api/games/{id}/start")).await.ok(StatusCode::OK);
+    app.until_tick(&id, 2).await;
+    let state = app.get(&format!("/api/games/{id}/state")).await.ok(StatusCode::OK);
+    assert_eq!(state["gameId"], id.as_str());
+    assert_eq!(state["status"], "RUNNING");
+    assert_eq!(state["reputations"].as_array().map(Vec::len), Some(3));
+    assert_eq!(state["factions"].as_array().map(Vec::len), Some(3));
+    let text = state.to_string();
+    for private in ["ownSystems", "\"self\"", "stockpiles", "inbox", "fleets"] {
+        assert!(!text.contains(private), "{private} leaked: {text}");
+    }
+    app.post_empty("alice", &format!("/api/games/{id}/pause")).await.ok(StatusCode::OK);
+}
+
+async fn world_view_only_for_the_verified_seat_owner(app: App) {
+    let id = app.create("alice", &fast(json!({}))).await;
+    let attached = app
+        .post("bob", &format!("/api/games/{id}/factions"), &json!({}))
+        .await
+        .ok(StatusCode::CREATED);
+    let seat = attached["seatId"].as_str().expect("seat").to_owned();
+    let other = if seat == "faction-1" { "faction-2" } else { "faction-1" };
+    let view = |faction: &str| format!("/api/games/{id}/state?requester={faction}");
+
+    let own = app.get_as("bob", &view(&seat)).await.ok(StatusCode::OK);
+    assert_eq!(own["self"]["id"], seat.as_str());
+    assert!(own["self"]["stockpiles"].is_object());
+    assert!(own["ownSystems"].as_array().is_some_and(|s| !s.is_empty()));
+
+    // The fix over the Java service: `requester` alone proves nothing.
+    app.get(&view(&seat)).await.problem(StatusCode::UNAUTHORIZED);
+    app.get_as("mallory", &view(&seat)).await.problem(StatusCode::FORBIDDEN);
+    app.get_as("bob", &view(other)).await.problem(StatusCode::FORBIDDEN);
+    app.get_as("alice", &view(other)).await.problem(StatusCode::FORBIDDEN);
+    app.get_as("bob", &view("faction-99")).await.problem(StatusCode::NOT_FOUND);
+    app.get_as("bob", &format!("/api/games/{UNKNOWN}/state?requester={seat}"))
+        .await
+        .problem(StatusCode::NOT_FOUND);
+}
+
+async fn events_page_with_a_forward_cursor(app: App) {
+    let id = app
+        .create("alice", &fast(json!({ "seed": 5, "factionCount": 4, "seats": ["AGGRESSIVE", "SCRIPTED", "AGGRESSIVE", "SCRIPTED"] })))
+        .await;
+    app.post_empty("alice", &format!("/api/games/{id}/start")).await.ok(StatusCode::OK);
+    app.settle("alice", &id, 40).await;
+
+    let everything = app.all_events(&id, 1000).await;
+    assert!(!everything.is_empty(), "four bots produce public events");
+    let keys: Vec<(i64, i64)> = everything
+        .iter()
+        .map(|e| (e["tick"].as_i64().expect("tick"), e["seq"].as_i64().expect("seq")))
+        .collect();
+    let mut sorted = keys.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(keys, sorted, "ordered by (tick, seq), no duplicates");
+    for event in &everything {
+        assert!(event["type"].is_string());
+        assert!(event["parties"].is_array());
+        assert!(event.get("systemId").is_some());
+    }
+    // Any page size walks the same log.
+    for page in [1, 3, 7] {
+        assert_eq!(app.all_events(&id, page).await, everything, "page size {page}");
+    }
+
+    let from = keys[keys.len() / 2].0;
+    let tail = app
+        .get(&format!("/api/games/{id}/events?fromTick={from}"))
+        .await
+        .ok(StatusCode::OK);
+    assert_eq!(tail["fromTick"], from);
+    assert_eq!(tail["gameId"], id.as_str());
+    assert_eq!(tail["nextFromTick"], -1);
+    let tail = tail["events"].as_array().expect("events");
+    assert!(tail.iter().all(|e| e["tick"].as_i64() >= Some(from)));
+    assert_eq!(tail.len(), keys.iter().filter(|k| k.0 >= from).count());
+
+    // limit is clamped (never an error); a negative fromTick reads from the start.
+    for query in ["limit=0", "limit=-5", "limit=999999", "fromTick=-9"] {
+        app.get(&format!("/api/games/{id}/events?{query}")).await.ok(StatusCode::OK);
+    }
+    app.get(&format!("/api/games/{id}/events?limit=abc")).await.problem(StatusCode::BAD_REQUEST);
+    let beyond = app
+        .get(&format!("/api/games/{id}/events?fromTick=1000000"))
+        .await
+        .ok(StatusCode::OK);
+    assert_eq!(beyond["events"], json!([]));
+    assert_eq!(beyond["nextFromTick"], -1);
+}
+
+async fn leaderboard_ranks_every_faction(app: App) {
+    let id = app.create("alice", &fast(json!({ "factionCount": 4 }))).await;
+    let board = app.get(&format!("/api/games/{id}/leaderboard")).await.ok(StatusCode::OK);
+    assert_eq!(board["gameId"], id.as_str());
+    assert_eq!(board["tick"], 0);
+    let entries = board["entries"].as_array().expect("entries");
+    assert_eq!(entries.len(), 4);
+    for (index, entry) in entries.iter().enumerate() {
+        assert_eq!(entry["rank"], index + 1);
+        assert!(entry["factionId"].is_string());
+        assert!(entry["score"].is_number());
+    }
+    let scores: Vec<f64> = entries.iter().filter_map(|e| e["score"].as_f64()).collect();
+    assert!(scores.windows(2).all(|w| w[0] >= w[1]), "score descending");
+}
+
+async fn factions_listing_reports_seats(app: App) {
+    let id = app
+        .create("alice", &json!({ "factionCount": 3, "seats": ["SCRIPTED", "LLM", "AGGRESSIVE"] }))
+        .await;
+    app.post("bob", &format!("/api/games/{id}/factions"), &json!({}))
+        .await
+        .ok(StatusCode::CREATED);
+    let rows = app.get(&format!("/api/games/{id}/factions")).await.ok(StatusCode::OK);
+    let rows = rows.as_array().expect("array");
+    assert_eq!(rows.len(), 3);
+    let seat_types: Vec<&str> = rows.iter().filter_map(|r| r["seatType"].as_str()).collect();
+    assert_eq!(seat_types, ["SCRIPTED", "LLM", "AGGRESSIVE"]);
+    let mut ranks: Vec<u64> = rows.iter().filter_map(|r| r["rank"].as_u64()).collect();
+    ranks.sort_unstable();
+    assert_eq!(ranks, [1, 2, 3]);
+    let mut tints = std::collections::BTreeSet::new();
+    for row in rows {
+        assert_eq!(row["status"], "ACTIVE");
+        assert!(row["name"].is_string());
+        assert!(row["score"].is_number());
+        assert_eq!(row["systems"], 1, "every faction starts with its home system");
+        tints.insert(row["tint"].as_str().expect("tint").to_owned());
+        // A free LLM seat is preferred by an attaching owner.
+        assert_eq!(row["configured"], row["factionId"] == "faction-2", "{row}");
+    }
+    assert_eq!(tints.len(), 3, "distinct tints");
+    assert!(!rows.iter().any(|r| r.to_string().contains("bob")), "owners are never listed");
+}
+
+async fn replay_is_deterministic_and_hash_verified(app: App) {
+    let id = app
+        .create("alice", &fast(json!({ "seed": 21, "factionCount": 3, "seats": ["AGGRESSIVE", "SCRIPTED", "AGGRESSIVE"] })))
+        .await;
+    // Nothing resolved yet: nothing to replay.
+    app.get(&format!("/api/games/{id}/replay")).await.problem(StatusCode::NOT_FOUND);
+    app.get(&format!("/api/games/{id}/replay/0")).await.problem(StatusCode::NOT_FOUND);
+
+    app.post_empty("alice", &format!("/api/games/{id}/start")).await.ok(StatusCode::OK);
+    let stopped = app.settle("alice", &id, 80).await;
+    // The public tick counts resolved ticks; once concluded it is the concluding tick.
+    let resolved = stopped["tick"].as_i64().expect("tick")
+        + i64::from(stopped["status"] == "CONCLUDED");
+    assert!(resolved >= 8, "{stopped}");
+
+    let manifest = app.get(&format!("/api/games/{id}/replay")).await.ok(StatusCode::OK);
+    assert_eq!(manifest["gameId"], id.as_str());
+    assert_eq!(manifest["profile"], "small-default");
+    assert_eq!(manifest["tickCount"], resolved);
+    let first = manifest["firstTick"].as_i64().expect("firstTick");
+    let last = manifest["lastTick"].as_i64().expect("lastTick");
+    assert_eq!(last - first + 1, resolved);
+
+    // The last frame equals the live read model: same leaderboard, same reputations.
+    let frame = app.get(&format!("/api/games/{id}/replay/{last}")).await.ok(StatusCode::OK);
+    assert_eq!(frame["tick"], last);
+    assert!(frame["stateHash"].as_str().is_some_and(|h| h.len() == 64));
+    let board = app.get(&format!("/api/games/{id}/leaderboard")).await.ok(StatusCode::OK);
+    assert_eq!(frame["leaderboard"], board["entries"]);
+    let state = app.get(&format!("/api/games/{id}/state")).await.ok(StatusCode::OK);
+    assert_eq!(frame["reputations"], state["reputations"]);
+
+    // Every frame is reproducible, in any order (cache hit or fresh fold), and carries the
+    // events the log has for its tick.
+    let events = app.all_events(&id, 1000).await;
+    let mut seen = Vec::new();
+    for tick in [first, first + 1, last / 2, last - 1, last - 2, 3] {
+        let a = app.get(&format!("/api/games/{id}/replay/{tick}")).await.ok(StatusCode::OK);
+        let b = app.get(&format!("/api/games/{id}/replay/{tick}")).await.ok(StatusCode::OK);
+        assert_eq!(a, b);
+        assert_eq!(a["tick"], tick);
+        let expected: Vec<&Value> = events.iter().filter(|e| e["tick"] == tick).collect();
+        let got: Vec<&Value> = a["events"].as_array().expect("events").iter().collect();
+        assert_eq!(got, expected, "tick {tick}");
+        seen.push(a["stateHash"].clone());
+    }
+    seen.sort_by_key(Value::to_string);
+    seen.dedup();
+    assert_eq!(seen.len(), 6, "every tick has its own state hash");
+
+    // Out-of-range ticks clamp to the nearest frame; a non-number is a client error.
+    let clamped = app.get(&format!("/api/games/{id}/replay/999999")).await.ok(StatusCode::OK);
+    assert_eq!(clamped["tick"], last);
+    let clamped = app.get(&format!("/api/games/{id}/replay/-4")).await.ok(StatusCode::OK);
+    assert_eq!(clamped["tick"], first);
+    app.get(&format!("/api/games/{id}/replay/abc")).await.problem(StatusCode::BAD_REQUEST);
+}
+
+async fn faction_config_attach_view_and_patch(app: App) {
+    let id = app.create("alice", &fast(json!({}))).await;
+    let attach = format!("/api/games/{id}/factions");
+    app.call(Method::POST, &attach, None, Some(&json!({})))
+        .await
+        .problem(StatusCode::UNAUTHORIZED);
+    app.post("bob", &format!("/api/games/{UNKNOWN}/factions"), &json!({}))
+        .await
+        .problem(StatusCode::NOT_FOUND);
+    app.post("bob", &attach, &json!({ "customPersona": "x".repeat(50_000) }))
+        .await
+        .problem(StatusCode::BAD_REQUEST);
+
+    let attached = app
+        .post(
+            "bob",
+            &attach,
+            &json!({
+                "customPersona": "A patient merchant prince.",
+                "goals": ["Dominate trade", "Avoid war"],
+                "hardConstraints": ["Never break a treaty"],
+                "modelTier": "MEDIUM"
+            }),
+        )
+        .await
+        .ok(StatusCode::CREATED);
+    assert_eq!(attached["gameId"], id.as_str());
+    let seat = attached["seatId"].as_str().expect("seat").to_owned();
+    let handle = attached["factionId"].as_str().expect("handle").to_owned();
+    assert_eq!(handle, format!("{id}:{seat}"));
+    let path = format!("/api/factions/{handle}");
+
+    let own = app.get_as("bob", &path).await.ok(StatusCode::OK);
+    assert_eq!(own["owner"], true);
+    assert_eq!(own["configured"], true);
+    assert_eq!(own["persona"], "A patient merchant prince.");
+    assert_eq!(own["goals"], json!(["Dominate trade", "Avoid war"]));
+    assert_eq!(own["hardConstraints"], json!(["Never break a treaty"]));
+    assert_eq!(own["modelTier"], "MEDIUM");
+
+    // Everyone else — anonymous included — sees the redacted view.
+    for redacted in [app.get(&path).await, app.get_as("mallory", &path).await] {
+        let view = redacted.ok(StatusCode::OK);
+        assert_eq!(view["owner"], false);
+        assert_eq!(view["configured"], true);
+        assert_eq!(view["persona"], Value::Null);
+        assert_eq!(view["goals"], json!([]));
+        assert_eq!(view["hardConstraints"], json!([]));
+        assert_eq!(view["modelTier"], Value::Null);
+        assert!(!view.to_string().contains("merchant"));
+    }
+    for unknown in [
+        format!("/api/factions/{UNKNOWN}:faction-1"),
+        format!("/api/factions/{id}:faction-99"),
+        "/api/factions/nonsense".to_owned(),
+    ] {
+        app.get(&unknown).await.problem(StatusCode::NOT_FOUND);
+    }
+
+    // PATCH: owner only; present fields replace, absent ones are kept.
+    let patch = json!({ "goals": ["Survive"] });
+    app.call(Method::PATCH, &path, None, Some(&patch)).await.problem(StatusCode::UNAUTHORIZED);
+    app.call(Method::PATCH, &path, Some("mallory"), Some(&patch))
+        .await
+        .problem(StatusCode::FORBIDDEN);
+    let patched = app
+        .call(Method::PATCH, &path, Some("bob"), Some(&patch))
+        .await
+        .ok(StatusCode::OK);
+    assert_eq!(patched["goals"], json!(["Survive"]));
+    assert_eq!(patched["persona"], "A patient merchant prince.");
+    assert_eq!(patched["hardConstraints"], json!(["Never break a treaty"]));
+    assert_eq!(patched["modelTier"], "MEDIUM");
+    assert_eq!(app.get_as("bob", &path).await.ok(StatusCode::OK), patched);
+
+    // Re-attaching updates the same seat while the match is not running…
+    let again = app
+        .post("bob", &attach, &json!({ "customPersona": "A warlord." }))
+        .await
+        .ok(StatusCode::CREATED);
+    assert_eq!(again["seatId"], seat.as_str());
+    assert_eq!(app.get_as("bob", &path).await.ok(StatusCode::OK)["persona"], "A warlord.");
+
+    // …and is refused, like PATCH, once it runs.
+    app.post_empty("alice", &format!("/api/games/{id}/start")).await.ok(StatusCode::OK);
+    app.call(Method::PATCH, &path, Some("bob"), Some(&patch))
+        .await
+        .problem(StatusCode::CONFLICT);
+    app.post("bob", &attach, &json!({})).await.problem(StatusCode::CONFLICT);
+    app.call(Method::PATCH, &path, Some("mallory"), Some(&patch))
+        .await
+        .problem(StatusCode::FORBIDDEN);
+    app.post_empty("alice", &format!("/api/games/{id}/pause")).await.ok(StatusCode::OK);
+    app.call(Method::PATCH, &path, Some("bob"), Some(&json!({ "modelTier": "LARGE" })))
+        .await
+        .ok(StatusCode::OK);
+}
+
+async fn two_owners_get_separate_seats_and_a_full_match_refuses(app: App) {
+    let id = app.create("alice", &json!({ "factionCount": 2 })).await;
+    let attach = format!("/api/games/{id}/factions");
+    let empty = json!({});
+    let (bob, carol) = tokio::join!(
+        app.post("bob", &attach, &empty),
+        app.post("carol", &attach, &empty),
+    );
+    let bob = bob.ok(StatusCode::CREATED);
+    let carol = carol.ok(StatusCode::CREATED);
+    assert_ne!(bob["seatId"], carol["seatId"]);
+    app.post("dave", &attach, &json!({})).await.problem(StatusCode::FORBIDDEN);
+    // The STOMP gate reads the same ownership.
+    for (user, seat) in [("bob", &bob["seatId"]), ("carol", &carol["seatId"])] {
+        let seat = seat.as_str().expect("seat");
+        assert_eq!(app.state.ownership.owner_of(&id, seat).as_deref(), Some(user));
+    }
+}
+
+async fn my_games_lists_owned_seats(app: App) {
+    let empty = app.get_as("bob", "/api/me/games").await.ok(StatusCode::OK);
+    assert_eq!(empty, json!({ "username": "bob", "games": [] }));
+    let first = app.create("alice", &json!({ "seed": 3 })).await;
+    let second = app.create("alice", &json!({ "seed": 4 })).await;
+    for id in [&first, &second] {
+        app.post("bob", &format!("/api/games/{id}/factions"), &json!({}))
+            .await
+            .ok(StatusCode::CREATED);
+    }
+    let mine = app.get_as("bob", "/api/me/games").await.ok(StatusCode::OK);
+    assert_eq!(mine["username"], "bob");
+    let games = mine["games"].as_array().expect("games");
+    assert_eq!(games.len(), 2);
+    let mut ids: Vec<&str> = games.iter().filter_map(|g| g["gameId"].as_str()).collect();
+    ids.sort_unstable();
+    let mut expected = [first.as_str(), second.as_str()];
+    expected.sort_unstable();
+    assert_eq!(ids, expected);
+    for game in games {
+        let id = game["gameId"].as_str().expect("id");
+        assert_eq!(game["factionId"], format!("{id}:{}", game["seatId"].as_str().expect("seat")));
+        assert_eq!(game["status"], "CREATED");
+        assert_eq!(game["tick"], 0);
+        assert_eq!(game["balanceProfile"], "small-default");
+        assert!(game["gameSeed"].is_i64());
+    }
+    assert_eq!(
+        app.get_as("alice", "/api/me/games").await.ok(StatusCode::OK)["games"],
+        json!([]),
+        "creating a match does not seat its creator"
+    );
+}
+
+async fn overlay_snapshot_and_diff(app: App) {
+    let id = app
+        .create("alice", &fast(json!({ "seed": 9, "factionCount": 4, "seats": ["AGGRESSIVE", "AGGRESSIVE", "SCRIPTED", "SCRIPTED"] })))
+        .await;
+    let all = format!("/api/galaxy/{id}/overlay?bbox=-1e12,-1e12,1e12,1e12");
+    let opening = app.get(&all).await.ok(StatusCode::OK);
+    assert_eq!(opening["gameId"], id.as_str());
+    assert_eq!(opening["asOfTick"], 0);
+    assert_eq!(opening["sinceTick"], 0);
+    assert_eq!(opening["bbox"]["minX"], -1e12);
+    assert!(opening["blockades"].is_array());
+    let systems = opening["systems"].as_array().expect("systems");
+    let owned = systems.iter().filter(|s| !s["owner"].is_null()).count();
+    assert_eq!(owned, 4, "one home system per faction");
+    for system in systems {
+        let star = system["starId"].as_str().expect("starId is a string");
+        assert!(star.parse::<u64>().is_ok(), "an unsigned decimal string: {star}");
+        assert!(system["systemId"].is_string());
+        assert!(system["x"].is_f64() && system["y"].is_f64());
+        assert!(system["contested"].is_boolean());
+        assert!(system["fleets"].is_array());
+        assert!(system["routes"].as_array().is_some_and(|r| r.iter().all(|x| x["toSystemId"].is_string())));
+        assert_eq!(system["owner"].is_null(), system["tint"].is_null());
+    }
+
+    // The bbox filters (both spellings agree, corners in any order).
+    let home = systems.iter().find(|s| !s["owner"].is_null()).expect("a home");
+    let (x, y) = (home["x"].as_f64().expect("x"), home["y"].as_f64().expect("y"));
+    let tight = app
+        .get(&format!("/api/galaxy/{id}/overlay?bbox={},{},{},{}", x + 0.001, y + 0.001, x - 0.001, y - 0.001))
+        .await
+        .ok(StatusCode::OK);
+    assert_eq!(tight["systems"], json!([home]));
+    let separate = app
+        .get(&format!(
+            "/api/galaxy/{id}/overlay?minX={}&minY={}&maxX={}&maxY={}",
+            x - 0.001, y - 0.001, x + 0.001, y + 0.001
+        ))
+        .await
+        .ok(StatusCode::OK);
+    assert_eq!(separate["systems"], tight["systems"]);
+    for bad in ["", "?bbox=1,2,3", "?bbox=a,b,c,d", "?bbox=1,2,3,NaN", "?minX=1&minY=2", "?bbox=1,2,3,4&sinceTick=x"] {
+        app.get(&format!("/api/galaxy/{id}/overlay{bad}")).await.problem(StatusCode::BAD_REQUEST);
+    }
+
+    // Run a little, snapshot, run on: the diff since the snapshot, applied to it, must
+    // reproduce the later full snapshot (a system that reverted is in the diff too).
+    let start = format!("/api/games/{id}/start");
+    app.post_empty("alice", &start).await.ok(StatusCode::OK);
+    let early = app.settle("alice", &id, 4).await;
+    let held = app.get(&all).await.ok(StatusCode::OK);
+    let held_at = held["asOfTick"].as_i64().expect("asOfTick");
+    assert!(held_at >= 4);
+    assert_ne!(held["systems"], opening["systems"], "the bots change the map");
+    if early["status"] == "PAUSED" {
+        app.post_empty("alice", &format!("/api/games/{id}/resume")).await.ok(StatusCode::OK);
+    }
+    let stopped = app.settle("alice", &id, held_at + 40).await;
+    let full = app.get(&all).await.ok(StatusCode::OK);
+    let as_of = full["asOfTick"].as_i64().expect("asOfTick");
+    assert_eq!(
+        as_of,
+        stopped["tick"].as_i64().expect("tick") + i64::from(stopped["status"] == "CONCLUDED"),
+        "asOfTick counts committed ticks"
+    );
+
+    let by_id = |snapshot: &Value| -> std::collections::BTreeMap<String, Value> {
+        snapshot["systems"]
+            .as_array()
+            .expect("systems")
+            .iter()
+            .map(|s| (s["systemId"].as_str().expect("id").to_owned(), s.clone()))
+            .collect()
+    };
+    let diff = app.get(&format!("{all}&sinceTick={held_at}")).await.ok(StatusCode::OK);
+    assert_eq!(diff["asOfTick"], as_of);
+    assert_eq!(diff["sinceTick"], held_at);
+    let changed = by_id(&diff);
+    let mut patched = by_id(&held);
+    assert!(as_of == held_at || !changed.is_empty());
+    assert!(changed.len() <= patched.len());
+    patched.extend(changed);
+    assert_eq!(patched, by_id(&full));
+
+    // Nothing changed since the head: an empty diff.
+    let none = app.get(&format!("{all}&sinceTick={}", as_of + 1)).await.ok(StatusCode::OK);
+    assert_eq!(none["systems"], json!([]));
+    assert_eq!(none["asOfTick"], as_of);
+}
+
+async fn unknown_matches_are_404_everywhere(app: App) {
+    for path in [
+        format!("/api/games/{UNKNOWN}"),
+        format!("/api/games/{UNKNOWN}/state"),
+        format!("/api/games/{UNKNOWN}/events"),
+        format!("/api/games/{UNKNOWN}/leaderboard"),
+        format!("/api/games/{UNKNOWN}/factions"),
+        format!("/api/games/{UNKNOWN}/replay"),
+        format!("/api/games/{UNKNOWN}/replay/3"),
+        format!("/api/galaxy/{UNKNOWN}/overlay?bbox=0,0,1,1"),
+        "/api/games/not-a-uuid".to_owned(),
+        "/api/galaxy/42/overlay?bbox=0,0,1,1".to_owned(),
+    ] {
+        app.get(&path).await.problem(StatusCode::NOT_FOUND);
+    }
+    for verb in ["start", "pause", "resume"] {
+        app.post_empty("alice", &format!("/api/games/{UNKNOWN}/{verb}"))
+            .await
+            .problem(StatusCode::NOT_FOUND);
+    }
+}

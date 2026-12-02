@@ -15,6 +15,7 @@ Each action lists: who may issue it, required fields, validation rules, and reso
 ### Colonize(planet, viaFleet)
 - **Requires:** planet in a known, unowned (or owned-by-self) system; a colony ship that can reach it; resources for colonisation cost (scales with biome difficulty); planet not Toxic unless terraformed.
 - **Resolves:** establishes a colony with starter population; system becomes owned if previously neutral. Hostile biomes carry a seeded failure/attrition risk.
+- **As implemented (doc 11 §2.2):** ownership is per *system*. `Colonize` needs the actor's own fleet parked — not under way — at the planet's system, and that system must be unowned; it then becomes the actor's, once, with one `ColonyFounded`. A `Colonize` on a system the actor already owns is rejected (there is nothing left to found). If two factions colonise the same system in one tick, the lower faction id wins. Colonisation cost, starter population and biome risk are not implemented yet.
 
 ### Build(planet, slot, buildingType)
 - **Requires:** owned planet with a free slot; Minerals (+Tech) cost; for Shipyard/Market, tech prerequisites.
@@ -76,6 +77,7 @@ Each action lists: who may issue it, required fields, validation rules, and reso
 
 ### Attack(fleet, targetSystem|targetFleet)
 - **Requires:** state of war (or target is neutral/pirate); fleet in range.
+- **In range** means: parked — not under way — at the target system or one lane hop from it (for a target fleet: of the system that fleet is at). The same rule positions a `Blockade` (system, or either endpoint of a route) and a `Raid` (either endpoint of the route). Out of range is rejected `NOT_ADJACENT`; a strike that is illegal anyway keeps its diplomatic reason. A match without a lane graph does not model range.
 - **Resolves:** combat (see 05). Outcomes: damage/destroy fleets; on winning a system assault, capture it (transfers ownership + surviving buildings).
 
 ### Blockade(fleet, route|system)

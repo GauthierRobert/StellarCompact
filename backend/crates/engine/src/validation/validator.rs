@@ -19,9 +19,28 @@
 //! * **Nothing on faith.** Every id an agent names is checked for existence and
 //!   ownership. Messages mention only what the actor supplied or may know.
 //!
-//! When several records could answer the same question (two treaties that both
-//! forbid hostility, two techs that gate the same capability) the first in id
-//! order is the one reported.
+//! # Deterministic picks
+//!
+//! When several records could answer the same question the pick is by
+//! ascending id — never by insertion or hash order — because every collection
+//! the validator reads is a `BTreeMap` keyed by id:
+//!
+//! * two treaties that both forbid hostility: the lowest [`TreatyId`];
+//! * two techs that gate the same capability: the lowest tech key;
+//! * two systems that (in a malformed state) list the same planet id: the
+//!   lowest [`SystemId`].
+//!
+//! # Numbers are untrusted too
+//!
+//! Every numeric field an agent can set is checked here, not only by the wire
+//! shape: resource amounts must be finite and non-negative, durations and
+//! expiries strictly positive, slot indexes non-negative, route volumes finite,
+//! and free text bounded (see [`MESSAGE_TEXT_CAP`], [`TREATY_TERMS_CAP`]). An
+//! `Action` built in code bypasses deserialisation, so nothing here relies on
+//! [`Action::validate_shape`] having run.
+//!
+//! [`TreatyId`]: crate::state::TreatyId
+//! [`SystemId`]: crate::state::SystemId
 
 mod environment;
 mod interagent;
@@ -36,8 +55,12 @@ use crate::state::{Faction, FactionId, GameState, ResourceBundle};
 
 use super::{RejectionReason, ValidationResult};
 
-/// Longest `SendMessage.text` accepted, in UTF-16 code units.
+/// Longest `SendMessage.text` accepted, in UTF-16 code units. Also bounds
+/// `DemandTribute.orElse` and the total size of a treaty's terms.
 pub const MESSAGE_TEXT_CAP: usize = 4_000;
+
+/// Most entries a `ProposeTreaty.terms` map may carry.
+pub const TREATY_TERMS_CAP: usize = 32;
 
 /// Validates one action proposed by `actor` against the authoritative state.
 ///
@@ -89,25 +112,25 @@ pub fn validate(
             system_a,
             system_b,
             kind: _,
-            resources: _,
-            volume: _,
-        } => environment::establish_route(&ctx, system_a, system_b),
+            resources,
+            volume,
+        } => environment::establish_route(&ctx, system_a, system_b, resources, *volume),
         Action::SendMessage { to, text } => interagent::send_message(&ctx, to, text),
         Action::ProposeTrade {
             to,
             give,
             receive,
-            expires_in: _,
-        } => interagent::propose_trade(&ctx, to, *give, *receive),
+            expires_in,
+        } => interagent::propose_trade(&ctx, to, *give, *receive, *expires_in),
         Action::AcceptTrade { offer_id } => interagent::directed_offer(&ctx, offer_id, "accept"),
         Action::DeclineTrade { offer_id } => interagent::directed_offer(&ctx, offer_id, "decline"),
         Action::WithdrawTrade { offer_id } => interagent::withdraw_offer(&ctx, offer_id),
         Action::ProposeTreaty {
             to,
-            treaty_type: _,
-            terms: _,
-            duration: _,
-        } => interagent::propose_treaty(&ctx, to),
+            treaty_type,
+            terms,
+            duration,
+        } => interagent::propose_treaty(&ctx, to, *treaty_type, terms, *duration),
         Action::AcceptTreaty { treaty_id } => {
             interagent::treaty_reference(&ctx, treaty_id, TreatyVerb::Accept)
         }
@@ -121,16 +144,16 @@ pub fn validate(
         Action::DemandTribute {
             from,
             resources,
-            or_else: _,
-        } => interagent::demand_tribute(&ctx, from, *resources),
+            or_else,
+        } => interagent::demand_tribute(&ctx, from, *resources, or_else.as_deref()),
         Action::DeclareWar { target } => military::declare_war(&ctx, target),
         Action::Attack { fleet, target } => military::attack(&ctx, fleet, target),
         Action::Blockade { fleet, target } => military::blockade(&ctx, fleet, target),
         Action::Raid { fleet, route_id } => military::raid(&ctx, fleet, route_id),
         Action::Espionage {
             target,
-            operation_type: _,
-        } => military::espionage(&ctx, target),
+            operation_type,
+        } => military::espionage(&ctx, target, *operation_type),
         Action::Hold {} => ValidationResult::Valid,
         Action::Unknown { type_name } => reject(
             RejectionReason::UnknownAction,
@@ -195,6 +218,35 @@ fn counterparty(
     Ok(())
 }
 
+/// Why `b` cannot be a resource amount, if it cannot: every component must be
+/// finite and non-negative. `what` names the bundle in the message.
+///
+/// Without this a negative amount turns a gift into a theft (`Tribute` of
+/// `-5` Energy would *take* 5 from the recipient) and a NaN poisons every
+/// stockpile it is added to.
+fn amount_problem(b: ResourceBundle, what: &str) -> Option<ValidationResult> {
+    let components = [b.energy, b.minerals, b.food, b.tech, b.influence];
+    if components.iter().any(|v| !v.is_finite()) {
+        return Some(reject(
+            RejectionReason::Malformed,
+            format!("{what} must be finite numbers."),
+        ));
+    }
+    if components.iter().any(|v| *v < 0.0) {
+        return Some(reject(
+            RejectionReason::Malformed,
+            format!("{what} must not be negative."),
+        ));
+    }
+    None
+}
+
+/// True iff `text` is longer than `cap` UTF-16 code units.
+fn exceeds_utf16_len(text: &str, cap: usize) -> bool {
+    // A string of n bytes has at most n UTF-16 units: skip the count when short.
+    text.len() > cap && text.encode_utf16().count() > cap
+}
+
 /// True iff every component of the bundle is zero.
 fn is_empty_bundle(b: ResourceBundle) -> bool {
     b.energy == 0.0 && b.minerals == 0.0 && b.food == 0.0 && b.tech == 0.0 && b.influence == 0.0
@@ -241,6 +293,30 @@ mod tests {
             describe(ResourceBundle::new(10.5, 0.0, 0.001, 1.0e7, 3.0)),
             "10.5 Energy, 0.001 Food, 1.0E7 Tech, 3.0 Influence"
         );
+    }
+
+    #[test]
+    fn length_cap_counts_utf16_units() {
+        assert!(!exceeds_utf16_len(&"x".repeat(4), 4));
+        assert!(exceeds_utf16_len(&"x".repeat(5), 4));
+        // U+00E9 is two bytes but one unit; U+1F600 is four bytes and two units.
+        assert!(!exceeds_utf16_len(&"\u{e9}".repeat(4), 4));
+        assert!(!exceeds_utf16_len(&"\u{1F600}".repeat(2), 4));
+        assert!(exceeds_utf16_len(&"\u{1F600}".repeat(3), 4));
+    }
+
+    #[test]
+    fn amounts_must_be_finite_and_non_negative() {
+        assert!(amount_problem(ResourceBundle::ZERO, "x").is_none());
+        assert!(amount_problem(ResourceBundle::new(1.0, 0.0, 0.0, 0.0, 2.5), "x").is_none());
+        for bad in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.000_1] {
+            let verdict = amount_problem(ResourceBundle::new(0.0, 0.0, bad, 0.0, 0.0), "x");
+            assert_eq!(
+                verdict.and_then(|v| v.code()),
+                Some(RejectionReason::Malformed),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

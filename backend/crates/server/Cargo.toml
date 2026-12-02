@@ -16,7 +16,13 @@ name = "stellar-server"
 path = "src/main.rs"
 
 [dependencies]
+stellar-engine.workspace = true
 stellar-galaxy.workspace = true
+stellar-agent.workspace = true
+stellar-orchestrator.workspace = true
+stellar-persistence.workspace = true
+uuid.workspace = true
+chrono.workspace = true
 flate2.workspace = true
 brotli.workspace = true
 serde.workspace = true
@@ -44,6 +50,10 @@ metrics-exporter-prometheus.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
 http-body-util.workspace = true
+stellar-agent = { workspace = true, features = ["testkit"] }
+reqwest.workspace = true
+sqlx.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

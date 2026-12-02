@@ -26,6 +26,10 @@ pub const START_TICK: i64 = 0;
 /// How many ticks the scenario replays.
 pub const TICKS: usize = 14;
 
+/// The tick alpha's strike fleet, moved up to the captured front, assaults
+/// beta's capital on.
+const ASSAULT_TICK: i64 = 6;
+
 macro_rules! ids {
     ($($(#[$doc:meta])* $name:ident: $ty:ident = $value:literal;)*) => {
         $(
@@ -515,6 +519,18 @@ pub fn action_log() -> BTreeMap<i64, Vec<SubmittedAction>> {
         (
             4,
             vec![
+                // Not in the JVM script: under the range rule the strike fleet
+                // must advance to the captured front before it can assault the
+                // capital two lanes away.
+                sa(
+                    alpha(),
+                    Action::MoveFleet {
+                        fleet: alpha_strike(),
+                        path: vec![beta_front()],
+                        destination: beta_front(),
+                    },
+                    0,
+                ),
                 sa(
                     delta(),
                     espionage(beta(), EspionageOperation::StealIntel),
@@ -525,23 +541,25 @@ pub fn action_log() -> BTreeMap<i64, Vec<SubmittedAction>> {
         ),
         (
             5,
-            vec![
-                sa(
-                    alpha(),
-                    Action::Attack {
-                        fleet: alpha_strike(),
-                        target: AttackTarget::System {
-                            system: beta_home(),
-                        },
+            vec![sa(
+                gamma(),
+                espionage(beta(), EspionageOperation::InciteUnrest),
+                0,
+            )],
+        ),
+        (
+            // The JVM script assaulted on tick 5, from two lanes away.
+            ASSAULT_TICK,
+            vec![sa(
+                alpha(),
+                Action::Attack {
+                    fleet: alpha_strike(),
+                    target: AttackTarget::System {
+                        system: beta_home(),
                     },
-                    0,
-                ),
-                sa(
-                    gamma(),
-                    espionage(beta(), EspionageOperation::InciteUnrest),
-                    0,
-                ),
-            ],
+                },
+                0,
+            )],
         ),
     ])
 }

@@ -86,10 +86,22 @@ fn move_fleet_with_empty_network_falls_back_to_shape_only() {
 
 // ===== Colonize fleet positioning =====
 
-/// ALPHA owns PLANET_A in SYS_A and FLEET_A is stationed at SYS_A.
+/// A planet in the unowned SYS_NEUTRAL, with FLEET_A stationed there.
 #[test]
 fn colonize_with_fleet_at_target_valid() {
-    assert_valid(&validate_on_lanes(colonize(planet_a(), fleet_a())));
+    let frontier = stellar_engine::state::PlanetId::new("planetN");
+    let mut state = base_state().with_system(neutral_system(
+        sys_neutral(),
+        vec![planet_with_slots(frontier.clone(), 2, Vec::new())],
+    ));
+    let action = colonize(frontier, fleet_a());
+    // Still parked at SYS_A: not there yet.
+    assert_rejected(
+        &validate(&state, &alpha(), &action, &profile(), &lanes()),
+        RejectionReason::NotAdjacent,
+    );
+    state.put_fleet(fleet_at(fleet_a(), alpha(), sys_neutral()));
+    assert_valid(&validate(&state, &alpha(), &action, &profile(), &lanes()));
 }
 
 /// PLANET_B is in SYS_B; FLEET_A is at SYS_A. (BETA owns SYS_B, so ownership
@@ -111,8 +123,24 @@ fn attack_owned_target_requires_war_but_neutral_is_exempt() {
 }
 
 #[test]
-fn declaring_war_then_attacking_is_valid() {
-    let at_war = base_state_at_war(alpha(), beta());
+fn declaring_war_then_attacking_is_valid_once_the_fleet_is_in_range() {
+    let mut at_war = base_state_at_war(alpha(), beta());
+    // From home, two lanes away: at war, but out of range.
+    let remote = validate(
+        &at_war,
+        &alpha(),
+        &attack_system(fleet_a(), sys_b()),
+        &profile(),
+        &lanes(),
+    );
+    assert_rejected(&remote, RejectionReason::NotAdjacent);
+
+    // Parked at the neutral system next door: in range.
+    at_war
+        .fleets
+        .get_mut(&fleet_a())
+        .expect("alpha's fleet")
+        .location = Some(sys_neutral());
     let r = validate(
         &at_war,
         &alpha(),

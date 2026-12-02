@@ -242,8 +242,8 @@ fn fleet_upkeep(state: &GameState, fid: &FactionId, profile: &BalanceProfile) ->
 }
 
 /// Removes `ceil(count * rate)` ships from every stack of every fleet the
-/// faction owns. A fleet that loses ships also loses its travel ETA (it keeps
-/// its position and remaining path but is no longer under way).
+/// faction owns. Attrition thins a fleet; it does not stop it: a fleet under
+/// way keeps its ETA and path and still arrives.
 fn attrite_fleets(state: &mut GameState, fid: &FactionId, rate: f64) {
     for fleet in state.fleets.values_mut().filter(|f| f.owner == *fid) {
         let mut changed = false;
@@ -261,7 +261,6 @@ fn attrite_fleets(state: &mut GameState, fid: &FactionId, rate: f64) {
             .collect();
         if changed {
             fleet.ships = reduced;
-            fleet.eta_ticks = None;
         }
     }
 }
@@ -312,11 +311,12 @@ fn pop_cap(planet: &Planet, pop_cfg: &Population) -> i64 {
 }
 
 fn biome_yield(biome: Biome, profile: &BalanceProfile) -> ResourceBundle {
-    let yields = &profile.resources.biome_yields;
-    let mut found = yields.get(biome.config_key());
-    if found.is_none() && biome == Biome::GasGiant {
-        // The shipped profiles key the gas-giant row as `gas`.
-        found = yields.get("gas");
-    }
-    found.copied().unwrap_or(ResourceBundle::ZERO)
+    // Keyed by the canonical biome key (`gasGiant`, not `gas`); the loader
+    // rejects a profile that misses a biome or names an unknown one.
+    profile
+        .resources
+        .biome_yields
+        .get(biome.config_key())
+        .copied()
+        .unwrap_or(ResourceBundle::ZERO)
 }

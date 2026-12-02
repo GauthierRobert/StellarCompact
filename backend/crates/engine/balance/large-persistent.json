@@ -8,7 +8,7 @@
       "arid":     { "energy": 1.0, "minerals": 5.0, "food": 1.0, "tech": 0.0, "influence": 0.0 },
       "volcanic": { "energy": 4.0, "minerals": 6.0, "food": 0.0, "tech": 0.0, "influence": 0.0 },
       "desert":   { "energy": 6.0, "minerals": 1.0, "food": 0.0, "tech": 0.0, "influence": 0.0 },
-      "gas":      { "energy": 8.0, "minerals": 0.0, "food": 0.0, "tech": 0.0, "influence": 0.0 },
+      "gasGiant": { "energy": 8.0, "minerals": 0.0, "food": 0.0, "tech": 0.0, "influence": 0.0 },
       "frozen":   { "energy": 0.0, "minerals": 1.0, "food": 0.0, "tech": 5.0, "influence": 0.0 },
       "toxic":    { "energy": 1.0, "minerals": 2.0, "food": 0.0, "tech": 2.0, "influence": 0.0 }
     },

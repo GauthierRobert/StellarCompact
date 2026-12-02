@@ -571,7 +571,11 @@ async fn the_batch_is_ordered_by_faction_whatever_the_completion_or_seat_order()
         )
         .await
         .unwrap();
-    assert_eq!(actors(&baseline), ids.iter().collect::<Vec<_>>());
+    // Every seat acts (more than once each), grouped by ascending faction id.
+    let mut order = actors(&baseline);
+    assert!(order.len() > ids.len());
+    order.dedup();
+    assert_eq!(order, ids.iter().collect::<Vec<_>>());
 
     // "a" answers last, "d" first; the seat list is shuffled as well.
     let delays = [40, 30, 20, 10];
@@ -726,14 +730,112 @@ async fn round_count_is_read_from_config() {
 }
 
 #[tokio::test]
-async fn zero_rounds_delivers_no_messages() {
-    let seats = [sender(alpha(), beta(), "ignored"), silent(beta(), &views())];
+async fn with_zero_rounds_an_action_phase_message_goes_to_the_outbox() {
+    // No negotiation round exists to read it, so it is next tick's mail.
+    let seats = [sender(alpha(), beta(), "late"), silent(beta(), &views())];
     let result = rounds(0)
         .run_tick(&seats, ctx(two_faction_state(0)))
         .await
         .unwrap();
-    assert!(result.messages.is_empty());
+    assert_eq!(result.messages, [Message::new(beta(), "late")]);
+    assert_eq!(
+        result.outbox.for_recipient(&beta()),
+        [InboxMessage::new(alpha(), "late", 0)]
+    );
+}
+
+/// Submits one `SendMessage` action to `to` on its first call, then holds.
+struct Mailer {
+    id: FactionId,
+    to: Option<FactionId>,
+}
+
+impl Sovereign for Mailer {
+    fn faction_id(&self) -> &FactionId {
+        &self.id
+    }
+
+    fn decide(&mut self, _view: &WorldView) -> AgentResponse {
+        let actions = self.to.take().map_or_else(
+            || vec![Action::hold()],
+            |to| {
+                vec![Action::SendMessage {
+                    to,
+                    text: "by action".to_owned(),
+                }]
+            },
+        );
+        AgentResponse::now(Vec::new(), actions)
+    }
+}
+
+#[tokio::test]
+async fn a_send_message_action_is_delivered_once_with_its_sender_when_the_outbox_is_threaded() {
+    let beta_views = views();
+    let seats = [
+        SeatHandle::scripted(Mailer {
+            id: alpha(),
+            to: Some(beta()),
+        }),
+        silent(beta(), &beta_views),
+    ];
+    let orchestrator = rounds(0);
+
+    let first = orchestrator
+        .run_tick(&seats, ctx(two_faction_state(0)))
+        .await
+        .unwrap();
+    // Still in the replay log (the resolver ignores it), and now also mail.
+    assert!(
+        first
+            .submitted
+            .iter()
+            .any(|s| matches!(s.action, Action::SendMessage { .. }))
+    );
+    assert_eq!(
+        first.outbox.for_recipient(&beta()),
+        [InboxMessage::new(alpha(), "by action", 0)]
+    );
+    assert!(beta_views.lock().unwrap().last().unwrap().inbox.is_empty());
+
+    // The caller threads the outbox into the next tick: beta reads it there.
+    let second = orchestrator
+        .run_tick(
+            &seats,
+            ctx(two_faction_state(1)).with_inbox(first.outbox.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        beta_views.lock().unwrap().last().unwrap().inbox,
+        [InboxMessage::new(alpha(), "by action", 0)]
+    );
+    // ...and only there: the next outbox starts empty.
+    assert!(second.outbox.is_empty());
+    assert!(second.messages.is_empty());
+}
+
+#[tokio::test]
+async fn an_invalid_send_message_action_is_not_delivered() {
+    // To yourself: the validator rejects it, so it is neither batch nor mail.
+    let seats = [
+        SeatHandle::scripted(Mailer {
+            id: alpha(),
+            to: Some(alpha()),
+        }),
+        silent(beta(), &views()),
+    ];
+    let result = rounds(0)
+        .run_tick(&seats, ctx(two_faction_state(0)))
+        .await
+        .unwrap();
     assert!(result.outbox.is_empty());
+    assert!(
+        !result
+            .submitted
+            .iter()
+            .any(|s| matches!(s.action, Action::SendMessage { .. }))
+    );
 }
 
 #[tokio::test]
@@ -865,16 +967,23 @@ async fn an_inbox_handed_in_is_delivered_ahead_of_this_ticks_messages() {
 }
 
 #[tokio::test]
-async fn messages_sent_in_the_action_phase_are_discarded() {
+async fn messages_sent_in_the_action_phase_are_next_ticks_mail() {
     // With one round, the spammer talks in negotiation AND in the action phase;
-    // only the negotiation copy counts.
+    // both are attributed mail. A seat that does not want to repeat itself must
+    // not say the same thing in both phases.
     let seats = [spammer(alpha(), beta(), "hi", 1), silent(beta(), &views())];
     let result = rounds(1)
         .run_tick(&seats, ctx(two_faction_state(0)))
         .await
         .unwrap();
-    assert_eq!(result.messages.len(), 1);
-    assert_eq!(result.outbox.len(), 1);
+    assert_eq!(result.messages.len(), 2);
+    assert_eq!(
+        result.outbox.for_recipient(&beta()),
+        [
+            InboxMessage::new(alpha(), "hi", 0),
+            InboxMessage::new(alpha(), "hi", 0)
+        ]
+    );
 }
 
 #[tokio::test]

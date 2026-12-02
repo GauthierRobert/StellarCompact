@@ -724,19 +724,19 @@ async fn system_detail_conditional_requests_and_validation() {
 
 // ---- wiring ---------------------------------------------------------------------------
 
-/// The dynamic overlay will be mounted at `/galaxy/{gameId}/overlay` by the match service;
-/// it must coexist with the routes here whatever it calls its parameter.
+/// The dynamic overlay is mounted at `/galaxy/{gameId}/overlay` by the match service; it
+/// coexists with the tile routes of the same prefix.
 #[tokio::test]
-async fn a_sibling_overlay_route_does_not_conflict() {
+async fn the_overlay_route_coexists_with_the_tile_routes() {
     let state = AppState::new(test_settings()).expect("valid test settings");
-    let overlay = Router::new().route("/galaxy/{gameId}/overlay", get(|| async { "overlay" }));
     let app = App {
-        router: build_router_with(state.clone(), overlay),
+        router: build_router_with(state.clone(), Router::new()),
         state,
     };
-    let overlay = app.get("/api/galaxy/game-1/overlay").await;
-    assert_eq!(overlay.status, StatusCode::OK);
-    assert_eq!(overlay.body, b"overlay");
+    let overlay = app
+        .get("/api/galaxy/7f1c2a52-5d8e-4c53-9d1b-0f6c1a2b3c4d/overlay?bbox=-1,-1,1,1")
+        .await;
+    assert_eq!(overlay.status, StatusCode::NOT_FOUND, "unknown game");
     assert_eq!(overlay.header("cache-control"), Some("no-store"));
     assert_eq!(
         app.get("/api/galaxy/1/tile/0/0/0").await.status,

@@ -332,7 +332,7 @@ fn the_inbox_is_delivered_to_its_recipient_only() {
 // --------------------------------------------------------------- wire shape
 
 #[test]
-fn the_wire_shape_is_the_jackson_shape() {
+fn the_wire_shape_is_the_jackson_shape_plus_appended_fields() {
     let view = alpha_view(
         &shipyard_with_fleet_parked_at_colonisable_neutral(),
         &SystemAdjacency::none(),
@@ -343,16 +343,16 @@ fn the_wire_shape_is_the_jackson_shape() {
             "id": "alpha", "name": "F-alpha", "reputation": 0.0,
             "stockpiles": {"energy": 1000.0, "minerals": 5000.0, "food": 1000.0,
                            "tech": 1000.0, "influence": 0.0},
-            "techKnown": []
+            "techKnown": [], "techResearching": []
         },
         "ownSystems": [{
             "id": "sysA", "name": "name-sysA", "owned": true,
             "ownedPlanets": [{"id": "planetA", "slotsTotal": 1, "freeSlots": 0, "firstFreeSlot": -1}],
-            "hasShipyard": true
+            "hasShipyard": true, "laneNeighbours": [], "hasActiveShipyard": true
         }],
         "ownFleets": [{
             "id": "fleetA", "location": "sysN", "enRoute": false, "stance": "DEFENSIVE",
-            "totalShips": 1, "idle": true
+            "totalShips": 1, "idle": true, "laneNeighbours": []
         }],
         "neighbours": [{
             "systemId": "sysN", "owner": null, "roughStrength": 0, "lastSeenTick": 5,
@@ -363,17 +363,22 @@ fn the_wire_shape_is_the_jackson_shape() {
         "reputations": [{"factionId": "alpha", "reputation": 0.0}],
         "pendingOffers": [],
         "events": [],
-        "inbox": []
+        "inbox": [],
+        "atWarWith": []
     });
     let actual = serde_json::to_value(&view).unwrap();
     assert_eq!(actual, expected);
+    // The fields appended since the JVM recordings come last on the wire, so a
+    // positional reader of the old shape is undisturbed.
+    let text = serde_json::to_string(&view).unwrap();
+    assert!(text.ends_with(r#""inbox":[],"atWarWith":[]}"#), "{text}");
     let top: Vec<&str> = actual
         .as_object()
         .unwrap()
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(top.len(), 10);
+    assert_eq!(top.len(), 11);
     let back: WorldView = serde_json::from_value(actual).unwrap();
     assert_eq!(back, view);
 }

@@ -10,7 +10,9 @@
 //!    inbox the next round (and the action phase) perceives. Nothing here touches
 //!    game state.
 //! 3. **Action** — one more fan-out; each seat contributes its engine-validated
-//!    actions.
+//!    actions. Anything it says here (free-text messages, validated
+//!    `SendMessage` actions) is routed into [`TickResult::outbox`] for the next
+//!    tick.
 //! 4. **Resolution** — the batch, ordered by faction id then submission order,
 //!    goes through the pure resolver once, on the blocking pool.
 //!
@@ -263,10 +265,22 @@ pub struct TickResult {
     pub submitted: Vec<SubmittedAction>,
     /// The tick's public events, in emission order.
     pub events: Vec<PublicEvent>,
-    /// Every negotiation message sent this tick, by round then sender id.
+    /// Every message sent this tick, without its sender: negotiation rounds
+    /// first (by round, then sender id), then the action phase (by sender id).
+    ///
+    /// Superseded by [`outbox`](Self::outbox), which carries the same messages
+    /// *with* their senders and with the inbox limits applied. Kept for
+    /// existing callers; new code should read `outbox`.
     pub messages: Vec<Message>,
-    /// The same messages routed to their recipients with their senders: pass it
-    /// as the next tick's [`TickContext::inbox`].
+    /// The single sender-attributed carrier of everything said this tick,
+    /// routed per recipient: negotiation messages, action-phase messages and
+    /// validated `SendMessage` actions.
+    ///
+    /// **The caller must thread it forward**: pass it to the next tick with
+    /// [`TickContext::with_inbox`], or nothing said in the action phase (and
+    /// nothing said in the last negotiation round) is ever read. The orchestrator
+    /// keeps no state between ticks, so mail the caller drops is lost; mail it
+    /// passes on is delivered once, because each tick's outbox starts empty.
     pub outbox: Inbox,
     /// Seats that timed out, errored or panicked, in phase order.
     pub holds: Vec<SeatHold>,

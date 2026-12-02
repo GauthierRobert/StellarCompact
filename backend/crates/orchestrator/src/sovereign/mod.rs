@@ -10,6 +10,14 @@
 //! randomness: the same sequence of views always yields the same sequence of
 //! responses.
 //!
+//! # Asking once
+//!
+//! A bot is asked `1 + negotiation_rounds` times per tick with the same view and
+//! must give the same answer each time, so every decision is a function of the
+//! view and of memory keyed by the view's tick. Neither bot keeps proposing an
+//! action that does nothing: rungs are conditioned on the view, and the
+//! [`RetryBook`] backs off from anything that still comes back unchanged.
+//!
 //! # Memory and resuming a match
 //!
 //! A bot may keep state between ticks (hence `&mut self`). That state lives only
@@ -19,6 +27,7 @@
 //! of the same kind and configuration. Stateless bots use the defaults.
 
 mod aggressive;
+mod retry;
 mod scripted;
 
 use stellar_engine::action::AgentResponse;
@@ -27,6 +36,7 @@ use stellar_engine::state::FactionId;
 use crate::view::WorldView;
 
 pub use aggressive::AggressiveScriptedSovereign;
+pub use retry::RetryBook;
 pub use scripted::{Phase, PlanMemory, ScriptedSovereign};
 
 /// A bot configuration value is out of range.

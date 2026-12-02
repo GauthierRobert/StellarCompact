@@ -42,15 +42,28 @@ fn both_shipped_profiles_load_and_validate() {
 
 /// Hashes of the parsed profiles recorded from the JVM engine: every number in
 /// both files is read, defaulted and normalised identically.
+///
+/// The one difference since is the gas-giant yield row, keyed `gas` in the JVM
+/// profiles and `gasGiant` now: with that key put back, the hashes are the
+/// JVM's; as shipped, they are the Rust-golden ones below.
 #[test]
 fn parsed_profiles_hash_like_the_reference() {
+    let with_jvm_key = |mut profile: BalanceProfile| {
+        let row = profile.resources.biome_yields.remove("gasGiant").unwrap();
+        profile.resources.biome_yields.insert("gas".to_owned(), row);
+        sha256_hex(&profile)
+    };
     assert_eq!(
-        sha256_hex(&small()),
+        with_jvm_key(small()),
         "6f049a7addb4c83a7f59c021aa1f4363d4e200579cd4aa49244c4aa851abde95"
     );
     assert_eq!(
-        sha256_hex(&large()),
+        with_jvm_key(large()),
         "18bc5060542df1d410ce7911f104733701447ee865bfa607004ec31f2b8e4a41"
+    );
+    assert_eq!(
+        sha256_hex(&small()),
+        "ab32415496248364b267f7efac9b6210b1bf147fece3e1d8a7d3de1c9a50014c"
     );
 }
 
@@ -172,7 +185,15 @@ fn unknown_properties_are_rejected() {
 const NO_COMBAT: &str = r#"{
   "name": "broken",
   "version": 1,
-  "resources": { "biomeYields": { "terran": { "energy":1,"minerals":1,"food":1,"tech":0,"influence":0 } },
+  "resources": { "biomeYields": {
+      "oceanic": { "energy":1,"minerals":1,"food":1,"tech":0,"influence":0 },
+      "terran": { "energy":1,"minerals":1,"food":1,"tech":0,"influence":0 },
+      "arid": { "energy":1,"minerals":1,"food":1,"tech":0,"influence":0 },
+      "volcanic": { "energy":1,"minerals":1,"food":1,"tech":0,"influence":0 },
+      "desert": { "energy":1,"minerals":1,"food":1,"tech":0,"influence":0 },
+      "gasGiant": { "energy":1,"minerals":1,"food":1,"tech":0,"influence":0 },
+      "frozen": { "energy":1,"minerals":1,"food":1,"tech":0,"influence":0 },
+      "toxic": { "energy":1,"minerals":1,"food":1,"tech":0,"influence":0 } },
     "upkeep": { "mine": { "energy":1,"minerals":0,"food":0,"tech":0,"influence":0 } },
     "deficitAttritionRate": 0.1 },
   "population": { "growthPerFoodSurplus": 0.2, "capByBuilding": { "farm": 1 } },
@@ -329,4 +350,198 @@ fn the_loader_refuses_an_unknown_size_class() {
         invalid_message(&edited),
         "progression.sizeClass must be SMALL or LARGE, was 'HUGE'"
     );
+}
+
+// ===== enum-keyed tables: the loader refuses unknown and missing keys =====
+
+/// The shipped small profile as an editable JSON tree.
+fn small_json() -> serde_json::Value {
+    serde_json::from_str(SMALL_DEFAULT_JSON).unwrap()
+}
+
+fn load_message(tree: &serde_json::Value) -> String {
+    invalid_message(&serde_json::to_string(tree).unwrap())
+}
+
+/// The gas-giant row is keyed by the canonical biome key, like every other
+/// biome; the JVM-era `gas` spelling is refused, not silently read.
+#[test]
+fn the_gas_giant_yield_is_keyed_gas_giant() {
+    for profile in [small(), large()] {
+        assert!(profile.resources.biome_yields.contains_key("gasGiant"));
+        assert!(!profile.resources.biome_yields.contains_key("gas"));
+    }
+    let mut tree = small_json();
+    let yields = tree["resources"]["biomeYields"].as_object_mut().unwrap();
+    let row = yields.remove("gasGiant").unwrap();
+    yields.insert("gas".to_owned(), row);
+    let message = load_message(&tree);
+    assert!(message.contains("resources.biomeYields"), "{message}");
+    assert!(message.contains("gas"), "{message}");
+}
+
+#[test]
+fn a_missing_biome_yield_is_refused() {
+    let mut tree = small_json();
+    tree["resources"]["biomeYields"]
+        .as_object_mut()
+        .unwrap()
+        .remove("frozen");
+    let message = load_message(&tree);
+    assert!(
+        message.contains("resources.biomeYields") && message.contains("frozen"),
+        "{message}"
+    );
+}
+
+/// One unknown key in each enum-keyed table, and the table the error must name.
+#[test]
+fn unknown_keys_in_enum_keyed_tables_are_refused() {
+    let number = serde_json::json!(1.0);
+    let bundle = serde_json::json!({"energy": 0.0, "minerals": 0.0, "food": 0.0, "tech": 0.0, "influence": 0.0});
+    let cases: Vec<(&[&str], &str, serde_json::Value)> = vec![
+        (&["resources", "upkeep"], "resources.upkeep", bundle.clone()),
+        (
+            &["population", "capByBuilding"],
+            "population.capByBuilding",
+            serde_json::json!(5),
+        ),
+        (
+            &["construction", "buildTimes"],
+            "construction.buildTimes",
+            serde_json::json!(3),
+        ),
+        (
+            &["construction", "costs"],
+            "construction.costs",
+            bundle.clone(),
+        ),
+        (
+            &["construction", "terraformChain"],
+            "construction.terraformChain",
+            serde_json::json!("terran"),
+        ),
+        (
+            &["combat", "shipAttack"],
+            "combat.shipAttack",
+            number.clone(),
+        ),
+        (
+            &["combat", "shipDefense"],
+            "combat.shipDefense",
+            number.clone(),
+        ),
+        (
+            &["combat", "stanceAttackMod"],
+            "combat.stanceAttackMod",
+            number.clone(),
+        ),
+        (
+            &["combat", "stanceDefenseMod"],
+            "combat.stanceDefenseMod",
+            number.clone(),
+        ),
+        (&["tech", "times"], "tech.times", serde_json::json!(3)),
+        (&["tech", "multipliers"], "tech.multipliers", number.clone()),
+        (&["tech", "prereqs"], "tech.prereqs", serde_json::json!([])),
+        (&["tech", "unlocks"], "tech.unlocks", serde_json::json!([])),
+        (
+            &["diplomacy", "treatyEnforcement"],
+            "diplomacy.treatyEnforcement",
+            number.clone(),
+        ),
+        (
+            &["espionage", "successBase"],
+            "espionage.successBase",
+            serde_json::json!(0.5),
+        ),
+        (
+            &["espionage", "detectionBase"],
+            "espionage.detectionBase",
+            serde_json::json!(0.5),
+        ),
+        (&["espionage", "cost"], "espionage.cost", bundle),
+        (
+            &["kardashev", "wattsPerBuilding"],
+            "kardashev.wattsPerBuilding",
+            number.clone(),
+        ),
+        (
+            &["kardashev", "techWattMultipliers"],
+            "kardashev.techWattMultipliers",
+            number,
+        ),
+    ];
+    for (path, named, value) in cases {
+        let mut tree = small_json();
+        let mut node = &mut tree;
+        for key in path {
+            node = &mut node[*key];
+        }
+        node.as_object_mut()
+            .unwrap_or_else(|| panic!("{named} is a table"))
+            .insert("notAThing".to_owned(), value);
+        let message = load_message(&tree);
+        assert!(
+            message.contains(named) && message.contains("notAThing"),
+            "{named}: {message}"
+        );
+    }
+}
+
+/// Values that name an enum member are checked like keys.
+#[test]
+fn unknown_names_in_table_values_are_refused() {
+    let mut tree = small_json();
+    tree["construction"]["terraformChain"]["toxic"] = serde_json::json!("swamp");
+    assert!(load_message(&tree).contains("swamp"));
+
+    let mut tree = small_json();
+    tree["tech"]["unlocks"]["corvetteDoctrine"] = serde_json::json!(["deathStar"]);
+    let message = load_message(&tree);
+    assert!(
+        message.contains("tech.unlocks") && message.contains("deathStar"),
+        "{message}"
+    );
+
+    let mut tree = small_json();
+    tree["tech"]["prereqs"]["shielding"] = serde_json::json!(["alchemy"]);
+    let message = load_message(&tree);
+    assert!(
+        message.contains("tech.prereqs") && message.contains("alchemy"),
+        "{message}"
+    );
+
+    let mut tree = small_json();
+    tree["espionage"]["counterIntelTech"] = serde_json::json!("tinfoil");
+    assert!(load_message(&tree).contains("tinfoil"));
+
+    let mut tree = small_json();
+    tree["homePlacement"]["homeBiome"] = serde_json::json!("swamp");
+    assert!(load_message(&tree).contains("swamp"));
+}
+
+#[test]
+fn a_tech_cost_must_be_a_real_amount() {
+    let mut tree = small_json();
+    tree["tech"]["costs"]["shielding"] = serde_json::json!(-1.0);
+    let message = load_message(&tree);
+    assert!(
+        message.contains("tech.costs") && message.contains("shielding"),
+        "{message}"
+    );
+}
+
+/// `validate()` applies the same key rules to a profile assembled in code.
+#[test]
+fn validate_checks_table_keys_too() {
+    let mut profile = small();
+    profile
+        .resources
+        .biome_yields
+        .insert("swamp".to_owned(), ResourceBundle::ZERO);
+    let Err(BalanceError::Invalid(message)) = profile.validate() else {
+        panic!("an unknown biome key must not validate");
+    };
+    assert!(message.contains("swamp"), "{message}");
 }

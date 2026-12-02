@@ -1,5 +1,6 @@
 import {
   SPECTRAL_PALETTE,
+  activeSystemIdOf,
   type GalaxyDrawLayer,
   type RenderScene,
   type ViewTransform,
@@ -1856,7 +1857,7 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
     let n = 0;
     // First count to size the buffer (cheap; same procedural data reused below).
     for (const st of scene.stars) {
-      if (st.activeSystemId === null) {
+      if (activeSystemIdOf(st) === null) {
         continue;
       }
       const p = view.w2s(st.x, st.y);
@@ -1873,7 +1874,7 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
     let o = 0;
     let written = 0;
     for (const st of scene.stars) {
-      if (st.activeSystemId === null) {
+      if (activeSystemIdOf(st) === null) {
         continue;
       }
       const p = view.w2s(st.x, st.y);

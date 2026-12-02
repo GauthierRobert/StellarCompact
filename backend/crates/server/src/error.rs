@@ -44,6 +44,9 @@ pub enum ApiError {
     /// 413
     #[error("payload too large: {0}")]
     PayloadTooLarge(String),
+    /// 429 (a rate or capacity limit of the caller was hit)
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
     /// 405
     #[error("method not allowed")]
     MethodNotAllowed,
@@ -84,6 +87,11 @@ impl ApiError {
         Self::Conflict(detail.into())
     }
 
+    /// 429 with a detail message.
+    pub fn too_many_requests(detail: impl Into<String>) -> Self {
+        Self::TooManyRequests(detail.into())
+    }
+
     /// 503 with a detail message.
     pub fn unavailable(detail: impl Into<String>) -> Self {
         Self::Unavailable(detail.into())
@@ -104,6 +112,7 @@ impl ApiError {
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::Timeout => StatusCode::REQUEST_TIMEOUT,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -120,6 +129,7 @@ impl ApiError {
             | Self::Forbidden(d)
             | Self::Conflict(d)
             | Self::PayloadTooLarge(d)
+            | Self::TooManyRequests(d)
             | Self::Unavailable(d) => d.clone(),
             Self::MethodNotAllowed => "the method is not allowed for this resource".to_owned(),
             Self::Timeout => "the server timed out processing the request".to_owned(),

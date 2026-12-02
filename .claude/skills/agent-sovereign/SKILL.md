@@ -5,7 +5,7 @@ description: Use when implementing the Sovereign agent contract, the tick orches
 
 # Agent Sovereign & Tick Orchestration
 
-A Sovereign is a function: `WorldView → {messages, actions}`. The default is LLM-backed (see spring-ai-agent skill); a scripted bot implements the same interface for tests and to fill empty seats.
+A Sovereign is a function: `WorldView → {messages, actions}`. The default is LLM-backed (see llm-agent skill); a scripted bot implements the same interface for tests and to fill empty seats.
 
 ## The tick (four phases)
 Perception → Negotiation → Action → Resolution. Agent-calling phases fan out concurrently under a shared deadline.
@@ -33,4 +33,4 @@ try (var scope = new StructuredTaskScope<AgentReply>()) {
 ## References
 - `docs/architecture/03-agent-runtime.md`
 - `docs/game-design/00-overview.md` (the tick)
-- Cross-skill: `spring-ai-agent`, `game-engine-determinism`, `realtime-websocket`.
+- Cross-skill: `llm-agent`, `game-engine-determinism`, `realtime-websocket`.

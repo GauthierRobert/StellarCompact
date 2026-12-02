@@ -151,7 +151,6 @@ impl ChatModel for ScriptedChatModel {
 }
 
 /// An [`ActionCheck`](crate::validate::ActionCheck) that accepts everything.
-#[must_use]
 pub fn accept_all() -> impl Fn(&Action) -> ValidationResult + Send + Sync + Copy {
     |_action| ValidationResult::Valid
 }

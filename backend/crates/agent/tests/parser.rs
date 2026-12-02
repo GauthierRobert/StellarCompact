@@ -79,7 +79,8 @@ fn bare_fenced_json_is_stripped_and_parsed() {
 
 #[test]
 fn fenced_json_with_surrounding_prose_is_parsed() {
-    let text = "Here is my move:\n```json\n{ \"actions\": [ { \"type\": \"Hold\" } ] }\n```\nGood luck!";
+    let text =
+        "Here is my move:\n```json\n{ \"actions\": [ { \"type\": \"Hold\" } ] }\n```\nGood luck!";
     assert_eq!(parsed(parser().parse(text)).actions, [Action::hold()]);
 }
 
@@ -124,7 +125,8 @@ fn absent_or_null_lists_are_empty_and_version_defaults() {
         response.schema_version,
         AgentResponse::CURRENT_SCHEMA_VERSION
     );
-    let response = parsed(parser().parse(r#"{"actions":null,"messages":null,"schemaVersion":null}"#));
+    let response =
+        parsed(parser().parse(r#"{"actions":null,"messages":null,"schemaVersion":null}"#));
     assert!(response.actions.is_empty() && response.messages.is_empty());
     // A newer schema version is preserved, not rejected.
     assert_eq!(
@@ -139,13 +141,19 @@ fn absent_or_null_lists_are_empty_and_version_defaults() {
 fn multiple_top_level_objects_rejected_as_ambiguous() {
     let text = "{ \"actions\": [ { \"type\": \"Hold\" } ] }\n\
                 { \"actions\": [ { \"type\": \"Explore\", \"targetSystem\": \"sys-2\" } ] }";
-    assert_eq!(rejected(parser().parse(text)), ParseRejectionCode::Ambiguous);
+    assert_eq!(
+        rejected(parser().parse(text)),
+        ParseRejectionCode::Ambiguous
+    );
 }
 
 #[test]
 fn top_level_array_rejected_as_ambiguous() {
     let text = "[ { \"actions\": [ { \"type\": \"Hold\" } ] } ]";
-    assert_eq!(rejected(parser().parse(text)), ParseRejectionCode::Ambiguous);
+    assert_eq!(
+        rejected(parser().parse(text)),
+        ParseRejectionCode::Ambiguous
+    );
 }
 
 #[test]
@@ -216,7 +224,10 @@ fn oversized_string_nesting_and_number_rejected() {
     );
 
     let deep = format!("{{\"a\":{}1{}}}", "[".repeat(40), "]".repeat(40));
-    assert_eq!(rejected(parser().parse(&deep)), ParseRejectionCode::Oversized);
+    assert_eq!(
+        rejected(parser().parse(&deep)),
+        ParseRejectionCode::Oversized
+    );
 
     let long_number = format!("{{\"schemaVersion\":{}}}", "9".repeat(200));
     assert_eq!(
@@ -266,9 +277,7 @@ fn message_text_is_truncated_at_the_cap_not_rejected() {
     let response = parsed(capped.parse(text));
     assert_eq!(response.messages[0].text, "ééééé…");
     assert_eq!(response.messages[1].text, "short");
-    assert!(
-        matches!(&response.actions[0], Action::SendMessage { text, .. } if text == "01234…")
-    );
+    assert!(matches!(&response.actions[0], Action::SendMessage { text, .. } if text == "01234…"));
 }
 
 // ---- per-action isolation ---------------------------------------------------------

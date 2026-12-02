@@ -34,3 +34,4 @@ stellar-agent = { path = ".", features = ["testkit"] }
 stellar-engine = { workspace = true, features = ["testkit"] }
 tokio = { workspace = true, features = ["test-util"] }
 axum = { workspace = true }
+futures-util = { workspace = true }

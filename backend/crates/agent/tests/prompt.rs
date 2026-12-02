@@ -130,7 +130,11 @@ fn embeds_rules_summary_schema_and_one_worked_example() {
     assert!(!sys.contains("UnknownAction"));
     assert!(!sys.contains("Unknown"));
 
-    assert_eq!(sys.matches("WORKED EXAMPLE").count(), 1, "exactly one worked example");
+    assert_eq!(
+        sys.matches("WORKED EXAMPLE").count(),
+        1,
+        "exactly one worked example"
+    );
     assert!(sys.contains("\"buildingType\": \"MINE\""));
 }
 
@@ -153,9 +157,15 @@ fn serializes_world_view_into_the_user_message() {
     assert!(user.starts_with("WORLDVIEW"));
     assert!(user.contains("\"tick\":42"));
     assert!(user.contains("\"name\":\"Mercantile Republic\""));
-    assert!(user.contains("\"id\":\"faction-1\""), "ids serialise as bare strings");
+    assert!(
+        user.contains("\"id\":\"faction-1\""),
+        "ids serialise as bare strings"
+    );
     assert!(user.contains("system-12"));
-    assert!(user.contains("\"owner\":null"), "an absent owner is an explicit null");
+    assert!(
+        user.contains("\"owner\":null"),
+        "an absent owner is an explicit null"
+    );
     assert!(user.contains("\"energy\":100.0"));
     // The world view lives in the USER message, never the system message.
     assert!(!prompt.system_message.contains("Mercantile Republic"));
@@ -165,7 +175,11 @@ fn serializes_world_view_into_the_user_message() {
 fn world_view_is_delimited_single_line_data_with_sorted_keys() {
     let user = assemble().user_message;
     let lines: Vec<&str> = user.lines().collect();
-    assert_eq!(lines.len(), 4, "header, open marker, one data line, close marker");
+    assert_eq!(
+        lines.len(),
+        4,
+        "header, open marker, one data line, close marker"
+    );
     assert_eq!(lines[1], WORLD_VIEW_OPEN);
     assert_eq!(lines[3], WORLD_VIEW_CLOSE);
 
@@ -332,7 +346,10 @@ fn assembler_takes_its_budget_from_the_agent_config() {
         prompt: PromptBudget::of(123),
         ..AgentConfig::default()
     };
-    assert_eq!(PromptAssembler::from_config(&config).budget().max_tokens, 123);
+    assert_eq!(
+        PromptAssembler::from_config(&config).budget().max_tokens,
+        123
+    );
     assert_eq!(
         PromptAssembler::default().budget(),
         AgentConfig::default().prompt

@@ -1,5 +1,6 @@
 package com.stellarcompact.engine.resolve;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -87,6 +88,8 @@ import java.util.TreeSet;
  */
 public final class ResolverReferenceDump {
     static final ObjectMapper M = JsonMapper.builder().addModule(new Jdk8Module()).build();
+    /** JSON arrays that are sets in the state (iteration order varies between JVM runs). */
+    static final Set<String> SET_FIELDS = Set.of("revealedIntel", "exploredSystems", "wars");
     static final String[] VICTORY_KINDS =
             {"DOMINATION", "ECONOMIC", "DIPLOMATIC", "SURVIVAL", "WONDER", "ASCENSION"};
 
@@ -189,7 +192,7 @@ public final class ResolverReferenceDump {
             for (Object[] lane : gen.laneList) {
                 laneArr.addArray().add((String) lane[0]).add((String) lane[1]).add((Integer) lane[2]);
             }
-            header.set("state", M.valueToTree(state));
+            header.set("state", stable(M.valueToTree(state)));
             header.put("initHash", StateHasher.sha256Hex(state));
             w.println(M.writeValueAsString(header));
 
@@ -378,6 +381,29 @@ public final class ResolverReferenceDump {
             out.add(digest(r, ev, extra.toString()));
         }
         return out;
+    }
+
+    /** Sorts object keys and set-valued arrays so the dump is byte-stable across JVM runs. */
+    private static JsonNode stable(JsonNode node) {
+        if (node instanceof ObjectNode obj) {
+            for (String name : SET_FIELDS) {
+                if (obj.get(name) instanceof ArrayNode arr) {
+                    List<JsonNode> items = new ArrayList<>();
+                    arr.forEach(items::add);
+                    items.sort(Comparator.comparing(JsonNode::toString));
+                    arr.removeAll();
+                    arr.addAll(items);
+                }
+            }
+            // Object keys too: the state's maps iterate in a per-run order.
+            TreeMap<String, JsonNode> fields = new TreeMap<>();
+            obj.fields().forEachRemaining(e -> fields.put(e.getKey(), stable(e.getValue())));
+            obj.removeAll();
+            obj.setAll(fields);
+        } else if (node instanceof ArrayNode arr) {
+            arr.forEach(ResolverReferenceDump::stable);
+        }
+        return node;
     }
 
     private static GameState withStatus(GameState s, GameStatus status) {

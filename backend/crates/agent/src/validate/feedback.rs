@@ -6,7 +6,7 @@
 //! * A parse rejection contributes one fixed, hand-authored sentence per
 //!   [`ParseRejectionCode`]. The parser's `detail` (which may describe hostile
 //!   bytes) is not an input here.
-//! * A validation rejection contributes the engine's [`RejectionReason`] code and
+//! * A validation rejection contributes the engine's `RejectionReason` code and
 //!   its message. The message is engine-authored, but a few validator messages
 //!   interpolate an agent-supplied string (a ship spec, an id), so every message
 //!   is [sanitised](sanitize): control characters become spaces and the length is

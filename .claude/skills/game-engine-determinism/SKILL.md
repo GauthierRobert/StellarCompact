@@ -31,4 +31,4 @@ The engine is the authoritative referee. It must be **pure and deterministic**: 
 ## References
 - `docs/game-design/03-actions.md` (the action set + resolution order)
 - `docs/specs/agent-io-schema.md`, `docs/specs/balance-config.md`
-- Cross-skill: `agent-sovereign`, `spring-ai-agent`.
+- Cross-skill: `agent-sovereign`, `llm-agent`.

@@ -129,7 +129,7 @@ pub struct SovereignConfig {
     model_tier: ModelTier,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Stored {
     persona: String,
@@ -137,18 +137,6 @@ struct Stored {
     goals: Vec<String>,
     hard_constraints: Vec<String>,
     model_tier: ModelTier,
-}
-
-impl Default for Stored {
-    fn default() -> Self {
-        Self {
-            persona: String::new(),
-            persona_preset: None,
-            goals: Vec::new(),
-            hard_constraints: Vec::new(),
-            model_tier: ModelTier::default(),
-        }
-    }
 }
 
 impl From<Stored> for SovereignConfig {

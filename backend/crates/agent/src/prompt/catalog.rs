@@ -30,10 +30,10 @@ enum Kind {
     Number,
     Bundle,
     Terms,
-    BuildingType,
-    RouteKind,
+    Building,
+    Route,
     Resources,
-    TreatyType,
+    Treaty,
     EspionageOp,
     AttackTarget,
     BlockadeTarget,
@@ -94,7 +94,7 @@ const VARIANTS: [Variant; 25] = [
         fields: &[
             req("planet", Kind::Id),
             opt("slot", Kind::Int),
-            req("buildingType", Kind::BuildingType),
+            req("buildingType", Kind::Building),
         ],
     },
     Variant {
@@ -132,7 +132,7 @@ const VARIANTS: [Variant; 25] = [
         fields: &[
             req("systemA", Kind::Id),
             req("systemB", Kind::Id),
-            req("kind", Kind::RouteKind),
+            req("kind", Kind::Route),
             req("resources", Kind::Resources),
             opt("volume", Kind::Number),
         ],
@@ -178,7 +178,7 @@ const VARIANTS: [Variant; 25] = [
         example: r#"{"type":"ProposeTreaty","to":"faction-2","treatyType":"NON_AGGRESSION","terms":{"scope":"border"},"duration":20}"#,
         fields: &[
             req("to", Kind::Id),
-            req("treatyType", Kind::TreatyType),
+            req("treatyType", Kind::Treaty),
             req("terms", Kind::Terms),
             opt("duration", Kind::OptInt),
         ],
@@ -498,10 +498,10 @@ fn kind_schema(kind: Kind) -> Value {
             })
         }
         Kind::Terms => json!({ "type": "object", "additionalProperties": { "type": "string" } }),
-        Kind::BuildingType => enum_schema(&building_types()),
-        Kind::RouteKind => enum_schema(&route_kinds()),
+        Kind::Building => enum_schema(&building_types()),
+        Kind::Route => enum_schema(&route_kinds()),
         Kind::Resources => json!({ "type": "array", "items": enum_schema(&physical_resources()) }),
-        Kind::TreatyType => enum_schema(&treaty_types()),
+        Kind::Treaty => enum_schema(&treaty_types()),
         Kind::EspionageOp => enum_schema(&espionage_ops()),
         Kind::AttackTarget => {
             json!({ "anyOf": [tagged("system"), tagged("fleet")] })

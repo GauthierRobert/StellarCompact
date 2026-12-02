@@ -10,6 +10,7 @@ import com.stellarcompact.engine.config.BalanceProfile;
 import com.stellarcompact.engine.config.BalanceProfileLoader;
 import com.stellarcompact.engine.hash.StateHasher;
 import com.stellarcompact.engine.map.LaneNetwork;
+import com.stellarcompact.engine.resolve.PublicEvent;
 import com.stellarcompact.engine.state.ActiveSystem;
 import com.stellarcompact.engine.state.Biome;
 import com.stellarcompact.engine.state.Coords;
@@ -51,7 +52,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.TreeSet;
 import java.util.zip.GZIPOutputStream;
 
 /**
@@ -63,7 +63,7 @@ import java.util.zip.GZIPOutputStream;
  * {"kind":"header", name, profile, maxTicks, bots:[{faction,kind}], lanes:[[a,b,len]],
  *  adjacency:{sys:[sys..]}, initialState}
  * {"kind":"tick", tick, state (pre-tick snapshot), seats:[{faction, view, response, plan}],
- *  batch, stateHash, events}                                   (one per resolved tick)
+ *  batch, stateHash, events (public wire form)}                                   (one per resolved tick)
  * {"kind":"end", outcome, tickCount, finalState, finalStateHash}
  * </pre>
  *
@@ -116,9 +116,24 @@ public final class OrchestratorReferenceDump {
         }
     }
 
-    record Scenario(String name, GameState initial, LaneNetwork lanes,
+    record Scenario(String name, GameState initial, LaneNetwork lanes, List<Object[]> laneCalls,
                     Map<SystemId, List<SystemId>> adjacency, Map<FactionId, String> bots,
                     int maxTicks) {
+    }
+
+    /** A LaneNetwork builder that remembers its addLane calls, in order, for the header. */
+    static final class Lanes {
+        final LaneNetwork.Builder builder = LaneNetwork.builder();
+        final List<Object[]> calls = new ArrayList<>();
+
+        void add(SystemId a, SystemId b, int lengthTicks) {
+            builder.addLane(a, b, lengthTicks);
+            calls.add(new Object[] {a.value(), b.value(), lengthTicks});
+        }
+
+        LaneNetwork build() {
+            return builder.build();
+        }
     }
 
     static BalanceProfile profile;
@@ -188,20 +203,11 @@ public final class OrchestratorReferenceDump {
                 b.put("kind", e.getValue());
             }
             ArrayNode lanes = header.putArray("lanes");
-            Set<String> seen = new TreeSet<>();
-            for (SystemId a : new TreeSet<>(Comparator.comparing(SystemId::value)) {{
-                addAll(s.initial().systems().keySet());
-            }}) {
-                for (SystemId b : s.lanes().neighbours(a)) {
-                    String key = a.value().compareTo(b.value()) < 0
-                            ? a.value() + "|" + b.value() : b.value() + "|" + a.value();
-                    if (seen.add(key)) {
-                        ArrayNode lane = lanes.addArray();
-                        lane.add(a.value());
-                        lane.add(b.value());
-                        lane.add(s.lanes().lengthTicks(a, b).orElseThrow());
-                    }
-                }
+            for (Object[] call : s.laneCalls()) {
+                ArrayNode lane = lanes.addArray();
+                lane.add((String) call[0]);
+                lane.add((String) call[1]);
+                lane.add((Integer) call[2]);
             }
             ObjectNode adj = header.putObject("adjacency");
             for (var e : new TreeMap<>(asStrings(s.adjacency())).entrySet()) {
@@ -225,7 +231,7 @@ public final class OrchestratorReferenceDump {
                 }
                 line.set("batch", M.valueToTree(t.actions()));
                 line.put("stateHash", t.stateHash());
-                line.set("events", M.valueToTree(t.events()));
+                line.set("events", events(t.events()));
                 w.write(M.writeValueAsString(line));
                 w.write('\n');
                 GameState post = replay.frames().get(i).state();
@@ -248,6 +254,23 @@ public final class OrchestratorReferenceDump {
         }
         System.err.println(s.name() + ": " + record.outcome() + " after " + record.tickCount()
                 + " ticks; actions " + mix + "; events " + events);
+    }
+
+    /** Events in the public wire form: {type, parties, systemId?, tick, techId?}. */
+    static ArrayNode events(List<PublicEvent> events) {
+        ArrayNode out = M.createArrayNode();
+        for (PublicEvent e : events) {
+            ObjectNode n = out.addObject();
+            n.put("type", e.type());
+            ArrayNode parties = n.putArray("parties");
+            e.parties().forEach(p -> parties.add(p.value()));
+            e.systemId().ifPresent(sys -> n.put("systemId", sys.value()));
+            n.put("tick", e.tick());
+            if (e instanceof PublicEvent.TechUnlocked t) {
+                n.put("techId", t.techId());
+            }
+        }
+        return out;
     }
 
     static Map<String, List<String>> asStrings(Map<SystemId, List<SystemId>> adjacency) {
@@ -379,17 +402,17 @@ public final class OrchestratorReferenceDump {
         Map<FactionId, Faction> factions = new LinkedHashMap<>();
         Map<SystemId, ActiveSystem> systems = new LinkedHashMap<>();
         Map<FleetId, Fleet> fleets = new LinkedHashMap<>();
-        LaneNetwork.Builder builder = LaneNetwork.builder();
+        Lanes builder = new Lanes();
         for (Lane lane : graph.lanes()) {
             SystemId a = SystemAddress.toSystemId(lane.a());
             SystemId b = SystemAddress.toSystemId(lane.b());
             if (homeIds.contains(a) && homeIds.contains(b)) {
-                builder.addLane(a, b, lane.lengthTicks());
+                builder.add(a, b, lane.lengthTicks());
             }
         }
         for (int i = 0; i + 1 < homes.size(); i++) {
             int len = Math.max(1, hops(graph, homes.get(i), homes.get(i + 1), 8));
-            builder.addLane(homeIds.get(i), homeIds.get(i + 1), len);
+            builder.add(homeIds.get(i), homeIds.get(i + 1), len);
         }
         for (int i = 0; i < seats.size(); i++) {
             FactionId id = seats.get(i);
@@ -398,13 +421,13 @@ public final class OrchestratorReferenceDump {
             systems.put(home, promotion.promote(seed, home, id));
             SystemId nb = new SystemId("neutral-near-" + id.value());
             systems.put(nb, emptyNeutral(nb));
-            builder.addLane(home, nb, 1);
+            builder.add(home, nb, 1);
             Fleet f = fleet("fleet-" + id.value(), id, home, FleetStance.BALANCED, "scout", 1);
             fleets.put(f.id(), f);
         }
         GameState initial = state(seed, factions, systems, fleets);
         LaneNetwork lanes = builder.build();
-        return new Scenario(name, initial, lanes, adjacencyOf(initial, lanes), bots, maxTicks);
+        return new Scenario(name, initial, lanes, builder.calls, adjacencyOf(initial, lanes), bots, maxTicks);
     }
 
     /**
@@ -457,24 +480,24 @@ public final class OrchestratorReferenceDump {
                 fleets.put(colony.id(), colony);
             }
         }
-        LaneNetwork.Builder builder = LaneNetwork.builder();
+        Lanes builder = new Lanes();
         for (Lane lane : graph.lanes()) {
             SystemId a = SystemAddress.toSystemId(lane.a());
             SystemId b = SystemAddress.toSystemId(lane.b());
             if (systems.containsKey(a) && systems.containsKey(b)) {
-                builder.addLane(a, b, lane.lengthTicks());
+                builder.add(a, b, lane.lengthTicks());
             }
         }
         for (int i = 0; i + 1 < homes.size(); i++) {
             LaneNetwork partial = builder.build();
             if (!partial.adjacent(homeIds.get(i), homeIds.get(i + 1))) {
                 int len = Math.max(1, hops(graph, homes.get(i), homes.get(i + 1), 8));
-                builder.addLane(homeIds.get(i), homeIds.get(i + 1), len);
+                builder.add(homeIds.get(i), homeIds.get(i + 1), len);
             }
         }
         GameState initial = state(seed, factions, systems, fleets);
         LaneNetwork lanes = builder.build();
-        return new Scenario(name, initial, lanes, adjacencyOf(initial, lanes), bots, maxTicks);
+        return new Scenario(name, initial, lanes, builder.calls, adjacencyOf(initial, lanes), bots, maxTicks);
     }
 
     /** The AggressiveMatchTest duel: war, battle, capture, elimination, victory. */
@@ -501,8 +524,10 @@ public final class OrchestratorReferenceDump {
         fleets.put(fa.id(), fa);
         fleets.put(fv.id(), fv);
         GameState initial = state(seed, factions, systems, fleets);
-        LaneNetwork lanes = LaneNetwork.builder().addLane(aHome, vHome, 1).build();
+        Lanes builder = new Lanes();
+        builder.add(aHome, vHome, 1);
+        LaneNetwork lanes = builder.build();
         Map<FactionId, String> bots = bots("aggressor", "aggressive", "victim", "scripted");
-        return new Scenario(name, initial, lanes, adjacencyOf(initial, lanes), bots, maxTicks);
+        return new Scenario(name, initial, lanes, builder.calls, adjacencyOf(initial, lanes), bots, maxTicks);
     }
 }

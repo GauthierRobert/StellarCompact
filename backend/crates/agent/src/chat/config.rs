@@ -205,7 +205,8 @@ pub struct AgentConfig {
     /// OpenAI-compatible: the API root *including* any version prefix
     /// (`https://api.openai.com/v1`); `/chat/completions` is appended.
     pub base_url: String,
-    /// Bearer credential (OpenAI-compatible only; optional there too).
+    /// Bearer credential, sent as `Authorization: Bearer …` when set. Optional
+    /// for both protocols (a local Ollama needs none).
     pub api_key: Option<ApiKey>,
     /// Tier → model name. A blank entry falls back to the default tier's model.
     pub models: TierModels,

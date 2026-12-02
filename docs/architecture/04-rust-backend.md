@@ -22,7 +22,7 @@ numbers in config) are unchanged — only the implementation language and runtim
 | `crates/galaxy` | `stellar-galaxy` | Procedural catalog, spiral density, systems/planets, lane graph, home placement, quadtree/Hilbert tile addressing. Bit-identical to the TypeScript client generator. | **No** |
 | `crates/agent` | `stellar-agent` | Provider-neutral `ChatModel` trait (Ollama + OpenAI-compatible HTTP providers selected by config), prompt assembly, defensive response parsing, validate → single re-prompt → Hold loop. | HTTP (LLM) |
 | `crates/orchestrator` | `stellar-orchestrator` | `Sovereign` trait, scripted/aggressive bots, LLM seat, `WorldView` + fog-of-war builder, four-phase tick orchestrator (tokio tasks under shared deadlines), headless match runner, replay, promotion. | async |
-| `crates/persistence` | `stellar-persistence` | PostgreSQL (sqlx): migrations, bounded active-state repositories, transactional tick commit, append-only event/action log, resume. | Postgres |
+| `crates/persistence` | `stellar-persistence` | PostgreSQL (sqlx): migrations, hash-verified state snapshots, transactional tick commit, append-only action/event log, resume, faction config + seat ownership. | Postgres |
 | `crates/server` | `stellar-server` | The binary: axum REST API, STOMP-over-WebSocket hub, auth (JWT), tile cache, match service, config, observability, graceful shutdown. | HTTP/WS |
 
 Dependency direction: `engine`, `galaxy` ← `agent` ← `orchestrator` ← `server`;
@@ -84,7 +84,7 @@ sqlx or any I/O crate (enforced by their `Cargo.toml`; reviewed in CI).
 ## 5. Migration notes
 
 - Maven modules map 1:1 onto crates (`agent-runtime` → `agent`, `api` + `app` → `server`).
-- Flyway migrations become sqlx migrations with the same schema.
+- The normalised Flyway schema is replaced by an event-sourced store (state snapshots + append-only tick/event log); see `docs/specs/data-model.md`.
 - Spring AI `ChatClient` becomes the `ChatModel` trait; provider is still pure configuration.
 - STOMP destinations, REST paths and payload shapes are preserved so the Angular client is
   unaffected.

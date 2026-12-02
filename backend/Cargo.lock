@@ -2569,6 +2569,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "stellar-orchestrator"
+version = "1.0.0"
+dependencies = [
+ "async-trait",
+ "flate2",
+ "metrics",
+ "serde",
+ "serde_json",
+ "stellar-agent",
+ "stellar-engine",
+ "stellar-galaxy",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "stellar-persistence"
 version = "1.0.0"
 dependencies = [

@@ -1,0 +1,30 @@
+[package]
+name = "stellar-orchestrator"
+description = "Stellar Compact orchestrator: Sovereign trait and scripted bots, fog-of-war WorldView builder, four-phase async tick orchestrator, LLM seat, headless match runner, replay and promotion."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+stellar-engine = { workspace = true }
+stellar-galaxy = { workspace = true }
+stellar-agent = { workspace = true }
+serde = { workspace = true }
+# `float_roundtrip`: views and records carry f64 state that must survive JSON bit-for-bit.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+tracing = { workspace = true }
+metrics = { workspace = true }
+
+[dev-dependencies]
+stellar-engine = { workspace = true, features = ["testkit"] }
+stellar-agent = { workspace = true, features = ["testkit"] }
+tokio = { workspace = true, features = ["test-util"] }
+flate2 = { workspace = true }

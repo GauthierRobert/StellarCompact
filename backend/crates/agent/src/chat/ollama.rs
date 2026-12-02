@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::config::{AgentConfig, AgentConfigError};
+use super::config::{AgentConfig, AgentConfigError, ApiKey};
 use super::http::{CallDefaults, HttpCore, decode_error, endpoint};
 use super::{
     ChatError, ChatModel, ChatRequest, ChatResponse, FinishReason, ResponseFormat, TokenUsage,
@@ -15,6 +15,8 @@ use super::{
 pub struct OllamaChatModel {
     http: HttpCore,
     url: reqwest::Url,
+    /// Sent as a bearer token when configured (hosted or proxied Ollama).
+    api_key: Option<ApiKey>,
     model: String,
     defaults: CallDefaults,
 }
@@ -38,6 +40,7 @@ impl OllamaChatModel {
         Ok(Self {
             http,
             url: endpoint(&config.base_url, "api/chat")?,
+            api_key: config.api_key.clone().filter(|key| !key.is_empty()),
             model,
             defaults: CallDefaults::of(config),
         })
@@ -102,7 +105,7 @@ impl ChatModel for OllamaChatModel {
         let body = self.request_body(&request);
         let raw = self
             .http
-            .post_json(&self.url, None, &body, request.timeout)
+            .post_json(&self.url, self.api_key.as_ref(), &body, request.timeout)
             .await?;
         let wire: Wire = serde_json::from_slice(&raw).map_err(|e| decode_error(&e))?;
         if wire.error.is_some() {

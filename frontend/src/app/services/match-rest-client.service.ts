@@ -1,5 +1,5 @@
 import { Injectable, inject, signal } from '@angular/core';
-import { HttpClient } from '@angular/common/http';
+import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { firstValueFrom } from 'rxjs';
 
 /**
@@ -21,11 +21,13 @@ import { firstValueFrom } from 'rxjs';
 
 export interface GameSummary {
   readonly gameId: string;
-  readonly gameSeed: string;
+  /** Galaxy seed. A JSON number on the wire (a 64-bit long server-side). */
+  readonly gameSeed: number | string;
   readonly status: 'CREATED' | 'LOBBY' | 'RUNNING' | 'PAUSED' | 'CONCLUDED' | 'ARCHIVED';
   readonly tick: number;
   readonly balanceProfile: string;
-  readonly factions: readonly { factionId: string; seatId: string }[];
+  /** Seat ids in faction order, e.g. `["faction-1", "faction-2"]`. */
+  readonly factions: readonly string[];
 }
 
 export interface LeaderboardEntry {
@@ -43,8 +45,10 @@ export interface LeaderboardResponse {
 export interface EventsPageEvent {
   readonly type: string;
   readonly parties: readonly string[];
-  readonly systemId?: string;
+  /** A JSON number on the wire; absent/null for faction-scoped events. */
+  readonly systemId?: string | number | null;
   readonly tick: number;
+  readonly seq?: number;
 }
 
 export interface EventsPage {
@@ -83,17 +87,37 @@ export class MatchRestClientService {
   readonly gameSummary = signal<GameSummary | null>(null);
 
   /**
+   * Why the most recent summary/leaderboard read failed, or null when the last
+   * read succeeded. `not-found` = the match does not exist (HTTP 404);
+   * `unreachable` = network error / 5xx. The previous data is retained either
+   * way; this lets the view tell the user instead of silently going stale.
+   */
+  readonly loadError = signal<'not-found' | 'unreachable' | null>(null);
+
+  /** Bumped by reset() so a response for a match we left is discarded. */
+  private epoch = 0;
+
+  private noteFailure(err: unknown): void {
+    const status = err instanceof HttpErrorResponse ? err.status : 0;
+    this.loadError.set(status === 404 ? 'not-found' : 'unreachable');
+  }
+
+  /**
    * Fetch the game summary and update the signal.
    * Safe to call periodically; result replaces the previous value.
    */
   async fetchGameSummary(gameId: string): Promise<void> {
+    const epoch = this.epoch;
     try {
       const summary = await firstValueFrom(
-        this.http.get<GameSummary>(`/api/games/${encodeURIComponent(gameId)}`)
+        this.http.get<GameSummary>(`/api/games/${encodeURIComponent(gameId)}`),
       );
+      if (epoch !== this.epoch) return;
       this.gameSummary.set(summary);
-    } catch {
-      // Best-effort; previous value retained on error.
+      this.loadError.set(null);
+    } catch (err) {
+      // Previous value retained; the failure is surfaced through loadError.
+      if (epoch === this.epoch) this.noteFailure(err);
     }
   }
 
@@ -102,15 +126,17 @@ export class MatchRestClientService {
    * Safe to call after every tick heartbeat.
    */
   async fetchLeaderboard(gameId: string): Promise<void> {
+    const epoch = this.epoch;
     try {
       const lb = await firstValueFrom(
-        this.http.get<LeaderboardResponse>(
-          `/api/games/${encodeURIComponent(gameId)}/leaderboard`
-        )
+        this.http.get<LeaderboardResponse>(`/api/games/${encodeURIComponent(gameId)}/leaderboard`),
       );
-      this.leaderboard.set(lb);
-    } catch {
-      // Best-effort.
+      if (epoch !== this.epoch) return;
+      if (lb && Array.isArray(lb.entries)) {
+        this.leaderboard.set(lb);
+      }
+    } catch (err) {
+      if (epoch === this.epoch) this.noteFailure(err);
     }
   }
 
@@ -118,14 +144,9 @@ export class MatchRestClientService {
    * Fetch a page of public events for replay/back-fill.
    * Does NOT update a store signal; returns the page for the caller to handle.
    */
-  async fetchEvents(
-    gameId: string,
-    fromTick = 0,
-    limit = 200
-  ): Promise<EventsPage> {
+  async fetchEvents(gameId: string, fromTick = 0, limit = 200): Promise<EventsPage> {
     const url =
-      `/api/games/${encodeURIComponent(gameId)}/events` +
-      `?fromTick=${fromTick}&limit=${limit}`;
+      `/api/games/${encodeURIComponent(gameId)}/events` + `?fromTick=${fromTick}&limit=${limit}`;
     return firstValueFrom(this.http.get<EventsPage>(url));
   }
 
@@ -135,7 +156,8 @@ export class MatchRestClientService {
    * caller can show a retry UI.
    */
   async fetchGameList(): Promise<readonly GameSummary[]> {
-    return firstValueFrom(this.http.get<GameSummary[]>('/api/games'));
+    const list = await firstValueFrom(this.http.get<GameSummary[]>('/api/games'));
+    return Array.isArray(list) ? list : [];
   }
 
   /**
@@ -145,9 +167,7 @@ export class MatchRestClientService {
    * Returns the created GameSummary (status: CREATED) or throws on error.
    */
   async createGame(request: CreateGameRequest = {}): Promise<GameSummary> {
-    return firstValueFrom(
-      this.http.post<GameSummary>('/api/games', request)
-    );
+    return firstValueFrom(this.http.post<GameSummary>('/api/games', request));
   }
 
   /**
@@ -157,15 +177,14 @@ export class MatchRestClientService {
    */
   async startGame(gameId: string): Promise<GameSummary> {
     return firstValueFrom(
-      this.http.post<GameSummary>(
-        `/api/games/${encodeURIComponent(gameId)}/start`,
-        null
-      )
+      this.http.post<GameSummary>(`/api/games/${encodeURIComponent(gameId)}/start`, null),
     );
   }
 
   /** Reset signals (used in tests / when navigating away). */
   reset(): void {
+    this.epoch++;
+    this.loadError.set(null);
     this.leaderboard.set(null);
     this.gameSummary.set(null);
   }

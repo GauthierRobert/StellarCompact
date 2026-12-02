@@ -18,9 +18,14 @@ function makeEvent(overrides: Partial<PublicEvent> = {}): PublicEvent {
 }
 function makeFaction(overrides: Partial<FactionSnapshot> = {}): FactionSnapshot {
   return {
-    factionId: 'faction-1', name: 'The Borg', colour: '#4ad6a0',
+    factionId: 'faction-1',
+    name: 'The Borg',
+    colour: '#4ad6a0',
     resources: { credits: 100, minerals: 50, influence: 20 },
-    reputation: 0.5, systemCount: 4, eliminated: false, ...overrides,
+    reputation: 0.5,
+    systemCount: 4,
+    eliminated: false,
+    ...overrides,
   };
 }
 class StompStub {
@@ -32,6 +37,7 @@ class MatchRestStub {
   readonly leaderboard = signal<LeaderboardResponse | null>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   readonly gameSummary = signal<any>(null);
+  readonly loadError = signal<'not-found' | 'unreachable' | null>(null);
   fetchGameSummary = vi.fn().mockResolvedValue(undefined);
   fetchLeaderboard = vi.fn().mockResolvedValue(undefined);
   fetchEvents = vi.fn().mockResolvedValue({ events: [], nextFromTick: -1 });
@@ -45,6 +51,9 @@ class ReplayStub {
   readonly lastTick = signal<number>(0);
   readonly status = signal<string>('-');
   readonly leaderboard = signal<LeaderboardResponse | null>(null);
+  readonly error = signal<string | null>(null);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  readonly manifest = signal<any>(null);
   load = vi.fn().mockResolvedValue(true);
   seek = vi.fn().mockResolvedValue(undefined);
   stepForward = vi.fn().mockResolvedValue(undefined);
@@ -95,17 +104,22 @@ describe('SpectatorComponent', () => {
         { provide: ReplayClientService, useValue: replayStub },
       ],
     })
-    .overrideComponent(SpectatorComponent, { set: { imports: [CommonModule, GalaxyStub] } })
-    .compileComponents();
+      .overrideComponent(SpectatorComponent, { set: { imports: [CommonModule, GalaxyStub] } })
+      .compileComponents();
     fixture = TestBed.createComponent(SpectatorComponent);
     component = fixture.componentInstance;
     eventsStore = TestBed.inject(EventsStore);
     factionStore = TestBed.inject(FactionStore);
   });
 
-  afterEach(() => { TestBed.resetTestingModule(); });
+  afterEach(() => {
+    TestBed.resetTestingModule();
+  });
 
-  it('creates', () => { fixture.detectChanges(); expect(component).toBeTruthy(); });
+  it('creates', () => {
+    fixture.detectChanges();
+    expect(component).toBeTruthy();
+  });
 
   it('connects STOMP without factionId (spectator-only)', () => {
     fixture.detectChanges();
@@ -126,6 +140,7 @@ describe('SpectatorComponent', () => {
   });
 
   it('renders events newest-first', () => {
+    fixture.detectChanges(); // init clears per-match stores; data arrives afterwards
     eventsStore.appendEvents([
       makeEvent({ tick: 1, type: 'TreatySigned' }),
       makeEvent({ tick: 3, type: 'WarDeclared' }),
@@ -154,7 +169,8 @@ describe('SpectatorComponent', () => {
 
   it('renders REST leaderboard entries', () => {
     restStub.leaderboard.set({
-      gameId: 'game-42', tick: 5,
+      gameId: 'game-42',
+      tick: 5,
       entries: [
         { rank: 1, factionId: 'faction-1', score: 450 },
         { rank: 2, factionId: 'faction-2', score: 300 },
@@ -167,6 +183,7 @@ describe('SpectatorComponent', () => {
   });
 
   it('falls back to faction store standings when REST empty', () => {
+    fixture.detectChanges(); // init clears per-match stores; data arrives afterwards
     factionStore.applyTick({
       tick: 3,
       factions: [
@@ -179,6 +196,7 @@ describe('SpectatorComponent', () => {
   });
 
   it('renders victory progress bars', () => {
+    fixture.detectChanges(); // init clears per-match stores; data arrives afterwards
     factionStore.applyTick({
       tick: 2,
       factions: [
@@ -194,7 +212,8 @@ describe('SpectatorComponent', () => {
   });
 
   it('shows tick counter', () => {
-    const t: TickEvent = { tick: 7, phase: 'RESOLUTION', startedAt: '0' };
+    fixture.detectChanges(); // init clears per-match stores; data arrives afterwards
+    const t: TickEvent = { tick: 7, status: 'RUNNING', startedAt: 0 };
     eventsStore.applyTick(t);
     fixture.detectChanges();
     const el = fixture.nativeElement.querySelector('.spec-tick');
@@ -211,8 +230,12 @@ describe('SpectatorComponent', () => {
 
   it('applies RUNNING status class', () => {
     restStub.gameSummary.set({
-      gameId: 'game-42', gameSeed: '1', status: 'RUNNING',
-      tick: 1, balanceProfile: 'small-default', factions: [],
+      gameId: 'game-42',
+      gameSeed: '1',
+      status: 'RUNNING',
+      tick: 1,
+      balanceProfile: 'small-default',
+      factions: [],
     });
     fixture.detectChanges();
     expect(fixture.nativeElement.querySelector('.spec-status--running')).toBeTruthy();
@@ -220,14 +243,33 @@ describe('SpectatorComponent', () => {
 
   it('disconnects and resets on destroy', () => {
     fixture.detectChanges();
+    eventsStore.appendEvents([makeEvent()]);
     fixture.destroy();
     expect(stompStub.disconnect).toHaveBeenCalled();
     expect(restStub.reset).toHaveBeenCalled();
+    // Per-match stores do not leak into the next match / the demo route.
+    expect(eventsStore.events().length).toBe(0);
+  });
+
+  it('clears stale events left by a previous match on init', () => {
+    eventsStore.appendEvents([makeEvent({ tick: 99 })]);
+    fixture.detectChanges();
+    expect(component.spectatorEvents().length).toBe(0);
+  });
+
+  it('surfaces an unreachable server to the user', () => {
+    fixture.detectChanges();
+    restStub.loadError.set('unreachable');
+    fixture.detectChanges();
+    const notice = fixture.nativeElement.querySelector('.spec-notice');
+    expect(notice).toBeTruthy();
+    expect(notice.getAttribute('role')).toBe('alert');
   });
 
   it('spectatorEvents: newest-first, max 200', () => {
+    fixture.detectChanges(); // init clears per-match stores; data arrives afterwards
     const many: PublicEvent[] = Array.from({ length: 250 }, (_, i) =>
-      makeEvent({ tick: i, type: 'RouteEstablished', parties: ['f-' + String(i)] })
+      makeEvent({ tick: i, type: 'RouteEstablished', parties: ['f-' + String(i)] }),
     );
     eventsStore.appendEvents(many);
     fixture.detectChanges();
@@ -310,7 +352,8 @@ describe('SpectatorComponent', () => {
     queryParams['replay'] = '1';
     replayStub.active.set(true);
     replayStub.leaderboard.set({
-      gameId: 'game-42', tick: 4,
+      gameId: 'game-42',
+      tick: 4,
       entries: [
         { rank: 1, factionId: 'faction-2', score: 220 },
         { rank: 2, factionId: 'faction-1', score: 110 },

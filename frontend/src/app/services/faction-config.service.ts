@@ -1,9 +1,5 @@
 import { Injectable, InjectionToken, inject } from '@angular/core';
-import {
-  HttpClient,
-  HttpHeaders,
-  HttpErrorResponse,
-} from '@angular/common/http';
+import { HttpClient, HttpHeaders, HttpErrorResponse } from '@angular/common/http';
 import { firstValueFrom } from 'rxjs';
 
 // ---------------------------------------------------------------------------
@@ -105,13 +101,10 @@ export class FactionConfigService {
    * Attach a Sovereign config to the first free seat in the given game.
    * Returns 201 AttachFactionResponse on success.
    */
-  async attach(
-    gameId: string,
-    body: CreateFactionRequest,
-  ): Promise<AttachFactionResponse> {
+  async attach(gameId: string, body: CreateFactionRequest): Promise<AttachFactionResponse> {
     return firstValueFrom(
       this.http.post<AttachFactionResponse>(
-        `/api/games/${gameId}/factions`,
+        `/api/games/${encodePathSegment(gameId)}/factions`,
         body,
         { headers: this.headers },
       ),
@@ -125,7 +118,7 @@ export class FactionConfigService {
    */
   async getConfig(factionId: string): Promise<FactionConfigView> {
     return firstValueFrom(
-      this.http.get<FactionConfigView>(`/api/factions/${factionId}`, {
+      this.http.get<FactionConfigView>(`/api/factions/${encodePathSegment(factionId)}`, {
         headers: this.headers,
       }),
     );
@@ -142,7 +135,7 @@ export class FactionConfigService {
   ): Promise<FactionConfigView> {
     try {
       return await firstValueFrom(
-        this.http.patch<FactionConfigView>(`/api/factions/${factionId}`, body, {
+        this.http.patch<FactionConfigView>(`/api/factions/${encodePathSegment(factionId)}`, body, {
           headers: this.headers,
         }),
       );
@@ -153,4 +146,13 @@ export class FactionConfigService {
       throw err;
     }
   }
+}
+
+/**
+ * Percent-encode a value for use as ONE URL path segment (so a `/`, `?` or `#`
+ * typed into a form cannot re-route the request), keeping `:` literal — it is
+ * legal in a path segment and is the documented `gameId:seatId` handle form.
+ */
+export function encodePathSegment(value: string): string {
+  return encodeURIComponent(value).replace(/%3A/gi, ':');
 }

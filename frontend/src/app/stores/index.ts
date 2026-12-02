@@ -10,34 +10,16 @@ export {
   CAMERA_ZMAX,
   GALAXY_R_MAX_DEFAULT,
 } from './camera.store';
-export type {
-  CameraState,
-  Vec2,
-  WorldBbox,
-  ViewportSize,
-  ZoomAnchor,
-} from './camera.store';
+export type { CameraState, Vec2, WorldBbox, ViewportSize, ZoomAnchor } from './camera.store';
 
 export { FactionStore } from './faction.store';
-export type {
-  FactionSnapshot,
-  FactionResources,
-  TickFactionPayload,
-} from './faction.store';
+export type { FactionSnapshot, FactionResources, TickFactionPayload } from './faction.store';
 
-export { EventsStore } from './events.store';
-export type {
-  PublicEvent,
-  PublicEventType,
-  TickEvent,
-} from './events.store';
+export { EventsStore, eventKey, normalizePublicEvent, normalizeTickEvent } from './events.store';
+export type { PublicEvent, PublicEventType, TickEvent } from './events.store';
 
 export { OverlayStore } from './overlay.store';
-export type {
-  SystemOverlay,
-  RouteOverlay,
-  OverlayDelta,
-} from './overlay.store';
+export type { SystemOverlay, RouteOverlay, OverlayDelta } from './overlay.store';
 
 export { SelectionStore } from './selection.store';
 export type {

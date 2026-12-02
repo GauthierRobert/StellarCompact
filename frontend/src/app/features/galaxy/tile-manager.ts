@@ -2,7 +2,11 @@ import { Injectable, inject } from '@angular/core';
 import type { WorldBbox } from '../../stores';
 import {
   TileService,
+  effectiveTileLevel,
   lodTransition,
+  tileKey,
+  tileRangeForBbox,
+  tilesForBbox,
   toRenderAggregates,
   toRenderStar,
   type LodTransition,
@@ -55,13 +59,45 @@ export interface LayeredScene {
   readonly aggregates: readonly RenderAggregate[];
   /** The transition plan used (exposed for diagnostics/tests). */
   readonly transition: LodTransition;
+  /** Tiles of this view that failed to load (network/5xx); 0 when healthy. */
+  readonly failedTiles: number;
+}
+
+/**
+ * The LOD plan actually fetched for a viewport: lodTransition() with each level
+ * coarsened to fit the per-view tile budget (see effectiveTileLevel). When both
+ * levels collapse to the same effective level the fade degenerates to a single
+ * full-weight level (no double fetch, no double draw).
+ */
+export function viewTransition(bbox: WorldBbox, levelF: number, rMax: number): LodTransition {
+  const t = lodTransition(levelF);
+  const primary = effectiveTileLevel(bbox, t.primary, rMax);
+  const secondary = t.secondary === null ? null : effectiveTileLevel(bbox, t.secondary, rMax);
+  if (secondary === null || secondary === primary) {
+    return { primary, primaryWeight: 1, secondary: null, secondaryWeight: 0 };
+  }
+  return { ...t, primary, secondary };
+}
+
+/**
+ * A cheap string that changes exactly when the assembled scene would: the
+ * effective level pair, the quantised cross-fade weight, and the covering tile
+ * index range at each level. Compared per frame to decide whether to refetch —
+ * so panning across a tile edge at ANY zoom pulls the newly visible tiles.
+ */
+export function viewKey(bbox: WorldBbox, levelF: number, rMax: number): string {
+  const t = viewTransition(bbox, levelF, rMax);
+  const p = tileRangeForBbox(bbox, t.primary, rMax);
+  let key = `${p.level}:${p.x0}:${p.x1}:${p.y0}:${p.y1}`;
+  if (t.secondary !== null) {
+    const s = tileRangeForBbox(bbox, t.secondary, rMax);
+    key += `|${s.level}:${s.x0}:${s.x1}:${s.y0}:${s.y1}|${Math.round(t.secondaryWeight * 8)}`;
+  }
+  return key;
 }
 
 /** Apply a blend weight to a mapped tile's stars (immutable copy). */
-function withStarWeight(
-  stars: readonly RenderStar[],
-  weight: number,
-): RenderStar[] {
+function withStarWeight(stars: readonly RenderStar[], weight: number): RenderStar[] {
   if (weight >= 1) {
     // Avoid the alloc when fully opaque (the common no-fade path).
     return stars as RenderStar[];
@@ -69,10 +105,7 @@ function withStarWeight(
   return stars.map((s) => ({ ...s, a: weight }));
 }
 
-function withAggWeight(
-  aggs: readonly RenderAggregate[],
-  weight: number,
-): RenderAggregate[] {
+function withAggWeight(aggs: readonly RenderAggregate[], weight: number): RenderAggregate[] {
   if (weight >= 1) {
     return aggs as RenderAggregate[];
   }
@@ -137,41 +170,51 @@ export class TileManager {
     levelF: number,
     rMax: number,
   ): Promise<LayeredScene> {
-    const transition = lodTransition(levelF);
+    const transition = viewTransition(bbox, levelF, rMax);
+    const primaryAddrs = tilesForBbox(bbox, transition.primary, rMax);
+    const secondaryAddrs =
+      transition.secondary === null ? [] : tilesForBbox(bbox, transition.secondary, rMax);
 
-    const primaryPayloads = await this.tiles.fetchVisibleAtLevel(
-      seed,
-      bbox,
-      transition.primary,
-      rMax,
-    );
-    const secondaryPayloads =
-      transition.secondary === null
-        ? []
-        : await this.tiles.fetchVisibleAtLevel(
-            seed,
-            bbox,
-            transition.secondary,
-            rMax,
-          );
+    // Request cancellation: anything still loading that this view no longer
+    // covers (panned/zoomed away mid-flight) is aborted before we fan out.
+    const wanted = new Set<string>();
+    for (const a of primaryAddrs) wanted.add(tileKey(seed, a));
+    for (const a of secondaryAddrs) wanted.add(tileKey(seed, a));
+    this.tiles.cancelExcept(wanted);
+
+    // Both blended levels load in parallel (they are independent).
+    const [primary, secondary] = await Promise.all([
+      this.tiles.fetchAddresses(seed, primaryAddrs),
+      this.tiles.fetchAddresses(seed, secondaryAddrs),
+    ]);
 
     const stars: RenderStar[] = [];
     const aggregates: RenderAggregate[] = [];
+    // Element loops, not push(...spread): a spread of a large tile's star array
+    // can exceed the engine's argument limit and throw a RangeError.
+    const append = (payloads: readonly TilePayloadDto[], weight: number): void => {
+      for (const p of payloads) {
+        const m = this.ingest(seed, p);
+        const ms = withStarWeight(m.stars, weight);
+        for (const st of ms) stars.push(st);
+        const ma = withAggWeight(m.aggregates, weight);
+        for (const ag of ma) aggregates.push(ag);
+      }
+    };
+    append(primary.payloads, transition.primaryWeight);
+    append(secondary.payloads, transition.secondaryWeight);
 
-    for (const p of primaryPayloads) {
-      const m = this.ingest(seed, p);
-      stars.push(...withStarWeight(m.stars, transition.primaryWeight));
-      aggregates.push(...withAggWeight(m.aggregates, transition.primaryWeight));
-    }
-    for (const p of secondaryPayloads) {
-      const m = this.ingest(seed, p);
-      stars.push(...withStarWeight(m.stars, transition.secondaryWeight));
-      aggregates.push(
-        ...withAggWeight(m.aggregates, transition.secondaryWeight),
-      );
-    }
+    return {
+      stars,
+      aggregates,
+      transition,
+      failedTiles: primary.failed + secondary.failed,
+    };
+  }
 
-    return { stars, aggregates, transition };
+  /** Abort every tile request still in flight (the view is going away). */
+  cancelPending(): void {
+    this.tiles.cancelExcept(new Set());
   }
 
   clear(): void {

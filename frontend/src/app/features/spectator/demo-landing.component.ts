@@ -1,8 +1,8 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  OnDestroy,
   OnInit,
-  computed,
   inject,
   signal,
 } from '@angular/core';
@@ -38,87 +38,87 @@ import { MatchRestClientService } from '../../services/match-rest-client.service
           <div class="demo-landing__status demo-landing__status--error">
             {{ error() }}
           </div>
-          <div class="demo-landing__hint">
-            Retrying in {{ retryCountdown() }}s...
-          </div>
+          <div class="demo-landing__hint">Retrying in {{ retryCountdown() }}s...</div>
         } @else {
           <div class="demo-landing__status">No running match found.</div>
           <div class="demo-landing__hint">
-            Start the backend with<br>
-            <code>stellar-compact.demo.autostart=true</code><br>
+            Start the backend with<br />
+            <code>stellar-compact.demo.autostart=true</code><br />
             or create a match via the API.
           </div>
-          <div class="demo-landing__hint">
-            Retrying in {{ retryCountdown() }}s...
-          </div>
+          <div class="demo-landing__hint">Retrying in {{ retryCountdown() }}s...</div>
         }
       </div>
     </div>
   `,
-  styles: [`
-    :host {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      width: 100%;
-      height: 100%;
-      background: #000308;
-      font-family: 'Courier New', monospace;
-    }
-    .demo-landing {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      width: 100%;
-      height: 100%;
-    }
-    .demo-landing__box {
-      text-align: center;
-      padding: 40px 48px;
-      border: 1px solid rgba(80, 180, 255, 0.2);
-      border-radius: 6px;
-      background: rgba(0, 3, 10, 0.85);
-      min-width: 320px;
-    }
-    .demo-landing__title {
-      font-size: 13px;
-      letter-spacing: 4px;
-      color: rgba(80, 180, 255, 0.7);
-      text-transform: uppercase;
-      margin-bottom: 24px;
-    }
-    .demo-landing__status {
-      font-size: 11px;
-      color: #b0d8f0;
-      margin-bottom: 12px;
-    }
-    .demo-landing__status--error {
-      color: #f06060;
-    }
-    .demo-landing__hint {
-      font-size: 10px;
-      color: rgba(80, 180, 255, 0.45);
-      line-height: 1.6;
-    }
-    .demo-landing__hint code {
-      color: rgba(80, 180, 255, 0.75);
-      font-family: inherit;
-    }
-    .demo-landing__spinner {
-      width: 18px;
-      height: 18px;
-      border: 2px solid rgba(80, 180, 255, 0.2);
-      border-top-color: rgba(80, 180, 255, 0.8);
-      border-radius: 50%;
-      animation: spin 0.8s linear infinite;
-      margin: 0 auto;
-    }
-    @keyframes spin {
-      to { transform: rotate(360deg); }
-    }
-  `],
+  styles: [
+    `
+      :host {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 100%;
+        height: 100%;
+        background: #000308;
+        font-family: 'Courier New', monospace;
+      }
+      .demo-landing {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 100%;
+        height: 100%;
+      }
+      .demo-landing__box {
+        text-align: center;
+        padding: 40px 48px;
+        border: 1px solid rgba(80, 180, 255, 0.2);
+        border-radius: 6px;
+        background: rgba(0, 3, 10, 0.85);
+        min-width: 320px;
+      }
+      .demo-landing__title {
+        font-size: 13px;
+        letter-spacing: 4px;
+        color: rgba(80, 180, 255, 0.7);
+        text-transform: uppercase;
+        margin-bottom: 24px;
+      }
+      .demo-landing__status {
+        font-size: 11px;
+        color: #b0d8f0;
+        margin-bottom: 12px;
+      }
+      .demo-landing__status--error {
+        color: #f06060;
+      }
+      .demo-landing__hint {
+        font-size: 10px;
+        color: rgba(80, 180, 255, 0.45);
+        line-height: 1.6;
+      }
+      .demo-landing__hint code {
+        color: rgba(80, 180, 255, 0.75);
+        font-family: inherit;
+      }
+      .demo-landing__spinner {
+        width: 18px;
+        height: 18px;
+        border: 2px solid rgba(80, 180, 255, 0.2);
+        border-top-color: rgba(80, 180, 255, 0.8);
+        border-radius: 50%;
+        animation: spin 0.8s linear infinite;
+        margin: 0 auto;
+      }
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+    `,
+  ],
 })
-export class DemoLandingComponent implements OnInit {
+export class DemoLandingComponent implements OnInit, OnDestroy {
   private readonly router = inject(Router);
   private readonly matchRest = inject(MatchRestClientService);
 
@@ -129,7 +129,7 @@ export class DemoLandingComponent implements OnInit {
   /** Countdown seconds until the next retry. */
   readonly retryCountdown = signal<number>(3);
 
-  private _retryTimer: ReturnType<typeof setInterval> | null = null;
+  private _retryTimer: ReturnType<typeof setTimeout> | null = null;
   private _countdownTimer: ReturnType<typeof setInterval> | null = null;
 
   ngOnInit(): void {
@@ -146,14 +146,13 @@ export class DemoLandingComponent implements OnInit {
 
       // Prefer RUNNING, then PAUSED — either is watchable.
       const target =
-        games.find((g) => g.status === 'RUNNING') ??
-        games.find((g) => g.status === 'PAUSED');
+        games.find((g) => g.status === 'RUNNING') ?? games.find((g) => g.status === 'PAUSED');
 
       if (target) {
         void this.router.navigate(['/spectate', target.gameId]);
         return;
       }
-    } catch (e) {
+    } catch {
       this.searching.set(false);
       this.error.set('Could not reach the backend.');
     }
@@ -172,12 +171,12 @@ export class DemoLandingComponent implements OnInit {
     this._retryTimer = setTimeout(() => {
       this._clearTimers();
       void this._tryFindMatch();
-    }, 3000) as unknown as ReturnType<typeof setInterval>;
+    }, 3000);
   }
 
   private _clearTimers(): void {
     if (this._retryTimer !== null) {
-      clearTimeout(this._retryTimer as unknown as ReturnType<typeof setTimeout>);
+      clearTimeout(this._retryTimer);
       this._retryTimer = null;
     }
     if (this._countdownTimer !== null) {

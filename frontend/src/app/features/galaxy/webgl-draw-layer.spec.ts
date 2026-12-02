@@ -189,10 +189,7 @@ describe('WebglDrawLayer', () => {
     // origin (0,0): the recovered camera world for this view is (0,0), and the
     // first star sits at world (1,-1).
     layer.draw(scene(3, 0), view, 0);
-    const baselineStar0 = [
-      rec.lastInstanceFloats![0],
-      rec.lastInstanceFloats![1],
-    ];
+    const baselineStar0 = [rec.lastInstanceFloats![0], rec.lastInstanceFloats![1]];
     // uCamWorld is the first uniform2f issued in the star pass.
     const baselineCam = rec.uniform2fCalls[0];
 
@@ -201,10 +198,7 @@ describe('WebglDrawLayer', () => {
     const originX = 1_000_000;
     const originY = -500_000;
     layer.draw(scene(3, 0), { ...view, originX, originY }, 0);
-    const shiftedStar0 = [
-      rec.lastInstanceFloats![0],
-      rec.lastInstanceFloats![1],
-    ];
+    const shiftedStar0 = [rec.lastInstanceFloats![0], rec.lastInstanceFloats![1]];
     const shiftedCam = rec.uniform2fCalls[0];
 
     // Both the buffered star position and the camera uniform are shifted by
@@ -215,10 +209,7 @@ describe('WebglDrawLayer', () => {
     expect(shiftedCam[0]).toBeCloseTo(baselineCam[0] - originX, 1);
     expect(shiftedCam[1]).toBeCloseTo(baselineCam[1] - originY, 1);
     // The difference (what the shader actually uses) is preserved.
-    expect(shiftedStar0[0] - shiftedCam[0]).toBeCloseTo(
-      baselineStar0[0] - baselineCam[0],
-      4,
-    );
+    expect(shiftedStar0[0] - shiftedCam[0]).toBeCloseTo(baselineStar0[0] - baselineCam[0], 4);
     layer.dispose();
   });
 
@@ -241,6 +232,68 @@ describe('WebglDrawLayer', () => {
       layer.draw(scene(20, 0), view, 0);
     }).not.toThrow();
     layer.dispose();
+  });
+
+  it('does not re-upload the star buffer when the scene is unchanged', () => {
+    const { gl, rec } = fakeWebgl2();
+    const layer = new WebglDrawLayer(fakeCanvas(gl));
+    layer.resize(800, 600, 1);
+    const sc = scene(100, 0);
+    layer.draw(sc, view, 0);
+    expect(rec.lastInstanceFloats).not.toBeNull();
+
+    // Same scene arrays, later time (ambient animation frame): draw, no upload.
+    rec.lastInstanceFloats = null;
+    layer.draw(sc, view, 16);
+    layer.draw(sc, view, 32);
+    expect(rec.lastInstanceFloats).toBeNull();
+    expect(rec.instancedCalls.length).toBe(3);
+
+    // A new star array (tiles arrived) uploads again.
+    layer.draw(scene(100, 0), view, 48);
+    expect(rec.lastInstanceFloats).not.toBeNull();
+    layer.dispose();
+  });
+
+  it('survives WebGL context loss and restore', () => {
+    const { gl, rec } = fakeWebgl2();
+    const listeners = new Map<string, (e: Event) => void>();
+    const canvas = {
+      getContext: (id: string) => (id === 'webgl2' ? gl : null),
+      addEventListener: (type: string, fn: (e: Event) => void) => listeners.set(type, fn),
+      removeEventListener: (type: string) => listeners.delete(type),
+    } as unknown as HTMLCanvasElement;
+    const layer = new WebglDrawLayer(canvas);
+    const states: boolean[] = [];
+    layer.onContextStateChange = (lost) => states.push(lost);
+    layer.resize(800, 600, 1);
+    const sc = scene(10, 0);
+    layer.draw(sc, view, 0);
+    expect(rec.instancedCalls.length).toBe(1);
+
+    let prevented = false;
+    listeners.get('webglcontextlost')?.({
+      preventDefault: () => {
+        prevented = true;
+      },
+    } as unknown as Event);
+    // preventDefault is what allows the browser to restore the context.
+    expect(prevented).toBe(true);
+    expect(layer.isContextLost).toBe(true);
+    expect(() => layer.draw(sc, view, 16)).not.toThrow();
+    expect(rec.instancedCalls.length).toBe(1); // nothing drawn while lost
+
+    listeners.get('webglcontextrestored')?.({} as Event);
+    expect(layer.isContextLost).toBe(false);
+    rec.lastInstanceFloats = null;
+    layer.draw(sc, view, 32);
+    // GPU objects were rebuilt and the (unchanged) scene re-uploaded.
+    expect(rec.instancedCalls.length).toBe(2);
+    expect(rec.lastInstanceFloats).not.toBeNull();
+    expect(states).toEqual([true, false]);
+
+    layer.dispose();
+    expect(listeners.size).toBe(0);
   });
 });
 

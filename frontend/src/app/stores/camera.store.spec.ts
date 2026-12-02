@@ -184,8 +184,7 @@ describe('CameraStore', () => {
     store.setViewport({ cssWidth: 800, cssHeight: 600, dpr: 1 });
     store.zoomTo(400, 300, 999);
     for (let i = 0; i < 300; i++) store.stepFrame(0.016, null);
-    const maxScale =
-      store.fitScale() * Math.pow(CAMERA_BASE, CAMERA_ZMAX);
+    const maxScale = store.fitScale() * Math.pow(CAMERA_BASE, CAMERA_ZMAX);
     expect(store.scale()).toBeLessThanOrEqual(maxScale + 1e-6);
   });
 
@@ -193,8 +192,7 @@ describe('CameraStore', () => {
     store.setViewport({ cssWidth: 800, cssHeight: 600, dpr: 1 });
     store.zoomTo(400, 300, -999);
     for (let i = 0; i < 300; i++) store.stepFrame(0.016, null);
-    const minScale =
-      store.fitScale() * Math.pow(CAMERA_BASE, CAMERA_ZMIN);
+    const minScale = store.fitScale() * Math.pow(CAMERA_BASE, CAMERA_ZMIN);
     expect(store.scale()).toBeGreaterThanOrEqual(minScale - 1e-6);
   });
 
@@ -331,5 +329,39 @@ describe('CameraStore', () => {
     // The whole point of re-basing: the float32 magnitude the GPU receives for
     // the camera stays small even at maximum zoom + large world coordinates.
     expect(offsetPx).toBeLessThanOrEqual(20000);
+  });
+
+  // ---- on-demand rendering contract ----
+
+  it('stepFrame reports idle and does not write the signal when at rest', () => {
+    store.setViewport({ cssWidth: 800, cssHeight: 600, dpr: 1 });
+    const before = store.state();
+    expect(store.stepFrame(0.016, null)).toBe(false);
+    // Same object identity ⇒ no signal write ⇒ no effect/CD churn per frame.
+    expect(store.state()).toBe(before);
+  });
+
+  it('stepFrame reports moving while easing, then settles exactly on target', () => {
+    store.setViewport({ cssWidth: 800, cssHeight: 600, dpr: 1 });
+    store.jumpTo(1200, -800, 2);
+    expect(store.stepFrame(0.016, null)).toBe(true);
+    let frames = 1;
+    while (store.stepFrame(0.016, null) && frames < 2000) frames++;
+    expect(frames).toBeLessThan(2000); // terminates: the render loop can stop
+    const s = store.state();
+    expect(s.x).toBe(s.tx);
+    expect(s.y).toBe(s.ty);
+    expect(s.z).toBe(s.tz);
+    expect(s.tx).toBeCloseTo(1200, 6);
+    expect(store.stepFrame(0.016, null)).toBe(false);
+  });
+
+  it('momentum decays to a full stop', () => {
+    store.setViewport({ cssWidth: 800, cssHeight: 600, dpr: 1 });
+    store.applyPanDelta(40, 10, 0.016);
+    let frames = 0;
+    while (store.stepFrame(0.016, null) && frames < 5000) frames++;
+    expect(frames).toBeGreaterThan(0);
+    expect(frames).toBeLessThan(5000);
   });
 });

@@ -1,7 +1,8 @@
 /* You can add global styles to this file, and also import other style files */
 
 /* Make the router outlet + root fill the full viewport */
-html, body {
+html,
+body {
   margin: 0;
   padding: 0;
   width: 100%;
@@ -73,9 +74,9 @@ router-outlet + * {
   --sc-panel: rgba(10, 10, 10, 0.82);
   --sc-panel-solid: var(--canvas-night-soft);
   --sc-panel-2: rgba(10, 10, 10, 0.66);
-  --sc-border: rgba(255, 255, 255, 0.14);   /* hairline-on-dark, soft */
-  --sc-border-bright: rgba(255, 255, 255, 0.30);
-  --sc-accent: #ffffff;                      /* no accent colour — white is the chrome */
+  --sc-border: rgba(255, 255, 255, 0.14); /* hairline-on-dark, soft */
+  --sc-border-bright: rgba(255, 255, 255, 0.3);
+  --sc-accent: #ffffff; /* no accent colour — white is the chrome */
   --sc-accent-dim: rgba(255, 255, 255, 0.55);
   --sc-text: var(--on-primary);
   --sc-text-dim: rgba(255, 255, 255, 0.6);
@@ -174,13 +175,19 @@ router-outlet + * {
   border: 1px solid var(--sc-border-bright);
   border-radius: var(--rounded-pill);
   padding: 8px 14px;
-  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.05s ease;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease,
+    transform 0.05s ease;
 }
 .sc-btn:hover {
   background: rgba(255, 255, 255, 0.08);
   border-color: var(--on-primary);
 }
-.sc-btn:active { transform: translateY(1px); }
+.sc-btn:active {
+  transform: translateY(1px);
+}
 .sc-btn--active {
   background: var(--on-primary);
   border-color: var(--on-primary);
@@ -192,16 +199,26 @@ router-outlet + * {
   scrollbar-width: thin;
   scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
 }
-.sc-scroll::-webkit-scrollbar { width: 7px; height: 7px; }
+.sc-scroll::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
 .sc-scroll::-webkit-scrollbar-thumb {
   background: rgba(255, 255, 255, 0.2);
   border-radius: var(--rounded-full);
 }
-.sc-scroll::-webkit-scrollbar-track { background: transparent; }
+.sc-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
 
 @keyframes sc-pulse {
-  0%, 100% { opacity: 0.5; }
-  50% { opacity: 1; }
+  0%,
+  100% {
+    opacity: 0.5;
+  }
+  50% {
+    opacity: 1;
+  }
 }
 .sc-live-dot {
   width: 6px;
@@ -209,4 +226,26 @@ router-outlet + * {
   border-radius: 50%;
   background: var(--on-primary);
   animation: sc-pulse 1.6s ease-in-out infinite;
+}
+
+/* ── Accessibility baselines (apply app-wide; components may refine) ────────── */
+
+/* Keyboard focus must always be visible on the dark canvas; pointer focus stays
+   quiet. Components that draw their own ring override this. */
+:focus-visible {
+  outline: 2px solid rgba(255, 255, 255, 0.9);
+  outline-offset: 2px;
+}
+
+/* Honour the OS "reduce motion" setting: no looping/decorative animation and
+   near-instant transitions. (The galaxy canvas freezes its own shader clock.) */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
 }

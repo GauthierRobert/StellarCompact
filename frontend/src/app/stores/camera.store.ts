@@ -95,6 +95,13 @@ export const GALAXY_R_MAX_DEFAULT = 8000;
  */
 export const ORIGIN_REBASE_PX = 16384;
 
+/** Zoom-exponent distance below which the eased zoom snaps onto its target. */
+const ZOOM_SETTLE_EPS = 1e-4;
+/** Screen-pixel distance below which the eased pan snaps onto its target. */
+const PAN_SETTLE_PX = 0.02;
+/** Fling speed (CSS px / second) below which momentum is cancelled. */
+const MOMENTUM_SETTLE_PX_PER_S = 0.5;
+
 // ---------------------------------------------------------------------------
 // Store
 // ---------------------------------------------------------------------------
@@ -137,6 +144,8 @@ export class CameraStore {
 
   readonly state = this._cam.asReadonly();
   readonly viewport = this._viewport.asReadonly();
+  /** Galaxy radius in world units (the galaxy occupies [-rMax, rMax]²). */
+  readonly rMax = this._rMax.asReadonly();
 
   /**
    * Current floating-origin world anchor (E8-07). The renderer subtracts this
@@ -158,14 +167,10 @@ export class CameraStore {
   });
 
   /** Rendered scale in CSS pixels per world unit. PoC: `fit() * BASE^z`. */
-  readonly scale = computed<number>(
-    () => this.fitScale() * Math.pow(CAMERA_BASE, this._cam().z),
-  );
+  readonly scale = computed<number>(() => this.fitScale() * Math.pow(CAMERA_BASE, this._cam().z));
 
   /** Target scale used during drag (PoC scaleT). */
-  readonly scaleT = computed<number>(
-    () => this.fitScale() * Math.pow(CAMERA_BASE, this._cam().tz),
-  );
+  readonly scaleT = computed<number>(() => this.fitScale() * Math.pow(CAMERA_BASE, this._cam().tz));
 
   /** Zoom factor relative to fit (1.0 = galaxy fills screen). PoC readout: `s / fit()`. */
   readonly zoomFactor = computed<number>(() => this.scale() / this.fitScale());
@@ -282,52 +287,85 @@ export class CameraStore {
    *
    * @param dt     Frame delta time in seconds
    * @param anchor Zoom anchor; null when not actively zooming
+   * @returns true while the camera is still moving (another frame is needed);
+   *          false once it has fully settled on its target.
    */
-  stepFrame(dt: number, anchor: ZoomAnchor | null): void {
+  stepFrame(dt: number, anchor: ZoomAnchor | null): boolean {
     const fitScale = this.fitScale();
     const { cssWidth, cssHeight } = this._viewport();
-    this._cam.update((c) => {
-      let { x, y, z, tx, ty, vx, vy } = c;
-      const { tz } = c;
+    const c = this._cam();
+    let { x, y, z, tx, ty, vx, vy } = c;
+    const { tz } = c;
 
-      // 1 & 2: zoom easing + anchor correction
-      if (Math.abs(tz - z) > 1e-5) {
-        z = expEase(z, tz, 15, dt);
-        if (anchor !== null) {
-          const s = fitScale * Math.pow(CAMERA_BASE, z);
-          const newWorldX = x + (anchor.anchorScreen.x - cssWidth / 2) / s;
-          const newWorldY = y + (anchor.anchorScreen.y - cssHeight / 2) / s;
-          x += anchor.anchorWorld.x - newWorldX;
-          y += anchor.anchorWorld.y - newWorldY;
-          tx = x;
-          ty = y;
-        }
+    // 1 & 2: zoom easing + anchor correction
+    if (Math.abs(tz - z) > ZOOM_SETTLE_EPS) {
+      z = expEase(z, tz, 15, dt);
+      if (Math.abs(tz - z) <= ZOOM_SETTLE_EPS) {
+        z = tz; // snap: the asymptotic tail would otherwise never terminate
       }
-
-      // 3: momentum
-      if (Math.abs(vx) > 1e-4 || Math.abs(vy) > 1e-4) {
-        tx += vx * dt;
-        ty += vy * dt;
-        const decay = Math.exp(-4.5 * dt);
-        vx *= decay;
-        vy *= decay;
-        if (Math.hypot(vx, vy) < 0.002) {
-          vx = 0;
-          vy = 0;
-        }
+      if (anchor !== null) {
+        const s = fitScale * Math.pow(CAMERA_BASE, z);
+        const newWorldX = x + (anchor.anchorScreen.x - cssWidth / 2) / s;
+        const newWorldY = y + (anchor.anchorScreen.y - cssHeight / 2) / s;
+        x += anchor.anchorWorld.x - newWorldX;
+        y += anchor.anchorWorld.y - newWorldY;
+        tx = x;
+        ty = y;
       }
+    }
 
-      // 4: pan easing
+    // 3: momentum
+    if (Math.abs(vx) > 1e-4 || Math.abs(vy) > 1e-4) {
+      tx += vx * dt;
+      ty += vy * dt;
+      const decay = Math.exp(-4.5 * dt);
+      vx *= decay;
+      vy *= decay;
+      // Stop the fling once it is slower than a small fraction of a pixel per
+      // second at the current zoom (a world-unit threshold alone never settles
+      // when zoomed out and lingers for seconds when zoomed deep in).
+      const scaleNow = fitScale * Math.pow(CAMERA_BASE, z);
+      if (Math.hypot(vx, vy) * scaleNow < MOMENTUM_SETTLE_PX_PER_S || Math.hypot(vx, vy) < 0.002) {
+        vx = 0;
+        vy = 0;
+      }
+    } else if (vx !== 0 || vy !== 0) {
+      vx = 0;
+      vy = 0;
+    }
+
+    // 4: pan easing (snap once within a sub-pixel of the target)
+    if (x !== tx || y !== ty) {
       x = expEase(x, tx, 18, dt);
       y = expEase(y, ty, 18, dt);
+      const scaleNow = fitScale * Math.pow(CAMERA_BASE, z);
+      if (Math.hypot(tx - x, ty - y) * scaleNow < PAN_SETTLE_PX) {
+        x = tx;
+        y = ty;
+      }
+    }
 
-      return { x, y, z, tx, ty, tz, vx, vy };
-    });
+    // Idle fast-path: when nothing moved, do NOT write the signal. A settled
+    // camera then produces zero signal churn, so signal consumers (HUD badges,
+    // minimap effect, the on-demand render loop) stay quiescent between inputs.
+    const changed =
+      x !== c.x ||
+      y !== c.y ||
+      z !== c.z ||
+      tx !== c.tx ||
+      ty !== c.ty ||
+      vx !== c.vx ||
+      vy !== c.vy;
+    if (!changed) {
+      return false;
+    }
+    this._cam.set({ x, y, z, tx, ty, tz, vx, vy });
 
     // 5: floating-origin re-base (E8-07). Done AFTER the camera settles so we
     // re-base around the rendered position. Transparent: changes only the GPU
     // reference frame, never the on-screen result (see rebaseOrigin).
     this.maybeRebaseOrigin();
+    return true;
   }
 
   /**
@@ -384,11 +422,6 @@ export class CameraStore {
  * Exponential ease — identical to PoC expEase.
  * Equivalent to `target + (current - target) * exp(-rate * dt)`.
  */
-export function expEase(
-  current: number,
-  target: number,
-  rate: number,
-  dt: number,
-): number {
+export function expEase(current: number, target: number, rate: number, dt: number): number {
   return target + (current - target) * Math.exp(-rate * dt);
 }

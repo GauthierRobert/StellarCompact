@@ -33,3 +33,6 @@ hs_err_pid*
 
 # agent isolation worktrees (transient)
 .claude/worktrees/
+
+# ---- Rust (backend) ----
+/backend/target/

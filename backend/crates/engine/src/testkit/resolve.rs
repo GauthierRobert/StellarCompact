@@ -59,6 +59,7 @@ pub fn profile() -> BalanceProfile {
 #[must_use]
 pub fn combat_profile() -> BalanceProfile {
     let combat = Combat {
+        capture_min_attack_power: 0.0,
         tier_multipliers: table([
             ("scout", 0.5),
             ("corvette", 1.0),

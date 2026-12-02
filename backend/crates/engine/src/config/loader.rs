@@ -10,10 +10,10 @@ use crate::compat::{is_blank, java_trim};
 use crate::state::{Biome, BuildingType, FleetStance, TreatyType};
 
 use super::{
-    BalanceProfile, Combat, Construction, Diplomacy, Diplomatic, Domination, Economic, Espionage,
-    HomePlacement, Influence, Kardashev, Market, Movement, Population, Production, Progression,
-    Reputation, Resources, ScoreWeights, Season, Survival, Tech, Tick, Victory, VictoryKind,
-    Wonder,
+    BalanceProfile, Colonisation, Combat, Construction, Diplomacy, Diplomatic, Domination,
+    Economic, Espionage, HomePlacement, Influence, Kardashev, Market, Movement, Population,
+    Production, Progression, Reputation, Resources, Routes, ScoreWeights, Season, Shipyard,
+    Survival, Tech, Tick, Trade, Victory, VictoryKind, Wonder,
 };
 
 /// The shipped `small-default` profile (seconds-scale ticks, open-entry funnel).
@@ -123,6 +123,14 @@ struct RawProfile {
     production: Option<Production>,
     #[serde(default)]
     kardashev: Option<Kardashev>,
+    #[serde(default)]
+    shipyard: Option<Shipyard>,
+    #[serde(default)]
+    trade: Option<Trade>,
+    #[serde(default)]
+    routes: Option<Routes>,
+    #[serde(default)]
+    colonisation: Option<Colonisation>,
 }
 
 #[derive(Deserialize)]
@@ -310,6 +318,57 @@ fn check_domination(d: Domination) -> Checked {
     check(
         pct(d.system_pct),
         "victory.domination.systemPct must be in (0,1]",
+    )?;
+    check(
+        d.hold_ticks >= 0,
+        "victory.domination.holdTicks must be >= 0",
+    )
+}
+
+/// The range rules of the groups added after the Java-parity port.
+fn check_mechanics(
+    shipyard: &Shipyard,
+    trade: &Trade,
+    routes: &Routes,
+    colonisation: &Colonisation,
+) -> Checked {
+    let problems = [
+        shipyard.problem(),
+        trade.problem(),
+        routes.problem(),
+        colonisation.problem(),
+    ];
+    match problems.into_iter().flatten().next() {
+        Some(problem) => Err(BalanceError::Invalid(problem)),
+        None => Ok(()),
+    }
+}
+
+/// The range rules of the numbers added to the pre-existing groups.
+fn check_additions(
+    construction: &Construction,
+    combat: &Combat,
+    reputation: &Reputation,
+    espionage: &Espionage,
+) -> Checked {
+    let c = construction.terraform_step_cost;
+    check(
+        [c.energy, c.minerals, c.food, c.tech, c.influence]
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.0),
+        "construction.terraformStepCost must be finite amounts >= 0",
+    )?;
+    check(
+        combat.capture_min_attack_power.is_finite() && combat.capture_min_attack_power >= 0.0,
+        "combat.captureMinAttackPower must be finite and >= 0",
+    )?;
+    check(
+        reputation.break_penalty_max_ticks >= 0,
+        "diplomacy.reputation.breakPenaltyMaxTicks must be >= 0",
+    )?;
+    check(
+        espionage.sabotage_repair_ticks >= 0,
+        "espionage.sabotageRepairTicks must be >= 0",
     )
 }
 
@@ -321,6 +380,10 @@ fn check_economic(e: Economic) -> Checked {
     check(
         e.or_top_for_ticks > 0,
         "victory.economic.orTopForTicks must be > 0",
+    )?;
+    check(
+        prob(e.or_top_min_share),
+        "victory.economic.orTopMinShare must be in [0,1]",
     )
 }
 
@@ -328,6 +391,10 @@ fn check_diplomatic(d: Diplomatic) -> Checked {
     check(
         pct(d.alliance_majority_pct),
         "victory.diplomatic.allianceMajorityPct must be in (0,1]",
+    )?;
+    check(
+        d.hold_ticks >= 0,
+        "victory.diplomatic.holdTicks must be >= 0",
     )
 }
 
@@ -483,6 +550,7 @@ struct Tables<'a> {
     espionage: &'a Espionage,
     kardashev: &'a Kardashev,
     home_placement: &'a HomePlacement,
+    shipyard: &'a Shipyard,
 }
 
 fn check_tables(t: &Tables<'_>) -> Checked {
@@ -637,6 +705,14 @@ fn check_tables(t: &Tables<'_>) -> Checked {
         is_tech,
         a_tech,
     )?;
+    let a_ship = "a ship spec of combat.tierMultipliers";
+    known_keys("shipyard.costs", t.shipyard.costs.keys(), is_ship, a_ship)?;
+    known_keys(
+        "shipyard.buildTimes",
+        t.shipyard.build_times.keys(),
+        is_ship,
+        a_ship,
+    )?;
     let home_biome = &t.home_placement.home_biome;
     require(is_blank(home_biome) || is_biome(home_biome), || {
         format!("homePlacement.homeBiome names unknown biome '{home_biome}'")
@@ -718,6 +794,12 @@ impl TryFrom<RawProfile> for BalanceProfile {
         check_home_placement(&home_placement)?;
 
         let kardashev = raw.kardashev.unwrap_or_default().normalized();
+        let shipyard = raw.shipyard.unwrap_or_default();
+        let trade = raw.trade.unwrap_or_default();
+        let routes = raw.routes.unwrap_or_default();
+        let colonisation = raw.colonisation.unwrap_or_default();
+        check_additions(&construction, &combat, &diplomacy.reputation, &espionage)?;
+        check_mechanics(&shipyard, &trade, &routes, &colonisation)?;
         // Last, so the range problems above are still the first reported.
         check_tables(&Tables {
             resources: &resources,
@@ -729,6 +811,7 @@ impl TryFrom<RawProfile> for BalanceProfile {
             espionage: &espionage,
             kardashev: &kardashev,
             home_placement: &home_placement,
+            shipyard: &shipyard,
         })?;
 
         Ok(Self {
@@ -751,6 +834,10 @@ impl TryFrom<RawProfile> for BalanceProfile {
             season: raw.season.unwrap_or_default().normalized(),
             production,
             kardashev,
+            shipyard,
+            trade,
+            routes,
+            colonisation,
         })
     }
 }
@@ -862,6 +949,18 @@ impl BalanceProfile {
         check_espionage(&self.espionage)?;
         check_progression(&self.progression)?;
         check_home_placement(&self.home_placement)?;
+        check_additions(
+            &self.construction,
+            &self.combat,
+            &self.diplomacy.reputation,
+            &self.espionage,
+        )?;
+        check_mechanics(
+            &self.shipyard,
+            &self.trade,
+            &self.routes,
+            &self.colonisation,
+        )?;
         check_tables(&Tables {
             resources: &self.resources,
             population: &self.population,
@@ -872,6 +971,7 @@ impl BalanceProfile {
             espionage: &self.espionage,
             kardashev: &self.kardashev,
             home_placement: &self.home_placement,
+            shipyard: &self.shipyard,
         })
     }
 }

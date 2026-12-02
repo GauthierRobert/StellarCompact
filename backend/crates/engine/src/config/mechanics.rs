@@ -1,0 +1,399 @@
+//! Balance groups of the mechanics added after the Java-parity port:
+//! shipyards, directed trade and market orders, trade routes, colonisation.
+//!
+//! Each group is optional in a profile. An absent group takes the defaults
+//! below, so a profile written before these mechanics existed still loads and
+//! plays; the shipped profiles spell every number out.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::canonical_record;
+use crate::macros::null_as_default;
+use crate::state::ResourceBundle;
+
+fn non_negative_bundle(b: ResourceBundle) -> bool {
+    [b.energy, b.minerals, b.food, b.tech, b.influence]
+        .iter()
+        .all(|v| v.is_finite() && *v >= 0.0)
+}
+
+/// `shipyard` — what a ship costs and how long it takes to build
+/// (`BuildFleet`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Shipyard {
+    /// Cost of one hull, per ship spec. A spec without an entry costs
+    /// [`fallback_cost`](Self::fallback_cost).
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub costs: BTreeMap<String, ResourceBundle>,
+    /// Ticks to build one hull, per ship spec (`> 0`). A spec without an entry
+    /// takes [`fallback_build_ticks`](Self::fallback_build_ticks).
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub build_times: BTreeMap<String, i32>,
+    /// Cost of a spec absent from `costs`.
+    #[serde(default = "Shipyard::default_fallback_cost")]
+    pub fallback_cost: ResourceBundle,
+    /// Build time of a spec absent from `build_times` (`> 0`).
+    #[serde(default = "Shipyard::default_fallback_build_ticks")]
+    pub fallback_build_ticks: i32,
+    /// Hulls one system's shipyard works on at once (`>= 1`).
+    #[serde(default = "Shipyard::default_max_queue")]
+    pub max_queue_per_system: i32,
+}
+
+canonical_record!(Shipyard as "Shipyard" {
+    costs => "costs",
+    build_times => "buildTimes",
+    fallback_cost => "fallbackCost",
+    fallback_build_ticks => "fallbackBuildTicks",
+    max_queue_per_system => "maxQueuePerSystem",
+});
+
+impl Shipyard {
+    const fn default_fallback_cost() -> ResourceBundle {
+        ResourceBundle::new(10.0, 50.0, 0.0, 0.0, 0.0)
+    }
+
+    const fn default_fallback_build_ticks() -> i32 {
+        4
+    }
+
+    const fn default_max_queue() -> i32 {
+        3
+    }
+
+    /// The cost of one hull of `spec`.
+    #[must_use]
+    pub fn cost_of(&self, spec: &str) -> ResourceBundle {
+        self.costs.get(spec).copied().unwrap_or(self.fallback_cost)
+    }
+
+    /// The ticks one hull of `spec` takes (at least 1).
+    #[must_use]
+    pub fn build_ticks_of(&self, spec: &str) -> i32 {
+        self.build_times
+            .get(spec)
+            .copied()
+            .unwrap_or(self.fallback_build_ticks)
+            .max(1)
+    }
+
+    /// The first broken range rule, if any.
+    pub(super) fn problem(&self) -> Option<String> {
+        if let Some((spec, _)) = self.costs.iter().find(|(_, c)| !non_negative_bundle(**c)) {
+            return Some(format!("shipyard.costs.{spec} must be finite amounts >= 0"));
+        }
+        if let Some((spec, _)) = self.build_times.iter().find(|(_, t)| **t <= 0) {
+            return Some(format!("shipyard.buildTimes.{spec} must be > 0"));
+        }
+        if !non_negative_bundle(self.fallback_cost) {
+            return Some("shipyard.fallbackCost must be finite amounts >= 0".to_owned());
+        }
+        if self.fallback_build_ticks <= 0 {
+            return Some("shipyard.fallbackBuildTicks must be > 0".to_owned());
+        }
+        if self.max_queue_per_system < 1 {
+            return Some("shipyard.maxQueuePerSystem must be >= 1".to_owned());
+        }
+        None
+    }
+}
+
+impl Default for Shipyard {
+    fn default() -> Self {
+        Self {
+            costs: BTreeMap::new(),
+            build_times: BTreeMap::new(),
+            fallback_cost: Self::default_fallback_cost(),
+            fallback_build_ticks: Self::default_fallback_build_ticks(),
+            max_queue_per_system: Self::default_max_queue(),
+        }
+    }
+}
+
+/// `trade` — directed offers (`ProposeTrade`) and book orders (`PlaceOrder`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Trade {
+    /// Ticks an offer stays open when `expiresIn` is not given (`> 0`).
+    #[serde(default = "Trade::default_offer_ticks")]
+    pub offer_default_ticks: i32,
+    /// Longest an offer may stay open; a longer `expiresIn` is shortened to it.
+    #[serde(default = "Trade::default_offer_max_ticks")]
+    pub offer_max_ticks: i32,
+    /// Open offers one faction may have outstanding (`>= 1`).
+    #[serde(default = "Trade::default_max_open")]
+    pub max_open_offers_per_faction: i32,
+    /// Reputation each side gains when a directed trade completes (`>= 0`).
+    #[serde(default = "Trade::default_gain")]
+    pub reputation_gain_per_trade: f64,
+    /// Reputation the proposer loses when its accepted offer cannot be
+    /// delivered (`>= 0`).
+    #[serde(default = "Trade::default_penalty")]
+    pub reputation_penalty_failed_delivery: f64,
+    /// Ticks a book order rests when `expiresIn` is not given (`> 0`).
+    #[serde(default = "Trade::default_order_ticks")]
+    pub order_default_ticks: i32,
+    /// Live book orders one faction may have (`>= 1`).
+    #[serde(default = "Trade::default_max_open")]
+    pub max_open_orders_per_faction: i32,
+}
+
+canonical_record!(Trade as "Trade" {
+    offer_default_ticks => "offerDefaultTicks",
+    offer_max_ticks => "offerMaxTicks",
+    max_open_offers_per_faction => "maxOpenOffersPerFaction",
+    reputation_gain_per_trade => "reputationGainPerTrade",
+    reputation_penalty_failed_delivery => "reputationPenaltyFailedDelivery",
+    order_default_ticks => "orderDefaultTicks",
+    max_open_orders_per_faction => "maxOpenOrdersPerFaction",
+});
+
+impl Trade {
+    const fn default_offer_ticks() -> i32 {
+        10
+    }
+
+    const fn default_offer_max_ticks() -> i32 {
+        50
+    }
+
+    const fn default_max_open() -> i32 {
+        8
+    }
+
+    const fn default_gain() -> f64 {
+        0.5
+    }
+
+    const fn default_penalty() -> f64 {
+        2.0
+    }
+
+    const fn default_order_ticks() -> i32 {
+        20
+    }
+
+    pub(super) fn problem(&self) -> Option<String> {
+        if self.offer_default_ticks <= 0 || self.offer_max_ticks < self.offer_default_ticks {
+            return Some(
+                "trade.offerDefaultTicks must be > 0 and <= trade.offerMaxTicks".to_owned(),
+            );
+        }
+        if self.max_open_offers_per_faction < 1 || self.max_open_orders_per_faction < 1 {
+            return Some(
+                "trade.maxOpenOffersPerFaction and trade.maxOpenOrdersPerFaction must be >= 1"
+                    .to_owned(),
+            );
+        }
+        let rep_ok = |v: f64| v.is_finite() && v >= 0.0;
+        if !rep_ok(self.reputation_gain_per_trade)
+            || !rep_ok(self.reputation_penalty_failed_delivery)
+        {
+            return Some("trade reputation effects must be finite and >= 0".to_owned());
+        }
+        if self.order_default_ticks <= 0 {
+            return Some("trade.orderDefaultTicks must be > 0".to_owned());
+        }
+        None
+    }
+}
+
+impl Default for Trade {
+    fn default() -> Self {
+        Self {
+            offer_default_ticks: Self::default_offer_ticks(),
+            offer_max_ticks: Self::default_offer_max_ticks(),
+            max_open_offers_per_faction: Self::default_max_open(),
+            reputation_gain_per_trade: Self::default_gain(),
+            reputation_penalty_failed_delivery: Self::default_penalty(),
+            order_default_ticks: Self::default_order_ticks(),
+            max_open_orders_per_faction: Self::default_max_open(),
+        }
+    }
+}
+
+/// `routes` — what an established route costs and yields (`EstablishRoute`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Routes {
+    /// Resource units an active route yields per tick per unit of volume,
+    /// split evenly over the resources it hauls (`>= 0`).
+    #[serde(default = "Routes::default_yield")]
+    pub yield_per_volume: f64,
+    /// Largest volume one route may carry (`> 0`).
+    #[serde(default = "Routes::default_max_volume")]
+    pub max_volume: f64,
+    /// Routes a faction may own without any Market Hub (`>= 0`).
+    #[serde(default = "Routes::default_base_routes")]
+    pub base_routes_per_faction: i32,
+    /// Further routes per active Market Hub the faction owns (`>= 0`).
+    #[serde(default = "Routes::default_routes_per_hub")]
+    pub routes_per_market_hub: i32,
+    /// One-off cost per unit of volume, paid when the route is established.
+    #[serde(default = "Routes::default_setup_cost")]
+    pub setup_cost_per_volume: ResourceBundle,
+    /// Upkeep per unit of volume per tick while the route is not suspended.
+    #[serde(default = "Routes::default_upkeep")]
+    pub upkeep_per_volume: ResourceBundle,
+    /// Share of the owner's yield the partner at the far end of a
+    /// cross-faction route also receives (`[0, 1]`).
+    #[serde(default = "Routes::default_partner_share")]
+    pub partner_share: f64,
+}
+
+canonical_record!(Routes as "Routes" {
+    yield_per_volume => "yieldPerVolume",
+    max_volume => "maxVolume",
+    base_routes_per_faction => "baseRoutesPerFaction",
+    routes_per_market_hub => "routesPerMarketHub",
+    setup_cost_per_volume => "setupCostPerVolume",
+    upkeep_per_volume => "upkeepPerVolume",
+    partner_share => "partnerShare",
+});
+
+impl Routes {
+    const fn default_yield() -> f64 {
+        0.5
+    }
+
+    const fn default_max_volume() -> f64 {
+        10.0
+    }
+
+    const fn default_base_routes() -> i32 {
+        1
+    }
+
+    const fn default_routes_per_hub() -> i32 {
+        2
+    }
+
+    const fn default_setup_cost() -> ResourceBundle {
+        ResourceBundle::new(2.0, 6.0, 0.0, 0.0, 0.0)
+    }
+
+    const fn default_upkeep() -> ResourceBundle {
+        ResourceBundle::new(0.1, 0.0, 0.0, 0.0, 0.0)
+    }
+
+    const fn default_partner_share() -> f64 {
+        0.5
+    }
+
+    pub(super) fn problem(&self) -> Option<String> {
+        if !self.yield_per_volume.is_finite() || self.yield_per_volume < 0.0 {
+            return Some("routes.yieldPerVolume must be finite and >= 0".to_owned());
+        }
+        if !self.max_volume.is_finite() || self.max_volume <= 0.0 {
+            return Some("routes.maxVolume must be finite and > 0".to_owned());
+        }
+        if self.base_routes_per_faction < 0 || self.routes_per_market_hub < 0 {
+            return Some(
+                "routes.baseRoutesPerFaction and routes.routesPerMarketHub must be >= 0".to_owned(),
+            );
+        }
+        if !non_negative_bundle(self.setup_cost_per_volume)
+            || !non_negative_bundle(self.upkeep_per_volume)
+        {
+            return Some(
+                "routes.setupCostPerVolume and routes.upkeepPerVolume must be finite amounts >= 0"
+                    .to_owned(),
+            );
+        }
+        if !(0.0..=1.0).contains(&self.partner_share) {
+            return Some("routes.partnerShare must be in [0,1]".to_owned());
+        }
+        None
+    }
+}
+
+impl Default for Routes {
+    fn default() -> Self {
+        Self {
+            yield_per_volume: Self::default_yield(),
+            max_volume: Self::default_max_volume(),
+            base_routes_per_faction: Self::default_base_routes(),
+            routes_per_market_hub: Self::default_routes_per_hub(),
+            setup_cost_per_volume: Self::default_setup_cost(),
+            upkeep_per_volume: Self::default_upkeep(),
+            partner_share: Self::default_partner_share(),
+        }
+    }
+}
+
+/// `colonisation` — what founding a colony costs and how it starts.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Colonisation {
+    /// Paid by the coloniser when the colony is founded.
+    #[serde(default = "Colonisation::default_cost")]
+    pub cost: ResourceBundle,
+    /// Population the settled planet starts with (`>= 0`, capped at the
+    /// planet's population cap).
+    #[serde(default = "Colonisation::default_starter_population")]
+    pub starter_population: i64,
+    /// Least population a planet of an owned, fed system gains per tick until
+    /// it reaches its cap (`>= 0`; 0 restores the proportional-only growth).
+    #[serde(default = "Colonisation::default_min_growth")]
+    pub min_growth_per_tick: i64,
+}
+
+canonical_record!(Colonisation as "Colonisation" {
+    cost => "cost",
+    starter_population => "starterPopulation",
+    min_growth_per_tick => "minGrowthPerTick",
+});
+
+impl Colonisation {
+    const fn default_cost() -> ResourceBundle {
+        ResourceBundle::new(20.0, 40.0, 20.0, 0.0, 0.0)
+    }
+
+    const fn default_starter_population() -> i64 {
+        2
+    }
+
+    const fn default_min_growth() -> i64 {
+        1
+    }
+
+    pub(super) fn problem(&self) -> Option<String> {
+        if !non_negative_bundle(self.cost) {
+            return Some("colonisation.cost must be finite amounts >= 0".to_owned());
+        }
+        if self.starter_population < 0 || self.min_growth_per_tick < 0 {
+            return Some(
+                "colonisation.starterPopulation and colonisation.minGrowthPerTick must be >= 0"
+                    .to_owned(),
+            );
+        }
+        None
+    }
+}
+
+impl Colonisation {
+    /// Colonisation with every number at zero: free, no starter population,
+    /// no growth floor. The behaviour before the group existed; used by
+    /// fixtures that isolate another rule.
+    #[must_use]
+    pub const fn inert() -> Self {
+        Self {
+            cost: ResourceBundle::ZERO,
+            starter_population: 0,
+            min_growth_per_tick: 0,
+        }
+    }
+}
+
+impl Default for Colonisation {
+    fn default() -> Self {
+        Self {
+            cost: Self::default_cost(),
+            starter_population: Self::default_starter_population(),
+            min_growth_per_tick: Self::default_min_growth(),
+        }
+    }
+}

@@ -161,6 +161,10 @@ id_type!(
     MarketOrderId
 );
 id_type!(
+    /// Identifies a ship under construction at a shipyard.
+    ShipBuildId
+);
+id_type!(
     /// Identifies a tech node; the value is the node's key in the balance profile.
     TechId
 );

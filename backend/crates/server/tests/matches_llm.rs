@@ -64,7 +64,10 @@ async fn llm_match(app: &App, interval_ms: u64) -> (String, String) {
         )
         .await
         .ok(StatusCode::CREATED);
-    assert_eq!(attached["seatId"], "faction-1", "the free LLM seat is preferred");
+    assert_eq!(
+        attached["seatId"], "faction-1",
+        "the free LLM seat is preferred"
+    );
     (id, "faction-1".to_owned())
 }
 
@@ -138,11 +141,18 @@ async fn a_valid_model_answer_becomes_the_seats_actions() {
 
     let actions = submitted(&app, &id).await;
     let mine = of_seat(&actions, &seat);
-    assert!(mine.contains(&"Build".to_owned()), "the model's Build was accepted: {actions:?}");
-    assert!(!of_seat(&actions, "faction-2").is_empty(), "the scripted rival plays too");
+    assert!(
+        mine.contains(&"Build".to_owned()),
+        "the model's Build was accepted: {actions:?}"
+    );
+    assert!(
+        !of_seat(&actions, "faction-2").is_empty(),
+        "the scripted rival plays too"
+    );
     let after = own_view(&app, &id, &seat).await;
     assert!(
-        after.to_string().contains("MINE") || after["ownSystems"][0]["ownedPlanets"][0]["freeSlots"] != 5,
+        after.to_string().contains("MINE")
+            || after["ownSystems"][0]["ownedPlanets"][0]["freeSlots"] != 5,
         "the engine applied it: {after}"
     );
 
@@ -160,18 +170,25 @@ async fn a_valid_model_answer_becomes_the_seats_actions() {
         format!("/api/games/{id}/events"),
     ] {
         let body = app.get(&public).await.ok(StatusCode::OK).to_string();
-        assert!(!body.contains("Iron Duke") && !body.contains("mines before"), "{public}");
+        assert!(
+            !body.contains("Iron Duke") && !body.contains("mines before"),
+            "{public}"
+        );
     }
-    let rows = app.get(&format!("/api/games/{id}/factions")).await.ok(StatusCode::OK);
+    let rows = app
+        .get(&format!("/api/games/{id}/factions"))
+        .await
+        .ok(StatusCode::OK);
     assert_eq!(rows[0]["seatType"], "LLM");
     assert_eq!(rows[0]["configured"], true);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_model_holds_at_the_deadline_and_never_stalls_the_match() {
-    let model = Arc::new(ScriptedChatModel::with_turns(
-        std::iter::repeat_n(ScriptedTurn::Hang, 256),
-    ));
+    let model = Arc::new(ScriptedChatModel::with_turns(std::iter::repeat_n(
+        ScriptedTurn::Hang,
+        256,
+    )));
     let app = scripted_app(model.clone());
     let (id, seat) = llm_match(&app, 5).await;
     let started = Instant::now();
@@ -187,9 +204,14 @@ async fn a_slow_model_holds_at_the_deadline_and_never_stalls_the_match() {
     assert!(elapsed < Duration::from_secs(8), "{elapsed:?}");
     let actions = submitted(&app, &id).await;
     let mine = of_seat(&actions, &seat);
-    assert!(mine.iter().all(|kind| kind == "Hold"), "a late seat only Holds: {mine:?}");
     assert!(
-        of_seat(&actions, "faction-2").iter().any(|kind| kind != "Hold"),
+        mine.iter().all(|kind| kind == "Hold"),
+        "a late seat only Holds: {mine:?}"
+    );
+    assert!(
+        of_seat(&actions, "faction-2")
+            .iter()
+            .any(|kind| kind != "Hold"),
         "the scripted rival was not held back: {actions:?}"
     );
     assert!(model.call_count() >= 4, "the model was asked every tick");
@@ -213,13 +235,23 @@ async fn garbage_from_the_model_is_re_prompted_once_and_then_held() {
 
     let actions = submitted(&app, &id).await;
     let mine = of_seat(&actions, &seat);
-    assert!(mine.iter().all(|kind| kind == "Hold"), "garbage is never an action: {mine:?}");
-    assert!(of_seat(&actions, "faction-2").iter().any(|kind| kind != "Hold"));
+    assert!(
+        mine.iter().all(|kind| kind == "Hold"),
+        "garbage is never an action: {mine:?}"
+    );
+    assert!(
+        of_seat(&actions, "faction-2")
+            .iter()
+            .any(|kind| kind != "Hold")
+    );
     // One re-prompt per decision, carrying the rejection reason.
     assert!(model.call_count() >= 2);
     let first = model.prompt_text(0);
     let second = model.prompt_text(1);
-    assert!(second.len() > first.len(), "the re-prompt appends a correction notice");
+    assert!(
+        second.len() > first.len(),
+        "the re-prompt appends a correction notice"
+    );
     assert!(second.contains(PERSONA));
     // The untouched opening position: the seat built nothing.
     let view = own_view(&app, &id, &seat).await;
@@ -239,10 +271,12 @@ async fn chat(State(mock): State<MockOllama>, Json(request): Json<Value>) -> Jso
     let user = request["messages"]
         .as_array()
         .and_then(|messages| {
-            messages
-                .iter()
-                .rev()
-                .find(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|c| c.contains("<<<WORLDVIEW_JSON")))
+            messages.iter().rev().find(|m| {
+                m["role"] == "user"
+                    && m["content"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("<<<WORLDVIEW_JSON"))
+            })
         })
         .and_then(|m| m["content"].as_str())
         .unwrap_or_default()
@@ -268,7 +302,9 @@ async fn mock_ollama() -> (SocketAddr, MockOllama) {
     let router = Router::new()
         .route("/api/chat", post(chat))
         .with_state(mock.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
     let addr = listener.local_addr().expect("addr");
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
@@ -315,7 +351,9 @@ async fn an_llm_seat_plays_through_the_configured_http_provider() {
     let first = &requests[0];
     assert_eq!(first["model"], "test-large");
     assert_eq!(first["stream"], false);
-    let system = first["messages"][0]["content"].as_str().expect("system prompt");
+    let system = first["messages"][0]["content"]
+        .as_str()
+        .expect("system prompt");
     assert_eq!(first["messages"][0]["role"], "system");
     for part in [PERSONA, GOAL, CONSTRAINT] {
         assert!(system.contains(part), "the system prompt lacks {part:?}");
@@ -325,7 +363,9 @@ async fn an_llm_seat_plays_through_the_configured_http_provider() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unreachable_provider_only_makes_its_seats_hold() {
     // A port nothing listens on.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
     let dead = listener.local_addr().expect("addr");
     drop(listener);
     let app = App::memory_with(|settings| {
@@ -335,7 +375,10 @@ async fn an_unreachable_provider_only_makes_its_seats_hold() {
         settings.tick.action_timeout = Duration::from_millis(300);
     });
     let status = app.get("/api/system/llm").await.ok(StatusCode::OK);
-    assert_eq!(status["reachable"], false, "informational only — the server still serves");
+    assert_eq!(
+        status["reachable"], false,
+        "informational only — the server still serves"
+    );
 
     let (id, seat) = llm_match(&app, 10).await;
     app.post_empty("alice", &format!("/api/games/{id}/start"))
@@ -345,5 +388,9 @@ async fn an_unreachable_provider_only_makes_its_seats_hold() {
     let actions = submitted(&app, &id).await;
     let mine = of_seat(&actions, &seat);
     assert!(mine.iter().all(|kind| kind == "Hold"), "{mine:?}");
-    assert!(of_seat(&actions, "faction-2").iter().any(|kind| kind != "Hold"));
+    assert!(
+        of_seat(&actions, "faction-2")
+            .iter()
+            .any(|kind| kind != "Hold")
+    );
 }

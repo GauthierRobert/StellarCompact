@@ -20,6 +20,7 @@
 //!   literal does not — call `.normalized()` yourself.
 
 mod loader;
+mod mechanics;
 
 use std::collections::BTreeMap;
 
@@ -31,6 +32,7 @@ use crate::macros::{java_enum, null_as_default};
 
 pub use crate::state::ResourceBundle;
 pub use loader::{BalanceError, LARGE_PERSISTENT_JSON, SMALL_DEFAULT_JSON};
+pub use mechanics::{Colonisation, Routes, Shipyard, Trade};
 
 /// Clamps into `[0, 1]`; NaN is passed through (and rejected by validation).
 fn clamp_unit(v: f64) -> f64 {
@@ -83,6 +85,14 @@ pub struct BalanceProfile {
     pub production: Production,
     /// Kardashev energy-capture scale.
     pub kardashev: Kardashev,
+    /// Ship costs and build times (`BuildFleet`).
+    pub shipyard: Shipyard,
+    /// Directed offers and book orders.
+    pub trade: Trade,
+    /// Trade-route costs and yields.
+    pub routes: Routes,
+    /// Colony cost, starter population and minimum growth.
+    pub colonisation: Colonisation,
 }
 
 canonical_record!(BalanceProfile as "BalanceProfile" {
@@ -105,6 +115,10 @@ canonical_record!(BalanceProfile as "BalanceProfile" {
     season => "season",
     production => "production",
     kardashev => "kardashev",
+    shipyard => "shipyard",
+    trade => "trade",
+    routes => "routes",
+    colonisation => "colonisation",
 });
 
 /// Base yields, upkeep and deficit handling.
@@ -398,12 +412,17 @@ pub struct Construction {
     /// Biome key -> the biome one terraform step turns it into.
     #[serde(default, deserialize_with = "null_as_default")]
     pub terraform_chain: BTreeMap<String, String>,
+    /// Cost of one terraform step, paid when the `Terraform` order is given
+    /// (zero when omitted).
+    #[serde(default)]
+    pub terraform_step_cost: ResourceBundle,
 }
 
 canonical_record!(Construction as "Construction" {
     build_times => "buildTimes",
     costs => "costs",
     terraform_chain => "terraformChain",
+    terraform_step_cost => "terraformStepCost",
 });
 
 impl Construction {
@@ -418,6 +437,7 @@ impl Construction {
             build_times,
             costs,
             terraform_chain,
+            terraform_step_cost: ResourceBundle::ZERO,
         }
     }
 }
@@ -466,6 +486,11 @@ pub struct Combat {
     /// Fraction of ships the loser loses (`> 0`, else 1).
     #[serde(default)]
     pub loss_fraction_loser: f64,
+    /// Attack power an assaulting force needs to take a system it has won
+    /// (`>= 0`). Whatever the value, a force with no attack power at all
+    /// captures nothing.
+    #[serde(default)]
+    pub capture_min_attack_power: f64,
 }
 
 canonical_record!(Combat as "Combat" {
@@ -481,6 +506,7 @@ canonical_record!(Combat as "Combat" {
     terrain_defense_mod => "terrainDefenseMod",
     loss_fraction_winner => "lossFractionWinner",
     loss_fraction_loser => "lossFractionLoser",
+    capture_min_attack_power => "captureMinAttackPower",
 });
 
 impl Combat {
@@ -508,6 +534,7 @@ impl Combat {
             terrain_defense_mod: 1.0,
             loss_fraction_winner: 0.0,
             loss_fraction_loser: 1.0,
+            capture_min_attack_power: 0.0,
         }
     }
 
@@ -522,6 +549,7 @@ impl Combat {
             self.loss_fraction_loser = 1.0;
         }
         self.loss_fraction_winner = non_negative(self.loss_fraction_winner);
+        self.capture_min_attack_power = non_negative(self.capture_min_attack_power);
         self
     }
 }
@@ -616,6 +644,11 @@ pub struct Reputation {
     /// Lost when an espionage operation is detected.
     #[serde(default)]
     pub espionage_detected_penalty: f64,
+    /// Cap on the remaining duration, in ticks, that scales the `BreakTreaty`
+    /// penalty (`>= 0`; 0 = uncapped, so an open-ended treaty is priced by
+    /// its effectively infinite remainder).
+    #[serde(default)]
+    pub break_penalty_max_ticks: i32,
 }
 
 canonical_record!(Reputation as "Reputation" {
@@ -623,6 +656,7 @@ canonical_record!(Reputation as "Reputation" {
     penalty_break_treaty => "penaltyBreakTreaty",
     penalty_unprovoked_war => "penaltyUnprovokedWar",
     espionage_detected_penalty => "espionageDetectedPenalty",
+    break_penalty_max_ticks => "breakPenaltyMaxTicks",
 });
 
 impl Reputation {
@@ -639,6 +673,7 @@ impl Reputation {
             penalty_break_treaty,
             penalty_unprovoked_war,
             espionage_detected_penalty,
+            break_penalty_max_ticks: 0,
         }
     }
 }
@@ -694,8 +729,15 @@ pub struct Domination {
     /// Share of all active systems to own, in `(0, 1]`.
     #[serde(default)]
     pub system_pct: f64,
+    /// Consecutive ticks the share must be held before the win (`>= 0`;
+    /// 0 = wins on the first qualifying tick).
+    #[serde(default)]
+    pub hold_ticks: i32,
 }
-canonical_record!(Domination as "Domination" { system_pct => "systemPct" });
+canonical_record!(Domination as "Domination" {
+    system_pct => "systemPct",
+    hold_ticks => "holdTicks",
+});
 
 /// Economic: Influence target, or top of the table for a streak.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -707,10 +749,22 @@ pub struct Economic {
     /// Alternatively: ticks to stay top (`> 0`).
     #[serde(default)]
     pub or_top_for_ticks: i32,
+    /// The "top Influence for N ticks" streak only counts while the leader
+    /// holds at least this share of `influence_target` (`[0, 1]`).
+    #[serde(default = "Economic::default_or_top_min_share")]
+    pub or_top_min_share: f64,
 }
+
+impl Economic {
+    const fn default_or_top_min_share() -> f64 {
+        0.5
+    }
+}
+
 canonical_record!(Economic as "Economic" {
     influence_target => "influenceTarget",
     or_top_for_ticks => "orTopForTicks",
+    or_top_min_share => "orTopMinShare",
 });
 
 /// Diplomatic: alliance majority required.
@@ -720,8 +774,14 @@ pub struct Diplomatic {
     /// Share of factions the alliance must hold, in `(0, 1]`.
     #[serde(default)]
     pub alliance_majority_pct: f64,
+    /// Consecutive ticks the alliance majority must be held (`>= 0`).
+    #[serde(default)]
+    pub hold_ticks: i32,
 }
-canonical_record!(Diplomatic as "Diplomatic" { alliance_majority_pct => "allianceMajorityPct" });
+canonical_record!(Diplomatic as "Diplomatic" {
+    alliance_majority_pct => "allianceMajorityPct",
+    hold_ticks => "holdTicks",
+});
 
 /// Survival: the match ends at the tick limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -991,6 +1051,10 @@ pub struct Espionage {
     /// Loyalty removed by a successful incite-unrest (`>= 0`).
     #[serde(default)]
     pub unrest_loyalty_loss: f64,
+    /// Ticks after which a sabotaged (idle) building is back in service
+    /// (`>= 0`; 0 = it stays idle for good).
+    #[serde(default)]
+    pub sabotage_repair_ticks: i32,
 }
 
 canonical_record!(Espionage as "Espionage" {
@@ -1003,6 +1067,7 @@ canonical_record!(Espionage as "Espionage" {
     steal_resource_fraction => "stealResourceFraction",
     unrest_population_loss => "unrestPopulationLoss",
     unrest_loyalty_loss => "unrestLoyaltyLoss",
+    sabotage_repair_ticks => "sabotageRepairTicks",
 });
 
 impl Espionage {

@@ -5,7 +5,7 @@ mod common;
 
 use std::io::Read;
 
-use axum::{Router, body::Body, routing::get};
+use axum::{Router, body::Body};
 use common::test_settings;
 use http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::BodyExt;

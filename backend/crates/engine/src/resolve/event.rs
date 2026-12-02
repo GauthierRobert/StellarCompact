@@ -144,11 +144,50 @@ pub enum PublicEvent {
         /// Resolution tick.
         tick: i64,
     },
+    /// A hostile fleet's presence began choking a trade route.
+    RouteBlockaded {
+        /// The faction whose fleet blockades.
+        blockader: FactionId,
+        /// The route's owner.
+        victim: FactionId,
+        /// The route endpoint the blockader sits on (or next to).
+        endpoint: SystemId,
+        /// Tick it happened.
+        tick: i64,
+    },
+    /// A directed trade offer was accepted and settled. The amounts stay
+    /// private to the two parties.
+    TradeCompleted {
+        /// The faction that made the offer.
+        proposer: FactionId,
+        /// The faction that accepted it.
+        acceptor: FactionId,
+        /// Tick it happened.
+        tick: i64,
+    },
+    /// A terraform step finished: a planet in `system` moved one rung up the
+    /// habitability chain.
+    PlanetTerraformed {
+        /// The owner of the planet.
+        faction: FactionId,
+        /// The system hosting the planet.
+        system: SystemId,
+        /// Tick it happened.
+        tick: i64,
+    },
+    /// A faction started the hold timer of the match's victory condition: it
+    /// wins unless it loses the condition before the timer runs out.
+    VictoryImminent {
+        /// The faction holding the condition.
+        leader: FactionId,
+        /// Tick the hold began.
+        tick: i64,
+    },
 }
 
 impl PublicEvent {
     /// Every wire discriminator, in declaration order.
-    pub const TYPES: [&'static str; 13] = [
+    pub const TYPES: [&'static str; 17] = [
         "WarDeclared",
         "TreatySigned",
         "TreatyBroken",
@@ -162,6 +201,10 @@ impl PublicEvent {
         "ColonyFounded",
         "FirstContact",
         "TechUnlocked",
+        "RouteBlockaded",
+        "TradeCompleted",
+        "PlanetTerraformed",
+        "VictoryImminent",
     ];
 
     /// The wire discriminator (`"WarDeclared"`, ...).
@@ -181,6 +224,10 @@ impl PublicEvent {
             Self::ColonyFounded { .. } => "ColonyFounded",
             Self::FirstContact { .. } => "FirstContact",
             Self::TechUnlocked { .. } => "TechUnlocked",
+            Self::RouteBlockaded { .. } => "RouteBlockaded",
+            Self::TradeCompleted { .. } => "TradeCompleted",
+            Self::PlanetTerraformed { .. } => "PlanetTerraformed",
+            Self::VictoryImminent { .. } => "VictoryImminent",
         }
     }
 
@@ -200,9 +247,18 @@ impl PublicEvent {
             } => vec![attacker.clone(), defender.clone()],
             Self::RouteEstablished { owner, .. } => vec![owner.clone()],
             Self::RouteRaided { raider, victim, .. } => vec![raider.clone(), victim.clone()],
-            Self::FactionEliminated { faction, .. } | Self::TechUnlocked { faction, .. } => {
+            Self::FactionEliminated { faction, .. }
+            | Self::TechUnlocked { faction, .. }
+            | Self::PlanetTerraformed { faction, .. } => {
                 vec![faction.clone()]
             }
+            Self::RouteBlockaded {
+                blockader, victim, ..
+            } => vec![blockader.clone(), victim.clone()],
+            Self::TradeCompleted {
+                proposer, acceptor, ..
+            } => vec![proposer.clone(), acceptor.clone()],
+            Self::VictoryImminent { leader, .. } => vec![leader.clone()],
             Self::VictoryAchieved { winner, .. } => vec![winner.clone()],
             Self::ColonyFounded { coloniser, .. } => vec![coloniser.clone()],
             Self::FirstContact {
@@ -219,8 +275,11 @@ impl PublicEvent {
         match self {
             Self::SystemCaptured { system, .. }
             | Self::ColonyFounded { system, .. }
+            | Self::PlanetTerraformed { system, .. }
             | Self::FirstContact { system, .. } => Some(system),
-            Self::RouteEstablished { endpoint, .. } => Some(endpoint),
+            Self::RouteEstablished { endpoint, .. } | Self::RouteBlockaded { endpoint, .. } => {
+                Some(endpoint)
+            }
             Self::BattleResolved { system, .. } => system.as_ref(),
             Self::WarDeclared { .. }
             | Self::TreatySigned { .. }
@@ -229,6 +288,8 @@ impl PublicEvent {
             | Self::RouteRaided { .. }
             | Self::FactionEliminated { .. }
             | Self::VictoryAchieved { .. }
+            | Self::TradeCompleted { .. }
+            | Self::VictoryImminent { .. }
             | Self::TechUnlocked { .. } => None,
         }
     }
@@ -249,6 +310,10 @@ impl PublicEvent {
             | Self::VictoryAchieved { tick, .. }
             | Self::ColonyFounded { tick, .. }
             | Self::FirstContact { tick, .. }
+            | Self::RouteBlockaded { tick, .. }
+            | Self::TradeCompleted { tick, .. }
+            | Self::PlanetTerraformed { tick, .. }
+            | Self::VictoryImminent { tick, .. }
             | Self::TechUnlocked { tick, .. } => *tick,
         }
     }
@@ -269,6 +334,10 @@ impl PublicEvent {
             | Self::FactionEliminated { .. }
             | Self::VictoryAchieved { .. }
             | Self::ColonyFounded { .. }
+            | Self::RouteBlockaded { .. }
+            | Self::TradeCompleted { .. }
+            | Self::PlanetTerraformed { .. }
+            | Self::VictoryImminent { .. }
             | Self::FirstContact { .. } => None,
         }
     }
@@ -386,6 +455,26 @@ impl<'de> Deserialize<'de> for PublicEvent {
                 tech_id: wire.tech_id.unwrap_or_default(),
                 tick,
             },
+            "RouteBlockaded" => Self::RouteBlockaded {
+                blockader: party("blockader")?,
+                victim: party("victim")?,
+                endpoint: system(wire.system_id)?,
+                tick,
+            },
+            "TradeCompleted" => Self::TradeCompleted {
+                proposer: party("proposer")?,
+                acceptor: party("acceptor")?,
+                tick,
+            },
+            "PlanetTerraformed" => Self::PlanetTerraformed {
+                faction: party("faction")?,
+                system: system(wire.system_id)?,
+                tick,
+            },
+            "VictoryImminent" => Self::VictoryImminent {
+                leader: party("leader")?,
+                tick,
+            },
             other => {
                 return Err(D::Error::unknown_variant(other, &Self::TYPES));
             }
@@ -474,6 +563,33 @@ impl Canonical for PublicEvent {
                 .field("faction", faction)
                 .field("techId", tech_id)
                 .field("tick", tick),
+            Self::RouteBlockaded {
+                blockader,
+                victim,
+                endpoint,
+                tick,
+            } => w
+                .field("blockader", blockader)
+                .field("victim", victim)
+                .field("endpoint", endpoint)
+                .field("tick", tick),
+            Self::TradeCompleted {
+                proposer,
+                acceptor,
+                tick,
+            } => w
+                .field("proposer", proposer)
+                .field("acceptor", acceptor)
+                .field("tick", tick),
+            Self::PlanetTerraformed {
+                faction,
+                system,
+                tick,
+            } => w
+                .field("faction", faction)
+                .field("system", system)
+                .field("tick", tick),
+            Self::VictoryImminent { leader, tick } => w.field("leader", leader).field("tick", tick),
         }
         .finish();
     }

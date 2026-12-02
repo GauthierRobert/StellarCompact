@@ -208,7 +208,10 @@ impl App {
     ) -> Reply {
         let mut request = Request::builder().method(method).uri(path);
         if let Some(user) = user {
-            request = request.header(header::AUTHORIZATION, format!("Bearer {}", self.token(user)));
+            request = request.header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", self.token(user)),
+            );
         }
         let body = match body {
             Some(json) => {
@@ -238,16 +241,26 @@ impl App {
 
     /// Creates a match as `user`; returns its id.
     pub async fn create(&self, user: &str, body: &Value) -> String {
-        let created = self.post(user, "/api/games", body).await.ok(StatusCode::CREATED);
+        let created = self
+            .post(user, "/api/games", body)
+            .await
+            .ok(StatusCode::CREATED);
         created["gameId"].as_str().expect("gameId").to_owned()
     }
 
     pub async fn summary(&self, game_id: &str) -> Value {
-        self.get(&format!("/api/games/{game_id}")).await.ok(StatusCode::OK)
+        self.get(&format!("/api/games/{game_id}"))
+            .await
+            .ok(StatusCode::OK)
     }
 
     /// Polls the summary until `predicate` holds; returns it.
-    pub async fn until(&self, game_id: &str, what: &str, predicate: impl Fn(&Value) -> bool) -> Value {
+    pub async fn until(
+        &self,
+        game_id: &str,
+        what: &str,
+        predicate: impl Fn(&Value) -> bool,
+    ) -> Value {
         let deadline = tokio::time::Instant::now() + LONG_WAIT;
         loop {
             let summary = self.summary(game_id).await;
@@ -297,17 +310,25 @@ impl App {
         let mut all: Vec<Value> = Vec::new();
         loop {
             let body = self
-                .get(&format!("/api/games/{game_id}/events?fromTick={from}&limit={page}"))
+                .get(&format!(
+                    "/api/games/{game_id}/events?fromTick={from}&limit={page}"
+                ))
                 .await
                 .ok(StatusCode::OK);
             let events = body["events"].as_array().expect("events").clone();
             let next = body["nextFromTick"].as_i64().expect("nextFromTick");
-            assert!(events.len() <= page.max(1) || events.iter().all(|e| e["tick"] == events[0]["tick"]));
+            assert!(
+                events.len() <= page.max(1)
+                    || events.iter().all(|e| e["tick"] == events[0]["tick"])
+            );
             all.extend(events);
             if next < 0 {
                 return all;
             }
-            assert!(next > from || next == from && page == 0, "the cursor advances: {next} after {from}");
+            assert!(
+                next > from || next == from && page == 0,
+                "the cursor advances: {next} after {from}"
+            );
             from = next;
         }
     }

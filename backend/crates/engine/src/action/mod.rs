@@ -36,8 +36,8 @@ use crate::compat::is_blank;
 use crate::hash::{Canonical, RecordWriter};
 use crate::macros::java_enum;
 use crate::state::{
-    BuildingType, FactionId, FleetId, MarketOrderId, PhysicalResource, PlanetId, ResourceBundle,
-    RouteId, RouteKind, SystemId, TechId, TreatyId, TreatyType,
+    BuildingType, FactionId, FleetId, MarketOrderId, MarketSide, PhysicalResource, PlanetId,
+    ResourceBundle, RouteId, RouteKind, SystemId, TechId, TreatyId, TreatyType,
 };
 
 pub use category::ActionCategory;
@@ -264,6 +264,24 @@ pub enum Action {
         /// Operation to run.
         operation_type: EspionageOperation,
     },
+    /// Place an anonymous limit order on a market hub's order book.
+    PlaceOrder {
+        /// System whose market hub books the order.
+        hub: SystemId,
+        /// Buy or sell.
+        side: MarketSide,
+        /// Resource traded (not the market currency).
+        resource: PhysicalResource,
+        /// Units to trade (`> 0`).
+        #[serde(default)]
+        quantity: f64,
+        /// Limit price per unit, in the market currency (`>= 0`).
+        #[serde(default)]
+        price: f64,
+        /// Ticks until the order expires (config default when absent).
+        #[serde(default)]
+        expires_in: Option<i32>,
+    },
     /// The explicit no-op.
     Hold {},
     /// Forward-compatibility sentinel: an action whose wire `type` this engine
@@ -277,8 +295,8 @@ pub enum Action {
 }
 
 impl Action {
-    /// The wire `type` names of the 25 known variants, in declaration order.
-    pub const KNOWN_TYPES: [&'static str; 25] = [
+    /// The wire `type` names of the 26 known variants, in declaration order.
+    pub const KNOWN_TYPES: [&'static str; 26] = [
         "Explore",
         "Colonize",
         "Build",
@@ -303,6 +321,7 @@ impl Action {
         "Blockade",
         "Raid",
         "Espionage",
+        "PlaceOrder",
         "Hold",
     ];
 
@@ -355,6 +374,7 @@ impl Action {
             Self::Blockade { .. } => "Blockade",
             Self::Raid { .. } => "Raid",
             Self::Espionage { .. } => "Espionage",
+            Self::PlaceOrder { .. } => "PlaceOrder",
             Self::Hold {} => "Hold",
             Self::Unknown { type_name } => type_name,
         }
@@ -381,6 +401,12 @@ impl Action {
             }
             Self::EstablishRoute { volume, .. } if *volume < 0.0 => {
                 Err(ActionShapeError("EstablishRoute.volume must be >= 0"))
+            }
+            Self::PlaceOrder { quantity, .. } if *quantity < 0.0 => {
+                Err(ActionShapeError("PlaceOrder.quantity must be >= 0"))
+            }
+            Self::PlaceOrder { price, .. } if *price < 0.0 => {
+                Err(ActionShapeError("PlaceOrder.price must be >= 0"))
             }
             _ => Ok(()),
         }
@@ -550,6 +576,21 @@ impl Canonical for Action {
             } => RecordWriter::new(out, "Espionage")
                 .field("target", target)
                 .field("operationType", operation_type)
+                .finish(),
+            Self::PlaceOrder {
+                hub,
+                side,
+                resource,
+                quantity,
+                price,
+                expires_in,
+            } => RecordWriter::new(out, "PlaceOrder")
+                .field("hub", hub)
+                .field("side", side)
+                .field("resource", resource)
+                .field("quantity", quantity)
+                .field("price", price)
+                .field("expiresIn", expires_in)
                 .finish(),
             Self::Hold {} => RecordWriter::new(out, "Hold").finish(),
             Self::Unknown { type_name } => RecordWriter::new(out, "UnknownAction")

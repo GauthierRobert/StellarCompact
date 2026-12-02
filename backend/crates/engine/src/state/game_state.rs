@@ -4,14 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::canonical_record;
 use crate::compat::is_blank;
 use crate::macros::{null_as_default, validated_serde};
 
 use super::error::ensure;
 use super::{
     ActiveSystem, Faction, FactionId, Fleet, FleetId, GameStatus, MarketOrder, MarketOrderId,
-    Route, RouteId, StateError, SystemId, Treaty, TreatyId, WarState,
+    Route, RouteId, ShipBuild, ShipBuildId, StateError, SystemId, TradeOffer, Treaty, TreatyId,
+    VictoryHold, WarState,
 };
 
 /// The complete authoritative snapshot of a match at one tick — the single value
@@ -61,23 +61,62 @@ pub struct GameState {
     /// Active wars.
     #[serde(default, deserialize_with = "null_as_default")]
     pub wars: BTreeSet<WarState>,
+    /// Ships under construction, by order id. Empty collections of the three
+    /// fields below are omitted from the JSON form and from the canonical
+    /// hash, so earlier snapshots load and hash unchanged.
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub ship_builds: BTreeMap<ShipBuildId, ShipBuild>,
+    /// Open directed trade offers, by offer id.
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub trade_offers: BTreeMap<MarketOrderId, TradeOffer>,
+    /// Running victory hold timers, by [`VictoryHold`] key.
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub victory_holds: BTreeMap<String, VictoryHold>,
 }
 
 validated_serde!(GameState);
-canonical_record!(GameState as "GameState" {
-    game_seed => "gameSeed",
-    tick => "tick",
-    status => "status",
-    balance_profile_name => "balanceProfileName",
-    balance_profile_version => "balanceProfileVersion",
-    factions => "factions",
-    systems => "systems",
-    fleets => "fleets",
-    treaties => "treaties",
-    routes => "routes",
-    market_orders => "marketOrders",
-    wars => "wars",
-});
+
+impl crate::hash::Canonical for GameState {
+    fn write_canonical(&self, out: &mut String) {
+        let mut record = crate::hash::RecordWriter::new(out, "GameState")
+            .field("gameSeed", &self.game_seed)
+            .field("tick", &self.tick)
+            .field("status", &self.status)
+            .field("balanceProfileName", &self.balance_profile_name)
+            .field("balanceProfileVersion", &self.balance_profile_version)
+            .field("factions", &self.factions)
+            .field("systems", &self.systems)
+            .field("fleets", &self.fleets)
+            .field("treaties", &self.treaties)
+            .field("routes", &self.routes)
+            .field("marketOrders", &self.market_orders)
+            .field("wars", &self.wars);
+        // Appended only when non-empty: a state that uses none of the later
+        // mechanics hashes exactly as it did before they existed.
+        if !self.ship_builds.is_empty() {
+            record = record.field("shipBuilds", &self.ship_builds);
+        }
+        if !self.trade_offers.is_empty() {
+            record = record.field("tradeOffers", &self.trade_offers);
+        }
+        if !self.victory_holds.is_empty() {
+            record = record.field("victoryHolds", &self.victory_holds);
+        }
+        record.finish();
+    }
+}
 
 impl GameState {
     /// An empty snapshot (no factions, systems, ...) to be filled with `with_*`.
@@ -102,6 +141,9 @@ impl GameState {
             routes: BTreeMap::new(),
             market_orders: BTreeMap::new(),
             wars: BTreeSet::new(),
+            ship_builds: BTreeMap::new(),
+            trade_offers: BTreeMap::new(),
+            victory_holds: BTreeMap::new(),
         }
     }
 
@@ -124,7 +166,13 @@ impl GameState {
         self.routes.values().try_for_each(Route::validate)?;
         self.market_orders
             .values()
-            .try_for_each(MarketOrder::validate)
+            .try_for_each(MarketOrder::validate)?;
+        self.ship_builds
+            .values()
+            .try_for_each(ShipBuild::validate)?;
+        self.trade_offers
+            .values()
+            .try_for_each(TradeOffer::validate)
     }
 
     /// [`validate`](Self::validate), plus the numeric invariants the resolver
@@ -166,6 +214,26 @@ impl GameState {
         ensure(
             self.routes.values().all(|r| r.volume.is_finite()),
             "Route.volume must be finite",
+        )?;
+        ensure(
+            self.trade_offers.values().all(|o| {
+                let (g, r) = (o.give, o.receive);
+                [
+                    g.energy,
+                    g.minerals,
+                    g.food,
+                    g.tech,
+                    g.influence,
+                    r.energy,
+                    r.minerals,
+                    r.food,
+                    r.tech,
+                    r.influence,
+                ]
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.0)
+            }),
+            "TradeOffer amounts must be finite and >= 0",
         )?;
         ensure(
             self.fleets

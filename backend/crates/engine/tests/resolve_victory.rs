@@ -95,13 +95,16 @@ fn profile(k: &Knobs) -> BalanceProfile {
         elimination_enabled: k.elimination_enabled,
         domination: Domination {
             system_pct: k.domination_pct,
+            hold_ticks: 0,
         },
         economic: Economic {
             influence_target: k.influence_target,
             or_top_for_ticks: 50,
+            or_top_min_share: 0.5,
         },
         diplomatic: Diplomatic {
             alliance_majority_pct: k.diplomatic_pct,
+            hold_ticks: 0,
         },
         survival: Survival {
             tick_limit: k.survival_tick_limit,

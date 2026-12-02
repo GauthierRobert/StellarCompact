@@ -116,6 +116,13 @@ fn four_bots(seed: i64, interval_ms: u64) -> Value {
     json!({ "seed": seed, "factionCount": 4, "seats": FOUR_BOTS, "tickIntervalMs": interval_ms })
 }
 
+/// Four aggressive bots: wars and eliminations, and a match that lasts (it usually runs to the
+/// profile's hard tick limit), so there is room to interrupt it.
+fn long_match(seed: i64, interval_ms: u64) -> Value {
+    let seats = ["AGGRESSIVE"; 4];
+    json!({ "seed": seed, "factionCount": 4, "seats": seats, "tickIntervalMs": interval_ms })
+}
+
 async fn start(app: &App, user: &str, id: &str) {
     app.post_empty(user, &format!("/api/games/{id}/start"))
         .await
@@ -123,7 +130,8 @@ async fn start(app: &App, user: &str, id: &str) {
 }
 
 async fn concluded(app: &App, id: &str) -> Value {
-    app.until(id, "the conclusion", |s| s["status"] == "CONCLUDED").await
+    app.until(id, "the conclusion", |s| s["status"] == "CONCLUDED")
+        .await
 }
 
 /// `(tick, state hash)` of every committed tick.
@@ -200,7 +208,9 @@ async fn live_stream(kind: &str, state: AppState) {
     let mut spectator = StompClient::connect(&server.ws_url(&format!("gameId={id}"))).await;
     spectator.subscribe_ok("ticks", &topics::ticks(&id)).await;
     spectator.subscribe_ok("events", &topics::events(&id)).await;
-    spectator.subscribe_ok("overlay", &topics::overlay(&id)).await;
+    spectator
+        .subscribe_ok("overlay", &topics::overlay(&id))
+        .await;
     spectator.subscribe_denied("view", &view).await;
     // The spectate bbox is validated.
     for (body, accepted) in [
@@ -217,18 +227,25 @@ async fn live_stream(kind: &str, state: AppState) {
             )
             .await;
         let answer = spectator.expect_frame().await;
-        let expected = if accepted { Command::Receipt } else { Command::Error };
+        let expected = if accepted {
+            Command::Receipt
+        } else {
+            Command::Error
+        };
         assert_eq!(answer.command, expected, "{kind}: {body} → {answer:?}");
     }
 
     // The seat owner: admitted to the private view of that seat only.
     let token = |user: &str| server.token(user);
-    let mut owner = StompClient::connect(
-        &server.ws_url(&format!("gameId={id}&access_token={}", token("bob"))),
-    )
-    .await;
+    let mut owner =
+        StompClient::connect(&server.ws_url(&format!("gameId={id}&access_token={}", token("bob"))))
+            .await;
     owner.subscribe_ok("view", &view).await;
-    let other = if seat == "faction-1" { "faction-2" } else { "faction-1" };
+    let other = if seat == "faction-1" {
+        "faction-2"
+    } else {
+        "faction-1"
+    };
     owner
         .subscribe_denied("other", &topics::faction_view_subscription(other))
         .await;
@@ -263,13 +280,21 @@ async fn live_stream(kind: &str, state: AppState) {
         .until("the stream to catch up with the pause", |r| {
             r.on("/ticks")
                 .iter()
-                .any(|t| t["tick"].as_i64() >= Some(paused_at))
+                .any(|t| t["status"] == "PAUSED" && t["tick"].as_i64() >= Some(paused_at))
         })
         .await;
-    let seen = (spectator.on("/ticks").len(), spectator.on("/events").len(), owner.on("/view").len());
+    let seen = (
+        spectator.on("/ticks").len(),
+        spectator.on("/events").len(),
+        owner.on("/view").len(),
+    );
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(
-        (spectator.on("/ticks").len(), spectator.on("/events").len(), owner.on("/view").len()),
+        (
+            spectator.on("/ticks").len(),
+            spectator.on("/events").len(),
+            owner.on("/view").len()
+        ),
         seen,
         "{kind}: a paused match publishes nothing"
     );
@@ -290,19 +315,32 @@ async fn live_stream(kind: &str, state: AppState) {
         .await;
     let committed = hashes(&app, &id).await.len() as i64;
     owner
-        .until("the last owner view", |r| r.on("/view").len() as i64 >= committed)
+        .until("the last owner view", |r| {
+            r.on("/view").len() as i64 >= committed
+        })
         .await;
 
     // Ticks: a heartbeat per committed tick, in order, no gap — plus one per status change
     // (start, pause, resume) — and the last one concludes.
     let ticks = spectator.on("/ticks");
-    assert_eq!(running_ticks(&ticks), (0..committed).collect::<Vec<_>>(), "{kind}");
+    assert_eq!(
+        running_ticks(&ticks),
+        (0..committed).collect::<Vec<_>>(),
+        "{kind}"
+    );
     let statuses: Vec<&str> = ticks.iter().filter_map(|t| t["status"].as_str()).collect();
-    assert_eq!(statuses.iter().filter(|s| **s == "PAUSED").count(), 1, "{kind}");
+    assert_eq!(
+        statuses.iter().filter(|s| **s == "PAUSED").count(),
+        1,
+        "{kind}"
+    );
     assert_eq!(statuses.last(), Some(&"CONCLUDED"), "{kind}");
     assert_eq!(ticks.len() as i64, committed + 3, "{kind}: {statuses:?}");
     let all_ticks: Vec<i64> = ticks.iter().filter_map(|t| t["tick"].as_i64()).collect();
-    assert!(all_ticks.windows(2).all(|w| w[0] <= w[1]), "{kind}: never backwards");
+    assert!(
+        all_ticks.windows(2).all(|w| w[0] <= w[1]),
+        "{kind}: never backwards"
+    );
     assert_eq!(ticks[ticks.len() - 1]["tick"], committed - 1);
     assert!(ticks.iter().all(|t| t["startedAt"].is_i64()));
     assert!(ticks.iter().any(|t| t["startedAt"].as_i64() > Some(0)));
@@ -312,22 +350,34 @@ async fn live_stream(kind: &str, state: AppState) {
     let streamed: Vec<_> = spectator.on("/events").iter().map(key).collect();
     let logged: Vec<_> = event_keys(&app, &id).await.iter().map(key).collect();
     assert!(!logged.is_empty(), "{kind}");
-    assert_eq!(streamed, logged, "{kind}: the stream has no gap against the log");
+    assert_eq!(
+        streamed, logged,
+        "{kind}: the stream has no gap against the log"
+    );
     for event in spectator.on("/events") {
         let fields: Vec<&String> = event.as_object().expect("object").keys().collect();
         assert!(
-            fields.iter().all(|f| ["type", "parties", "systemId", "tick", "seq", "techId"].contains(&f.as_str())),
+            fields
+                .iter()
+                .all(|f| ["type", "parties", "systemId", "tick", "seq", "techId"]
+                    .contains(&f.as_str())),
             "{kind}: only public fields: {event}"
         );
     }
 
     // Overlay pointers: one per committed tick; together they name every changed system.
     let pointers = spectator.on("/overlay");
-    let revisions: Vec<i64> = pointers.iter().filter_map(|p| p["asOfTick"].as_i64()).collect();
+    let revisions: Vec<i64> = pointers
+        .iter()
+        .filter_map(|p| p["asOfTick"].as_i64())
+        .collect();
     assert_eq!(revisions, (1..=committed).collect::<Vec<_>>(), "{kind}");
     let mut named = std::collections::BTreeSet::new();
     for pointer in &pointers {
-        for system in pointer["changedSystems"].as_array().expect("changedSystems") {
+        for system in pointer["changedSystems"]
+            .as_array()
+            .expect("changedSystems")
+        {
             named.insert(system.as_str().expect("a system id").to_owned());
         }
     }
@@ -344,7 +394,10 @@ async fn live_stream(kind: &str, state: AppState) {
     let (before, after) = (by_id(&opening), by_id(&closing));
     for (system, record) in &after {
         if before.get(system) != Some(record) {
-            assert!(named.contains(system), "{kind}: {system} changed without a pointer");
+            assert!(
+                named.contains(system),
+                "{kind}: {system} changed without a pointer"
+            );
         }
     }
 
@@ -356,13 +409,29 @@ async fn live_stream(kind: &str, state: AppState) {
         assert!(view["ownSystems"].is_array());
     }
     let view_ticks: Vec<i64> = views.iter().filter_map(|v| v["tick"].as_i64()).collect();
-    assert!(view_ticks.windows(2).all(|w| w[0] <= w[1]), "{kind}: {view_ticks:?}");
-    assert!(owner.on("/ticks").is_empty(), "the owner did not subscribe to ticks");
-    assert_eq!(mallory.on("/ticks"), ticks, "{kind}: every spectator sees the same stream");
+    assert!(
+        view_ticks.windows(2).all(|w| w[0] <= w[1]),
+        "{kind}: {view_ticks:?}"
+    );
+    assert!(
+        owner.on("/ticks").is_empty(),
+        "the owner did not subscribe to ticks"
+    );
+    assert_eq!(
+        mallory.on("/ticks"),
+        ticks,
+        "{kind}: every spectator sees the same stream"
+    );
     for outsider in [&spectator, &mallory] {
-        assert!(outsider.on("/view").is_empty(), "{kind}: a private view leaked");
+        assert!(
+            outsider.on("/view").is_empty(),
+            "{kind}: a private view leaked"
+        );
         let text = format!("{:?}", outsider.0.lock().expect("lock"));
-        assert!(!text.contains("stockpiles") && !text.contains("ownSystems"), "{kind}");
+        assert!(
+            !text.contains("stockpiles") && !text.contains("ownSystems"),
+            "{kind}"
+        );
     }
 
     // A concluded match is final.
@@ -376,7 +445,11 @@ async fn live_stream(kind: &str, state: AppState) {
         .await
         .ok(StatusCode::OK);
     assert_eq!(frame["status"], "CONCLUDED");
-    assert_eq!(app.state.matches.running_count(), 0, "{kind}: the loop exited");
+    assert_eq!(
+        app.state.matches.running_count(),
+        0,
+        "{kind}: the loop exited"
+    );
 
     let metrics = app.get("/metrics").await;
     let metrics = String::from_utf8_lossy(&metrics.body).into_owned();
@@ -427,10 +500,16 @@ async fn stop(app: &App) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_match_resumed_from_postgres_equals_an_uninterrupted_run() {
-    let Some(schema) = TestSchema::create().await else { return };
-    let body = four_bots(9001, 3);
+    let Some(schema) = TestSchema::create().await else {
+        return;
+    };
+    let body = long_match(9001, 1);
     let (reference, reference_events) = reference_run(&body).await;
-    assert!(reference.len() > 12, "long enough to interrupt twice: {}", reference.len());
+    assert!(
+        reference.len() > 12,
+        "long enough to interrupt twice: {}",
+        reference.len()
+    );
 
     // First process: run a few ticks, then go down mid-match.
     let first = App::on_schema(&schema, fast_settings()).await;
@@ -455,7 +534,11 @@ async fn a_match_resumed_from_postgres_equals_an_uninterrupted_run() {
     assert_eq!(second.state.matches.loaded_count(), 0);
     second.state.matches.boot().await;
     assert!(second.state.matches.booted());
-    assert_eq!(second.state.matches.running_count(), 1, "the match loop was resumed");
+    assert_eq!(
+        second.state.matches.running_count(),
+        1,
+        "the match loop was resumed"
+    );
     assert_eq!(
         second.state.ownership.owner_of(&id, &seat).as_deref(),
         Some("bob"),
@@ -479,7 +562,11 @@ async fn a_match_resumed_from_postgres_equals_an_uninterrupted_run() {
     let third = App::on_schema(&schema, fast_settings()).await;
     third.state.matches.boot().await;
     if paused["status"] == "PAUSED" {
-        assert_eq!(third.state.matches.running_count(), 0, "PAUSED is not auto-resumed");
+        assert_eq!(
+            third.state.matches.running_count(),
+            0,
+            "PAUSED is not auto-resumed"
+        );
         assert_eq!(third.summary(&id).await["status"], "PAUSED");
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(third.summary(&id).await["tick"], paused["tick"]);
@@ -500,7 +587,10 @@ async fn a_match_resumed_from_postgres_equals_an_uninterrupted_run() {
         .get(&format!("/api/games/{id}/replay/{last}"))
         .await
         .ok(StatusCode::OK);
-    assert_eq!(frame["stateHash"], reference[reference.len() - 1].1.as_str());
+    assert_eq!(
+        frame["stateHash"],
+        reference[reference.len() - 1].1.as_str()
+    );
     assert_eq!(frame["status"], "CONCLUDED");
 
     // A concluded match is not resumable: a fourth boot starts nothing.
@@ -605,10 +695,19 @@ impl MatchStore for FaultyStore {
     async fn list(&self, status: Option<GameStatus>, limit: u32) -> StoreResult<Vec<GameSummary>> {
         self.inner.list(status, limit).await
     }
-    async fn list_resumable(&self, after: Option<Uuid>, limit: u32) -> StoreResult<Vec<GameSummary>> {
+    async fn list_resumable(
+        &self,
+        after: Option<Uuid>,
+        limit: u32,
+    ) -> StoreResult<Vec<GameSummary>> {
         self.inner.list_resumable(after, limit).await
     }
-    async fn update_status(&self, id: Uuid, to: GameStatus, expected_version: i64) -> StoreResult<GameSummary> {
+    async fn update_status(
+        &self,
+        id: Uuid,
+        to: GameStatus,
+        expected_version: i64,
+    ) -> StoreResult<GameSummary> {
         self.down()?;
         self.inner.update_status(id, to, expected_version).await
     }
@@ -629,8 +728,16 @@ impl MatchStore for FaultyStore {
     async fn load_replay_base(&self, id: Uuid, target_tick: i64) -> StoreResult<ReplayBase> {
         self.inner.load_replay_base(id, target_tick).await
     }
-    async fn tick_log_range(&self, id: Uuid, from_tick: i64, to_tick: i64, limit: u32) -> StoreResult<Vec<TickLogEntry>> {
-        self.inner.tick_log_range(id, from_tick, to_tick, limit).await
+    async fn tick_log_range(
+        &self,
+        id: Uuid,
+        from_tick: i64,
+        to_tick: i64,
+        limit: u32,
+    ) -> StoreResult<Vec<TickLogEntry>> {
+        self.inner
+            .tick_log_range(id, from_tick, to_tick, limit)
+            .await
     }
     async fn events_page(&self, id: Uuid, from_tick: i64, limit: u32) -> StoreResult<EventsPage> {
         self.inner.events_page(id, from_tick, limit).await
@@ -644,10 +751,20 @@ impl MatchStore for FaultyStore {
     async fn upsert_seat(&self, write: SeatWrite) -> StoreResult<FactionConfig> {
         self.inner.upsert_seat(write).await
     }
-    async fn bind_owner(&self, id: Uuid, seat_id: &str, principal: &str) -> StoreResult<FactionConfig> {
+    async fn bind_owner(
+        &self,
+        id: Uuid,
+        seat_id: &str,
+        principal: &str,
+    ) -> StoreResult<FactionConfig> {
         self.inner.bind_owner(id, seat_id, principal).await
     }
-    async fn claim_free_seat(&self, id: Uuid, principal: &str, seat_type: Option<&str>) -> StoreResult<Option<FactionConfig>> {
+    async fn claim_free_seat(
+        &self,
+        id: Uuid,
+        principal: &str,
+        seat_type: Option<&str>,
+    ) -> StoreResult<Option<FactionConfig>> {
         self.inner.claim_free_seat(id, principal, seat_type).await
     }
     async fn seats_owned_by(&self, principal: &str, limit: u32) -> StoreResult<Vec<SeatRef>> {
@@ -665,7 +782,7 @@ fn failure_settings() -> Settings {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transient_commit_failures_are_retried_and_nothing_is_published_twice() {
-    let body = four_bots(606, 3);
+    let body = long_match(606, 1);
     let (reference, reference_events) = reference_run(&body).await;
     let settings = failure_settings();
     for (kind, inner) in stores(&settings).await {
@@ -700,20 +817,35 @@ async fn transient_commit_failures_are_retried_and_nothing_is_published_twice() 
             })
             .await;
 
-        assert_eq!(hashes(&app, &id).await, reference, "{kind}: same match as without faults");
+        assert_eq!(
+            hashes(&app, &id).await,
+            reference,
+            "{kind}: same match as without faults"
+        );
         let ticks = spectator.on("/ticks");
         let committed = reference.len() as i64;
-        assert_eq!(running_ticks(&ticks), (0..committed).collect::<Vec<_>>(), "{kind}");
-        assert_eq!(ticks.len() as i64, committed + 1, "{kind}: one heartbeat per tick, none repeated");
+        assert_eq!(
+            running_ticks(&ticks),
+            (0..committed).collect::<Vec<_>>(),
+            "{kind}"
+        );
+        assert_eq!(
+            ticks.len() as i64,
+            committed + 1,
+            "{kind}: one heartbeat per tick, none repeated"
+        );
         let streamed: Vec<_> = spectator.on("/events").iter().map(key).collect();
-        assert_eq!(streamed, reference_events, "{kind}: no event lost or duplicated");
+        assert_eq!(
+            streamed, reference_events,
+            "{kind}: no event lost or duplicated"
+        );
         server.shutdown().await.expect("clean shutdown");
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tick_that_cannot_be_committed_is_never_published_and_the_match_pauses() {
-    let body = four_bots(707, 3);
+    let body = long_match(707, 1);
     let (reference, reference_events) = reference_run(&body).await;
     let settings = failure_settings();
     // `Permanent` fails at once; a transient fault that outlives the retry budget ends the same way.
@@ -726,17 +858,30 @@ async fn a_tick_that_cannot_be_committed_is_never_published_and_the_match_pauses
             let mut spectator = StompClient::connect(&server.ws_url(&format!("gameId={id}"))).await;
             spectator.subscribe_ok("ticks", &topics::ticks(&id)).await;
             spectator.subscribe_ok("events", &topics::events(&id)).await;
-            spectator.subscribe_ok("overlay", &topics::overlay(&id)).await;
+            spectator
+                .subscribe_ok("overlay", &topics::overlay(&id))
+                .await;
             let (spectator, _task) = Recorder::spawn(spectator);
 
             // Ticks 0..=3 commit; tick 4 never does.
             const FAILING: i64 = 4;
             store.arm(FAILING, vec![fault; 64]);
             start(&app, "alice", &id).await;
-            let halted = app.until(&id, "the failed match to pause", |s| s["status"] == "PAUSED").await;
-            assert_eq!(halted["tick"], FAILING, "{kind}/{fault:?}: four ticks resolved");
+            let halted = app
+                .until(&id, "the failed match to pause", |s| {
+                    s["status"] == "PAUSED"
+                })
+                .await;
+            assert_eq!(
+                halted["tick"], FAILING,
+                "{kind}/{fault:?}: four ticks resolved"
+            );
             let expected_attempts = if fault == Fault::Permanent { 1 } else { 4 };
-            assert_eq!(store.injected.load(Ordering::SeqCst), expected_attempts, "{kind}/{fault:?}");
+            assert_eq!(
+                store.injected.load(Ordering::SeqCst),
+                expected_attempts,
+                "{kind}/{fault:?}"
+            );
             server
                 .eventually("the loop to exit", |s| s.matches.running_count() == 0)
                 .await;
@@ -752,17 +897,39 @@ async fn a_tick_that_cannot_be_committed_is_never_published_and_the_match_pauses
                 .await;
             tokio::time::sleep(Duration::from_millis(50)).await;
             let ticks = spectator.on("/ticks");
-            assert_eq!(running_ticks(&ticks), (0..=FAILING).collect::<Vec<_>>(), "{kind}/{fault:?}");
-            assert_eq!(ticks.len() as i64, FAILING + 2, "{kind}/{fault:?}: {ticks:?}");
+            assert_eq!(
+                running_ticks(&ticks),
+                (0..=FAILING).collect::<Vec<_>>(),
+                "{kind}/{fault:?}"
+            );
+            assert_eq!(
+                ticks.len() as i64,
+                FAILING + 2,
+                "{kind}/{fault:?}: {ticks:?}"
+            );
             assert_eq!(ticks.last().expect("a heartbeat")["tick"], FAILING);
-            let prefix: Vec<_> = reference_events.iter().filter(|e| e.0 < FAILING).cloned().collect();
+            let prefix: Vec<_> = reference_events
+                .iter()
+                .filter(|e| e.0 < FAILING)
+                .cloned()
+                .collect();
             let streamed: Vec<_> = spectator.on("/events").iter().map(key).collect();
-            assert_eq!(streamed, prefix, "{kind}/{fault:?}: no event of the failed tick");
+            assert_eq!(
+                streamed, prefix,
+                "{kind}/{fault:?}: no event of the failed tick"
+            );
             let logged: Vec<_> = event_keys(&app, &id).await.iter().map(key).collect();
             assert_eq!(logged, prefix);
-            assert!(spectator.on("/overlay").iter().all(|p| p["asOfTick"].as_i64() <= Some(FAILING)));
+            assert!(
+                spectator
+                    .on("/overlay")
+                    .iter()
+                    .all(|p| p["asOfTick"].as_i64() <= Some(FAILING))
+            );
             let overlay = app
-                .get(&format!("/api/galaxy/{id}/overlay?bbox=-1e12,-1e12,1e12,1e12"))
+                .get(&format!(
+                    "/api/galaxy/{id}/overlay?bbox=-1e12,-1e12,1e12,1e12"
+                ))
                 .await
                 .ok(StatusCode::OK);
             assert_eq!(overlay["asOfTick"], FAILING);
@@ -773,7 +940,8 @@ async fn a_tick_that_cannot_be_committed_is_never_published_and_the_match_pauses
             app.post_empty("alice", &format!("/api/games/{id}/resume"))
                 .await
                 .ok(StatusCode::OK);
-            app.until(&id, "the second pause", |s| s["status"] == "PAUSED").await;
+            app.until(&id, "the second pause", |s| s["status"] == "PAUSED")
+                .await;
             assert_eq!(hashes(&app, &id).await.len() as i64, FAILING);
 
             // Repaired: the match reloads from the store and finishes exactly like the reference.
@@ -792,7 +960,10 @@ async fn a_tick_that_cannot_be_committed_is_never_published_and_the_match_pauses
                 })
                 .await;
             let streamed: Vec<_> = spectator.on("/events").iter().map(key).collect();
-            assert_eq!(streamed, reference_events, "{kind}/{fault:?}: the stream has no gap or repeat");
+            assert_eq!(
+                streamed, reference_events,
+                "{kind}/{fault:?}: the stream has no gap or repeat"
+            );
             server.shutdown().await.expect("clean shutdown");
         }
     }
@@ -800,7 +971,7 @@ async fn a_tick_that_cannot_be_committed_is_never_published_and_the_match_pauses
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_match_left_running_by_a_full_outage_is_paused_once_the_store_is_back() {
-    let body = four_bots(808, 3);
+    let body = long_match(808, 1);
     let (reference, _) = reference_run(&body).await;
     let settings = failure_settings();
     let store = FaultyStore::new(memory_store(&settings));
@@ -828,7 +999,11 @@ async fn a_match_left_running_by_a_full_outage_is_paused_once_the_store_is_back(
     let summary = app.summary(&id).await;
     assert_eq!(summary["status"], "PAUSED");
     assert_eq!(summary["tick"], 4);
-    let head = store.inner.get(Uuid::parse_str(&id).expect("uuid")).await.expect("head");
+    let head = store
+        .inner
+        .get(Uuid::parse_str(&id).expect("uuid"))
+        .await
+        .expect("head");
     assert_eq!(head.status, GameStatus::Paused);
     app.post_empty("alice", &format!("/api/games/{id}/resume"))
         .await
@@ -845,12 +1020,16 @@ async fn a_match_left_running_by_a_full_outage_is_paused_once_the_store_is_back(
 async fn creation_is_rate_limited_per_principal() {
     let app = App::memory_with(|s| s.matches.create_per_minute = 3);
     for _ in 0..3 {
-        app.post("alice", "/api/games", &json!({})).await.ok(StatusCode::CREATED);
+        app.post("alice", "/api/games", &json!({}))
+            .await
+            .ok(StatusCode::CREATED);
     }
     let refused = app.post("alice", "/api/games", &json!({})).await;
     refused.problem(StatusCode::TOO_MANY_REQUESTS);
     // Another principal has its own bucket.
-    app.post("bob", "/api/games", &json!({})).await.ok(StatusCode::CREATED);
+    app.post("bob", "/api/games", &json!({}))
+        .await
+        .ok(StatusCode::CREATED);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -866,7 +1045,11 @@ async fn the_running_match_cap_is_enforced() {
     app.post_empty("alice", &format!("/api/games/{}/start", ids[2]))
         .await
         .problem(StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(app.summary(&ids[2]).await["status"], "CREATED", "a refused start changes nothing");
+    assert_eq!(
+        app.summary(&ids[2]).await["status"],
+        "CREATED",
+        "a refused start changes nothing"
+    );
     // Pausing one frees a slot.
     app.post_empty("alice", &format!("/api/games/{}/pause", ids[0]))
         .await
@@ -891,7 +1074,9 @@ async fn the_memory_store_is_bounded() {
         .await
         .problem(StatusCode::TOO_MANY_REQUESTS);
     for id in &ids {
-        app.get(&format!("/api/games/{id}")).await.ok(StatusCode::OK);
+        app.get(&format!("/api/games/{id}"))
+            .await
+            .ok(StatusCode::OK);
     }
     // A finished match makes room: the oldest finished one is dropped.
     app.post_empty("alice", &format!("/api/games/{}/start", ids[1]))
@@ -901,9 +1086,14 @@ async fn the_memory_store_is_bounded() {
     let fourth = app.create("alice", &json!({})).await;
     let dropped = Uuid::parse_str(&ids[1]).expect("uuid");
     let gone = app.state.matches.store().get(dropped).await;
-    assert!(gone.is_err_and(|e| e.is_not_found()), "the finished match left the store");
+    assert!(
+        gone.is_err_and(|e| e.is_not_found()),
+        "the finished match left the store"
+    );
     for id in [&ids[0], &ids[2], &fourth] {
-        app.get(&format!("/api/games/{id}")).await.ok(StatusCode::OK);
+        app.get(&format!("/api/games/{id}"))
+            .await
+            .ok(StatusCode::OK);
     }
 }
 
@@ -911,7 +1101,12 @@ async fn the_memory_store_is_bounded() {
 async fn anonymous_writes_are_possible_only_when_configured() {
     let app = App::memory_with(|s| s.auth.require_login_for_writes = false);
     let created = app
-        .call(Method::POST, "/api/games", None, Some(&json!({ "tickIntervalMs": 20 })))
+        .call(
+            Method::POST,
+            "/api/games",
+            None,
+            Some(&json!({ "tickIntervalMs": 20 })),
+        )
         .await
         .ok(StatusCode::CREATED);
     let id = created["gameId"].as_str().expect("id");
@@ -923,17 +1118,27 @@ async fn anonymous_writes_are_possible_only_when_configured() {
         .await
         .ok(StatusCode::OK);
     // …but a seat still needs an identity, and a private view its owner.
-    app.call(Method::POST, &format!("/api/games/{id}/factions"), None, Some(&json!({})))
-        .await
-        .problem(StatusCode::UNAUTHORIZED);
+    app.call(
+        Method::POST,
+        &format!("/api/games/{id}/factions"),
+        None,
+        Some(&json!({})),
+    )
+    .await
+    .problem(StatusCode::UNAUTHORIZED);
     app.get(&format!("/api/games/{id}/state?requester=faction-1"))
         .await
         .problem(StatusCode::UNAUTHORIZED);
     // A match created by a principal stays theirs.
     let owned = app.create("alice", &json!({})).await;
-    app.call(Method::POST, &format!("/api/games/{owned}/start"), None, None)
-        .await
-        .problem(StatusCode::UNAUTHORIZED);
+    app.call(
+        Method::POST,
+        &format!("/api/games/{owned}/start"),
+        None,
+        None,
+    )
+    .await
+    .problem(StatusCode::UNAUTHORIZED);
     app.post_empty("mallory", &format!("/api/games/{owned}/start"))
         .await
         .problem(StatusCode::FORBIDDEN);
@@ -964,7 +1169,9 @@ async fn the_demo_match_is_started_once() {
     stop(&app).await;
 
     // With a database: a restart reuses the stored demo match instead of adding one.
-    let Some(schema) = TestSchema::create().await else { return };
+    let Some(schema) = TestSchema::create().await else {
+        return;
+    };
     let mut settings = fast_settings();
     demo(&mut settings);
     let first = App::on_schema(&schema, settings.clone()).await;
@@ -978,7 +1185,11 @@ async fn the_demo_match_is_started_once() {
         let next = App::on_schema(&schema, settings.clone()).await;
         next.state.matches.boot().await;
         let games = next.get("/api/games").await.ok(StatusCode::OK);
-        assert_eq!(games.as_array().map(Vec::len), Some(1), "still one demo match");
+        assert_eq!(
+            games.as_array().map(Vec::len),
+            Some(1),
+            "still one demo match"
+        );
         assert_eq!(games[0]["gameId"], id.as_str());
         assert_eq!(next.state.matches.running_count(), 1, "and it was resumed");
         stop(&next).await;
@@ -987,7 +1198,9 @@ async fn the_demo_match_is_started_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_matches_are_evicted_and_reloaded_on_demand() {
-    let Some(schema) = TestSchema::create().await else { return };
+    let Some(schema) = TestSchema::create().await else {
+        return;
+    };
     let mut settings = fast_settings();
     settings.matches.idle_evict_after = Duration::from_millis(60);
     let server = TestServer::start_state(
@@ -1008,33 +1221,53 @@ async fn idle_matches_are_evicted_and_reloaded_on_demand() {
     start(&app, "alice", &id).await;
     let paused = app.settle("alice", &id, 5).await;
     let before = (
-        app.get(&format!("/api/games/{id}/leaderboard")).await.ok(StatusCode::OK),
-        app.get(&format!("/api/galaxy/{id}/overlay?bbox=-1e12,-1e12,1e12,1e12")).await.ok(StatusCode::OK),
+        app.get(&format!("/api/games/{id}/leaderboard"))
+            .await
+            .ok(StatusCode::OK),
+        app.get(&format!(
+            "/api/galaxy/{id}/overlay?bbox=-1e12,-1e12,1e12,1e12"
+        ))
+        .await
+        .ok(StatusCode::OK),
     );
     assert_eq!(app.state.matches.loaded_count(), 1);
 
     server
-        .eventually("the idle match to leave memory", |s| s.matches.loaded_count() == 0)
+        .eventually("the idle match to leave memory", |s| {
+            s.matches.loaded_count() == 0
+        })
         .await;
-    assert_eq!(app.state.ownership.owner_of(&id, &seat), None, "its ownership index went too");
+    assert_eq!(
+        app.state.ownership.owner_of(&id, &seat),
+        None,
+        "its ownership index went too"
+    );
 
     // The owner's STOMP subscription reloads the match (and its seat owners) on demand.
-    let mut owner = StompClient::connect(&server.ws_url(&format!(
-        "gameId={id}&access_token={}",
-        server.token("bob")
-    )))
+    let mut owner = StompClient::connect(
+        &server.ws_url(&format!("gameId={id}&access_token={}", server.token("bob"))),
+    )
     .await;
     owner
         .subscribe_ok("view", &topics::faction_view_subscription(&seat))
         .await;
     server
-        .eventually("the idle match to leave memory again", |s| s.matches.loaded_count() == 0)
+        .eventually("the idle match to leave memory again", |s| {
+            s.matches.loaded_count() == 0
+        })
         .await;
     // So does any REST read, with the same answers as before.
     assert_eq!(app.summary(&id).await, paused);
-    assert_eq!(app.get(&format!("/api/games/{id}/leaderboard")).await.ok(StatusCode::OK), before.0);
+    assert_eq!(
+        app.get(&format!("/api/games/{id}/leaderboard"))
+            .await
+            .ok(StatusCode::OK),
+        before.0
+    );
     let overlay = app
-        .get(&format!("/api/galaxy/{id}/overlay?bbox=-1e12,-1e12,1e12,1e12"))
+        .get(&format!(
+            "/api/galaxy/{id}/overlay?bbox=-1e12,-1e12,1e12,1e12"
+        ))
         .await
         .ok(StatusCode::OK);
     assert_eq!(overlay["systems"], before.1["systems"]);
@@ -1082,7 +1315,14 @@ async fn soak_fifty_concurrent_matches() {
         let before = String::from_utf8_lossy(&app.get("/metrics").await.body).into_owned();
         let mut ids = Vec::new();
         for index in 0..MATCHES {
-            ids.push(app.create("alice", &four_bots(10_000 + index as i64, INTERVAL_MS)).await);
+            // Half the field are builders, half are warmongers.
+            let seats = if index % 2 == 0 {
+                ["SCRIPTED"; 4]
+            } else {
+                ["AGGRESSIVE"; 4]
+            };
+            let body = json!({ "seed": 10_000 + index as i64, "factionCount": 4, "seats": seats, "tickIntervalMs": INTERVAL_MS });
+            ids.push(app.create("alice", &body).await);
         }
         let started = std::time::Instant::now();
         for id in &ids {
@@ -1104,7 +1344,10 @@ async fn soak_fifty_concurrent_matches() {
             if done == MATCHES {
                 break;
             }
-            assert!(started.elapsed() < Duration::from_secs(600), "{kind}: {done}/{MATCHES} concluded");
+            assert!(
+                started.elapsed() < Duration::from_secs(600),
+                "{kind}: {done}/{MATCHES} concluded"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let wall = started.elapsed();
@@ -1138,7 +1381,7 @@ async fn soak_five_hundred_spectators() {
     let settings = fast_settings();
     let server = TestServer::start_state(state_on(memory_store(&settings), settings)).await;
     let app = App::new(server.state.clone());
-    let id = app.create("alice", &four_bots(555, 10)).await;
+    let id = app.create("alice", &long_match(555, 10)).await;
     let connecting = std::time::Instant::now();
     let mut recorders = Vec::with_capacity(SPECTATORS);
     let mut tasks = Vec::with_capacity(SPECTATORS);
@@ -1146,7 +1389,11 @@ async fn soak_five_hundred_spectators() {
         let mut joining = Vec::new();
         for _ in 0..50 {
             let url = server.ws_url(&format!("gameId={id}"));
-            let (ticks, events, overlay) = (topics::ticks(&id), topics::events(&id), topics::overlay(&id));
+            let (ticks, events, overlay) = (
+                topics::ticks(&id),
+                topics::events(&id),
+                topics::overlay(&id),
+            );
             joining.push(tokio::spawn(async move {
                 let mut client = StompClient::connect(&url).await;
                 client.subscribe_ok("ticks", &ticks).await;
@@ -1195,7 +1442,10 @@ async fn soak_five_hundred_spectators() {
          {frames} frames delivered ({:.0} frames/s); {complete}/{SPECTATORS} saw every tick and event; {alive} sessions alive at the end",
         frames as f64 / wall.as_secs_f64(),
     );
-    assert_eq!(alive, SPECTATORS, "no spectator was dropped as a slow consumer");
+    assert_eq!(
+        alive, SPECTATORS,
+        "no spectator was dropped as a slow consumer"
+    );
     assert_eq!(complete, SPECTATORS);
     server.shutdown().await.expect("clean shutdown");
 }

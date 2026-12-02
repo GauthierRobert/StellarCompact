@@ -105,9 +105,11 @@ impl<S: Send + Sync> FromRequest<S> for RawBody {
     async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
         match Bytes::from_request(request, state).await {
             Ok(bytes) => Ok(Self(bytes)),
-            Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(
-                ApiError::PayloadTooLarge("the request body exceeds the limit of this endpoint".to_owned()),
-            ),
+            Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                Err(ApiError::PayloadTooLarge(
+                    "the request body exceeds the limit of this endpoint".to_owned(),
+                ))
+            }
             Err(_) => Err(ApiError::bad_request("the request body could not be read")),
         }
     }

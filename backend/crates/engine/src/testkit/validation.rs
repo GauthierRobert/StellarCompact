@@ -7,9 +7,10 @@ use std::collections::BTreeMap;
 
 use super::table;
 use crate::config::{
-    BalanceProfile, Combat, Construction, Diplomacy, Diplomatic, Domination, Economic, Espionage,
-    HomePlacement, Influence, Kardashev, Market, Movement, Population, Production, Progression,
-    Reputation, Resources, ScoreWeights, Season, Survival, Tech, Tick, Victory, Wonder,
+    BalanceProfile, Colonisation, Combat, Construction, Diplomacy, Diplomatic, Domination,
+    Economic, Espionage, HomePlacement, Influence, Kardashev, Market, Movement, Population,
+    Production, Progression, Reputation, Resources, Routes, ScoreWeights, Season, Shipyard,
+    Survival, Tech, Tick, Trade, Victory, Wonder,
 };
 use crate::state::{
     ActiveSystem, Biome, Building, BuildingStatus, BuildingType, Coords, Faction, FactionId, Fleet,
@@ -304,13 +305,18 @@ pub fn base_state_with_explored(system: SystemId) -> GameState {
 #[must_use]
 pub const fn victory() -> Victory {
     Victory::parameters_only(
-        Domination { system_pct: 0.6 },
+        Domination {
+            system_pct: 0.6,
+            hold_ticks: 0,
+        },
         Economic {
             influence_target: 1000.0,
             or_top_for_ticks: 50,
+            or_top_min_share: 0.5,
         },
         Diplomatic {
             alliance_majority_pct: 0.6,
+            hold_ticks: 0,
         },
         Survival { tick_limit: 1000 },
         Wonder {
@@ -374,6 +380,10 @@ pub fn profile_from(
         season: Season::default(),
         production: Production::default(),
         kardashev: Kardashev::default(),
+        shipyard: Shipyard::default(),
+        trade: Trade::default(),
+        routes: Routes::default(),
+        colonisation: Colonisation::inert(),
     }
 }
 

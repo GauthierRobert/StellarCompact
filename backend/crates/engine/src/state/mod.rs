@@ -15,6 +15,7 @@ mod game_state;
 mod ids;
 pub mod lifecycle;
 mod market;
+mod mechanics;
 mod resources;
 mod route;
 mod system;
@@ -29,8 +30,11 @@ pub use error::StateError;
 pub use faction::{Faction, TechProgress};
 pub use fleet::{Fleet, Ship};
 pub use game_state::GameState;
-pub use ids::{FactionId, FleetId, MarketOrderId, PlanetId, RouteId, SystemId, TechId, TreatyId};
+pub use ids::{
+    FactionId, FleetId, MarketOrderId, PlanetId, RouteId, ShipBuildId, SystemId, TechId, TreatyId,
+};
 pub use market::MarketOrder;
+pub use mechanics::{ShipBuild, TradeOffer, VictoryHold};
 pub use resources::ResourceBundle;
 pub use route::Route;
 pub use system::{ActiveSystem, Building, Coords, Planet};

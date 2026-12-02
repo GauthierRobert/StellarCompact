@@ -52,13 +52,18 @@ fn profile(
         BTreeMap::new(),
     );
     profile.victory = Victory::parameters_only(
-        Domination { system_pct: 0.6 },
+        Domination {
+            system_pct: 0.6,
+            hold_ticks: 0,
+        },
         Economic {
             influence_target: 1000.0,
             or_top_for_ticks: 50,
+            or_top_min_share: 0.5,
         },
         Diplomatic {
             alliance_majority_pct: 0.6,
+            hold_ticks: 0,
         },
         Survival { tick_limit: 300 },
         Wonder {

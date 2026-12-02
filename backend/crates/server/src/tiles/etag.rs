@@ -185,6 +185,22 @@ mod tests {
         assert_ne!(tile(1, 3, 4, 5, 1), tile(1, 3, 5, 4, 1), "order-sensitive");
     }
 
+    /// Golden vectors produced by the Java `TileEtag.of` (run on a JVM), including one whose
+    /// hex has a leading zero nibble dropped, as `Long.toHexString` does.
+    #[test]
+    fn matches_the_java_tile_etag() {
+        for (seed, level, x, y, schema, java) in [
+            (42, 3, 4, 4, 2, "\"25f200d3adfcf30f\""),
+            (-7, 20, 1_048_575, 0, 2, "\"e463ad4099b79ffb\""),
+            (i64::MIN, 0, 0, 0, 1, "\"3f6c2d37640777c\""),
+        ] {
+            assert_eq!(
+                tile(seed, level, x, y, schema).entity_tag(Encoding::Identity),
+                java
+            );
+        }
+    }
+
     #[test]
     fn entity_tags_are_quoted_strong_hex_and_differ_per_coding() {
         let tag = tile(7, 3, 4, 4, 2);

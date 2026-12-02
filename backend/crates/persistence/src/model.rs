@@ -437,3 +437,87 @@ pub struct SeatRef {
 pub fn to_json<T: Serialize + ?Sized>(what: &'static str, value: &T) -> Result<Value> {
     Ok(serde_json::to_value(value).map_err(|source| Invalid::Encode { what, source })?)
 }
+
+#[cfg(test)]
+mod tests {
+    use stellar_engine::testkit::samples;
+
+    use super::*;
+
+    #[test]
+    fn snapshot_carries_the_engine_hash_and_head_fields() {
+        let state = samples::game_state();
+        let snapshot = StateSnapshot::encode(&state).unwrap();
+        assert_eq!(snapshot.hash(), sha256_hex(&state));
+        assert_eq!(snapshot.tick(), state.tick);
+        assert_eq!(snapshot.seed(), state.game_seed);
+        assert_eq!(snapshot.status(), state.status);
+        assert_eq!(snapshot.balance_profile(), state.balance_profile_name);
+        let decoded: GameState = serde_json::from_str(snapshot.json()).unwrap();
+        assert_eq!(decoded, state);
+    }
+
+    #[test]
+    fn verification_accepts_an_intact_snapshot_and_names_each_defect() {
+        let state = samples::game_state();
+        let snapshot = StateSnapshot::encode(&state).unwrap();
+        let verify = |tick, json: &str, hash: &str| {
+            verify_snapshot(SnapshotKind::Latest, tick, json, hash.to_owned())
+        };
+
+        let loaded = verify(state.tick, snapshot.json(), snapshot.hash()).unwrap();
+        assert_eq!(loaded.state, state);
+        assert_eq!(loaded.state_hash, snapshot.hash());
+
+        assert_eq!(
+            verify(state.tick + 1, snapshot.json(), snapshot.hash()),
+            Err(CorruptReason::TickMismatch {
+                state_tick: state.tick
+            })
+        );
+        let wrong = "0".repeat(64);
+        assert_eq!(
+            verify(state.tick, snapshot.json(), &wrong),
+            Err(CorruptReason::HashMismatch {
+                stored: wrong.clone(),
+                computed: snapshot.hash().to_owned()
+            })
+        );
+        assert!(matches!(
+            verify(state.tick, "{", snapshot.hash()),
+            Err(CorruptReason::Undecodable(_))
+        ));
+        // A sign flip on a zero is a different state: the hash must notice.
+        let mut flipped = state.clone();
+        let faction = flipped.factions.values_mut().next().unwrap();
+        faction.stockpiles.tech = 0.0;
+        let zero = StateSnapshot::encode(&flipped).unwrap();
+        flipped
+            .factions
+            .values_mut()
+            .next()
+            .unwrap()
+            .stockpiles
+            .tech = -0.0;
+        let negative_zero = StateSnapshot::encode(&flipped).unwrap();
+        assert_ne!(zero.hash(), negative_zero.hash());
+        assert!(matches!(
+            verify(state.tick, zero.json(), negative_zero.hash()),
+            Err(CorruptReason::HashMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn snapshot_kinds_use_the_stored_spelling() {
+        let kinds = [
+            SnapshotKind::Initial,
+            SnapshotKind::Latest,
+            SnapshotKind::Keyframe,
+        ];
+        assert_eq!(
+            kinds.map(SnapshotKind::as_str),
+            ["INITIAL", "LATEST", "KEYFRAME"]
+        );
+        assert_eq!(SnapshotKind::Keyframe.to_string(), "KEYFRAME");
+    }
+}

@@ -172,7 +172,11 @@ impl GameRepository {
     /// # Errors
     /// [`Error::Database`] on failure.
     #[tracing::instrument(name = "db.game.list_resumable", skip_all, err)]
-    pub async fn list_resumable(&self, after: Option<Uuid>, limit: u32) -> Result<Vec<GameSummary>> {
+    pub async fn list_resumable(
+        &self,
+        after: Option<Uuid>,
+        limit: u32,
+    ) -> Result<Vec<GameSummary>> {
         let limit = clamp_limit(limit, MAX_GAMES_PAGE);
         let sql = format!(
             "SELECT {GAME_COLS} FROM game \
@@ -522,10 +526,11 @@ impl GameRepository {
         if let Some(snapshot) = self.load_snapshot(game_id, kind, None).await? {
             return Ok(snapshot);
         }
-        let game_exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM game WHERE id = $1)")
-            .bind(game_id)
-            .fetch_one(&self.pool)
-            .await?;
+        let game_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM game WHERE id = $1)")
+                .bind(game_id)
+                .fetch_one(&self.pool)
+                .await?;
         Err(Error::NotFound(if game_exists {
             Entity::Snapshot { game_id, kind }
         } else {
@@ -692,7 +697,12 @@ impl GameRepository {
     /// # Errors
     /// [`Error::Database`] on failure. An unknown game yields an empty page.
     #[tracing::instrument(name = "db.event_log.page", skip_all, fields(game_id = %game_id, from_tick, limit), err)]
-    pub async fn events_page(&self, game_id: Uuid, from_tick: i64, limit: u32) -> Result<EventsPage> {
+    pub async fn events_page(
+        &self,
+        game_id: Uuid,
+        from_tick: i64,
+        limit: u32,
+    ) -> Result<EventsPage> {
         let limit = clamp_limit(limit, MAX_EVENTS_PAGE) as usize;
         let rows = sqlx::query(
             "SELECT tick, seq, event_type, payload FROM event_log \
@@ -703,7 +713,10 @@ impl GameRepository {
         .bind(limit as i64 + 1)
         .fetch_all(&self.pool)
         .await?;
-        let mut events = rows.iter().map(event_from_row).collect::<Result<Vec<_>>>()?;
+        let mut events = rows
+            .iter()
+            .map(event_from_row)
+            .collect::<Result<Vec<_>>>()?;
 
         if events.len() <= limit {
             return Ok(EventsPage {
@@ -859,7 +872,9 @@ impl EncodedEvents {
             }
             encoded.seqs.push(event.seq);
             encoded.types.push(event.event_type.clone());
-            encoded.payloads.push(encode("event payload", &event.payload)?);
+            encoded
+                .payloads
+                .push(encode("event payload", &event.payload)?);
         }
         Ok(encoded)
     }

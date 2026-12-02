@@ -182,7 +182,12 @@ pub fn events_for(tick: i64, count: usize) -> Vec<EventRecord> {
     (0..count)
         .map(|seq| EventRecord {
             seq: i32::try_from(seq).expect("seq"),
-            event_type: if seq % 2 == 0 { "FLEET_ARRIVED" } else { "TREATY_SIGNED" }.to_owned(),
+            event_type: if seq % 2 == 0 {
+                "FLEET_ARRIVED"
+            } else {
+                "TREATY_SIGNED"
+            }
+            .to_owned(),
             payload: json!({
                 "type": if seq % 2 == 0 { "FLEET_ARRIVED" } else { "TREATY_SIGNED" },
                 "parties": ["faction-A"],

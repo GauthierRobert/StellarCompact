@@ -74,7 +74,8 @@ impl FactionConfigRepository {
     /// [`Error::Database`] on failure.
     #[tracing::instrument(name = "db.seat.get", skip_all, fields(game_id = %game_id, seat_id), err)]
     pub async fn get(&self, game_id: Uuid, seat_id: &str) -> Result<Option<FactionConfig>> {
-        let sql = format!("SELECT {SEAT_COLS} FROM faction_config WHERE game_id = $1 AND seat_id = $2");
+        let sql =
+            format!("SELECT {SEAT_COLS} FROM faction_config WHERE game_id = $1 AND seat_id = $2");
         sqlx::query(&sql)
             .bind(game_id)
             .bind(seat_id)

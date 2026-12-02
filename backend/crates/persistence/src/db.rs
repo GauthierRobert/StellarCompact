@@ -163,3 +163,27 @@ impl Database {
         self.pool.close().await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_debug_never_prints_the_url() {
+        let config = DatabaseConfig::new("postgres://stellar:hunter2@db.internal/stellar", 0);
+        let printed = format!("{config:?}");
+        assert!(!printed.contains("hunter2"), "{printed}");
+        assert!(!printed.contains("db.internal"), "{printed}");
+        assert_eq!(
+            config.max_connections, 1,
+            "a pool needs at least one connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_url_is_a_database_error_not_a_panic() {
+        let error = Database::connect("not a url", 1).await.unwrap_err();
+        assert!(matches!(error, crate::Error::Database(_)), "{error}");
+        assert!(!error.is_transient());
+    }
+}

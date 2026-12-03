@@ -76,12 +76,26 @@ sqlx or any I/O crate (enforced by their `Cargo.toml`; reviewed in CI).
   in-memory store otherwise (dev/demo/tests). Both sit behind the same `MatchStore` trait.
 - **Tiles:** generate-on-miss bounded cache keyed by `(seed, level, hilbertIndex)`; strong
   ETag, `immutable` caching, pre-serialised and pre-compressed bodies.
-- **Auth:** HS256 JWT. The dev username-only login is enabled only when
-  `STELLAR_AUTH__DEV_LOGIN=true`; the server refuses to boot with the placeholder secret
-  unless dev mode is on.
-- **Ops:** `/healthz` (liveness), `/readyz` (readiness incl. DB), `/metrics` (Prometheus),
-  JSON logs, graceful shutdown (stop ticking, flush, close sockets), multi-stage Dockerfile,
-  configuration via `STELLAR_*` environment variables layered over `config/default.toml`.
+- **Auth:** JWT, with the algorithm fixed by configuration (never by the token): HS256 tokens
+  minted by the server itself, or RS256/ES256/EdDSA tokens from an external issuer verified
+  against a PEM key or a JWKS (file or periodically refreshed URL) with issuer/audience
+  checks. The dev username-only login is enabled only when `STELLAR_AUTH__DEV_LOGIN=true`,
+  refuses to boot on a non-loopback bind unless `STELLAR_AUTH__DEV_LOGIN_ALLOW_PUBLIC=true`,
+  and the server refuses to boot with the placeholder secret unless dev mode is on.
+  Operators are named in `auth.admin_principals`. On the socket the token travels in the
+  STOMP `CONNECT` frame, never in the URL.
+- **Abuse bounds (all configuration):** per-client-address request limiter with
+  trusted-proxy resolution of the client address; per-principal quotas on running and
+  unfinished matches and on model seats; a per-match gate inside the global model-call
+  semaphore; expiry of idle never-started / paused matches; bounded tile generation queue
+  (503 + `Retry-After`); per-client replay folds; STOMP caps per address, per principal and
+  for the anonymous pool, plus an idle timeout that does not depend on heart-beats; fair,
+  bounded diplomatic inboxes.
+- **Ops:** `/healthz` (liveness), `/readyz` (readiness incl. DB and, in external-auth mode,
+  the first JWKS), `/metrics` (Prometheus; off the public listener unless a token is
+  configured, or on its own bind), CSP/HSTS headers, JSON logs, graceful shutdown (stop
+  ticking, flush, close sockets), multi-stage Dockerfile, configuration via `STELLAR_*`
+  environment variables layered over `config/default.toml` (reference: `backend/README.md`).
 
 ## 5. Migration notes
 

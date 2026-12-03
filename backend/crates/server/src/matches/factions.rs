@@ -10,17 +10,22 @@ use stellar_agent::{
     chat::ModelTier,
     prompt::{SovereignConfig, SovereignDraft},
 };
-use stellar_engine::state::GameStatus;
 use stellar_orchestrator::{WorldView, WorldViewBuilder};
 use uuid::Uuid;
 
 use super::{
-    model::{FactionRowDto, public_tick},
+    model::{FactionRowDto, JoinPolicy, public_tick},
     seats::{SeatType, sovereign_config},
-    service::{LiveMatch, MatchService, blocking, parse_game_id, store_error},
+    service::{
+        LiveMatch, MatchService, blocking, directives_locked, has_started, parse_game_id,
+        store_error,
+    },
     store::{FactionConfig, MAX_SEATS_PAGE, SeatWrite},
 };
-use crate::error::ApiError;
+use crate::{error::ApiError, telemetry::constant_time_eq};
+
+const DIRECTIVES_LOCKED: &str = "a Sovereign's configuration is frozen from the first start of \
+                                 its match until the match is concluded";
 
 /// `POST /api/games/{id}/factions` response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -169,16 +174,22 @@ impl MatchService {
     /// The caller's existing seat is updated; otherwise a free `LLM` seat is preferred, then
     /// any free seat.
     ///
+    ///
+    /// Who may take a seat is the match's join policy; when is "before it first starts". Both
+    /// are decided under the match's control lock, so a `start` cannot slip in between the
+    /// check and the claim, and a running seat never changes hands or configuration.
+    ///
     /// # Errors
-    /// `400` for an over-long configuration, `403` when no seat is free, `404` for an unknown
-    /// match, `409` when re-configuring an owned seat of a `RUNNING` match.
+    /// `400` for an over-long configuration, `403` when the join policy refuses the caller or
+    /// no seat is free, `404` for an unknown match, `409` once the match has started.
     pub async fn attach(
         &self,
         game_id: &str,
         principal: &str,
         draft: SovereignDraft,
+        join_code: Option<&str>,
     ) -> Result<AttachedDto, ApiError> {
-        let live = self.entry_by_str(game_id).await?;
+        let (live, _control) = self.with_control(parse_game_id(game_id)?).await?;
         let explicit_tier = draft.model_tier;
         let config = SovereignConfig::try_from_draft(draft)
             .map_err(|e| ApiError::bad_request(e.to_string()))?
@@ -190,10 +201,35 @@ impl MatchService {
         let already_owns = rows
             .iter()
             .any(|row| row.owner_principal.as_deref() == Some(principal));
-        if already_owns && live.published().status == GameStatus::Running {
-            return Err(ApiError::conflict(
-                "a Sovereign configuration cannot be changed while its match is RUNNING",
-            ));
+        let head = store.get(id).await.map_err(store_error)?;
+        if already_owns {
+            if directives_locked(&head) {
+                return Err(ApiError::conflict(DIRECTIVES_LOCKED));
+            }
+        } else {
+            let invited = match live.meta.join_policy {
+                JoinPolicy::Open => true,
+                JoinPolicy::Invite => {
+                    live.meta.created_by.as_deref() == Some(principal)
+                        || matches!(
+                            (&live.meta.join_code, join_code),
+                            (Some(expected), Some(given))
+                                if constant_time_eq(expected.as_bytes(), given.trim().as_bytes())
+                        )
+                }
+            };
+            if !invited {
+                metrics::counter!("seat_claims_refused_total", "reason" => "join_policy")
+                    .increment(1);
+                return Err(ApiError::forbidden(
+                    "this match is invite-only: a valid join code from its creator is required",
+                ));
+            }
+            if has_started(&head) {
+                return Err(ApiError::conflict(
+                    "this match has already started; seats can only be taken before the first start",
+                ));
+            }
         }
         let llm = SeatType::Llm.name();
         let claimed = match store
@@ -223,7 +259,6 @@ impl MatchService {
             return Err(ApiError::unauthorized("authentication is required"));
         }
         tracing::info!(game_id = %live.meta.game_id, seat = %written.seat_id, "Sovereign configuration attached");
-        self.notify_seat_changed(&live, &written.seat_id).await;
         Ok(AttachedDto {
             faction_id: handle(&live.meta.game_id, &written.seat_id),
             game_id: live.meta.game_id.clone(),
@@ -274,6 +309,13 @@ impl MatchService {
         requester: Option<&str>,
         patch: DirectivesPatch,
     ) -> Result<FactionConfigViewDto, ApiError> {
+        let (id, _) = parse_handle(faction_id)?;
+        // Under the control lock: a `start` cannot interleave with the lifecycle check.
+        let _control = match self.with_control(id).await {
+            Ok((_, control)) => control,
+            Err(ApiError::NotFound(_)) => return Err(ApiError::not_found("no such faction")),
+            Err(other) => return Err(other),
+        };
         let (live, row) = self.seat_row(faction_id).await?;
         let Some(requester) = requester else {
             return Err(ApiError::unauthorized("authentication is required"));
@@ -284,10 +326,8 @@ impl MatchService {
             ));
         }
         let head = self.store().get(live.meta.id).await.map_err(store_error)?;
-        if head.status == GameStatus::Running {
-            return Err(ApiError::conflict(
-                "standing directives are editable only while the match is not RUNNING",
-            ));
+        if directives_locked(&head) {
+            return Err(ApiError::conflict(DIRECTIVES_LOCKED));
         }
         let current = sovereign_config(Some(&row), self.default_tier());
         let keeps_persona = patch.custom_persona.is_none() && patch.persona_preset.is_none();

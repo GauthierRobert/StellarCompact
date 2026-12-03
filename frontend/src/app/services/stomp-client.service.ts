@@ -69,11 +69,6 @@ export interface StompConnectionConfig {
   /** Game ID to subscribe for. */
   readonly gameId: string;
   /**
-   * Principal name used as query param at handshake (current thin-auth stand-in).
-   * Omit if not yet known.
-   */
-  readonly principal?: string;
-  /**
    * Faction ID owned by this session, if any.
    * When set, the service subscribes to the owner-only WorldView queue.
    */
@@ -81,9 +76,9 @@ export interface StompConnectionConfig {
   /** WebSocket endpoint URL (defaults to `/ws`). */
   readonly brokerURL?: string;
   /**
-   * JWT access token for authenticated STOMP handshakes (feat/dev-jwt-auth).
-   * When present, appended as ?access_token=<jwt> so the broker can verify the
-   * principal server-side and pin the STOMP session to that user.
+   * JWT access token for an authenticated STOMP session. It travels in the
+   * STOMP CONNECT frame (`Authorization: Bearer <jwt>`), never in the URL — the
+   * server refuses `?access_token=` because URLs end up in logs and history.
    * Anonymous spectator connects omit this field; no token = no header.
    */
   readonly accessToken?: string;
@@ -211,6 +206,7 @@ export class StompClientService implements OnDestroy {
 
     const client = this.clientFactory({
       brokerURL: this.buildBrokerUrl(config),
+      connectHeaders: this.buildConnectHeaders(config),
       // Exponential back-off: a fixed short delay hammers a struggling server
       // from every open tab at once.
       reconnectDelay: STOMP_RECONNECT_MIN_MS,
@@ -222,6 +218,7 @@ export class StompClientService implements OnDestroy {
       beforeConnect: (c: Client) => {
         if (this.client === client && this.config) {
           c.brokerURL = this.buildBrokerUrl(this.config);
+          c.connectHeaders = this.buildConnectHeaders(this.config);
         }
       },
       // Every callback is identity-guarded: a replaced client's late callbacks
@@ -282,19 +279,22 @@ export class StompClientService implements OnDestroy {
   // ---- private helpers ----
 
   /**
-   * Handshake URL: `?principal=&gameId=` (websocket-protocol.md) plus
-   * `&access_token=<jwt>` when a non-expired token is available (rest-api.md,
-   * "WebSocket handshake auth"). Anonymous spectators send no token.
+   * Handshake URL: `?gameId=` only (websocket-protocol.md, "Handshake &
+   * identity"). The URL never carries a credential or a claimed identity.
    */
   private buildBrokerUrl(config: StompConnectionConfig): string {
-    const principal = config.principal ?? this.auth.username() ?? 'anonymous';
     const rawUrl = toWebSocketUrl(config.brokerURL ?? '/ws');
-    let url = `${rawUrl}?principal=${encodeURIComponent(principal)}&gameId=${encodeURIComponent(config.gameId)}`;
+    return `${rawUrl}?gameId=${encodeURIComponent(config.gameId)}`;
+  }
+
+  /**
+   * STOMP CONNECT headers: `Authorization: Bearer <jwt>` when a non-expired
+   * token is available; none for an anonymous spectator. Rebuilt before every
+   * (re)connect so a refreshed or expired token is honoured.
+   */
+  private buildConnectHeaders(config: StompConnectionConfig): Record<string, string> {
     const token = config.accessToken ?? (this.auth.isAuthenticated() ? this.auth.token() : null);
-    if (token) {
-      url += `&access_token=${encodeURIComponent(token)}`;
-    }
-    return url;
+    return token ? { Authorization: `Bearer ${token}` } : {};
   }
 
   private onConnected(): void {

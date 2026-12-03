@@ -18,3 +18,9 @@ pub const ACTIONS_SUBMITTED_TOTAL: &str = "orchestrator_actions_submitted_total"
 /// Counter: LLM seats that answered the action phase from their negotiation
 /// call of the same tick instead of calling the model again.
 pub const LLM_CALLS_REUSED_TOTAL: &str = "orchestrator_llm_calls_reused_total";
+/// Counter: prompts that were over budget with their inbox and were assembled
+/// again without it (the seat still played).
+pub const LLM_INBOX_DROPPED_TOTAL: &str = "orchestrator_llm_inbox_dropped_total";
+/// Counter: model seats that did not get one of their match's model slots
+/// before the phase deadline (they Held for that phase).
+pub const LLM_GATE_TIMEOUTS_TOTAL: &str = "orchestrator_llm_gate_timeouts_total";

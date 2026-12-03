@@ -10,6 +10,7 @@ use stellar_agent::{
 };
 use stellar_engine::state::FactionId;
 use stellar_orchestrator::{AggressiveScriptedSovereign, LlmSeat, ScriptedSovereign, SeatHandle};
+use tokio::sync::Semaphore;
 
 use super::store::FactionConfig;
 use crate::config::{AgentSettings, ConfigError};
@@ -160,13 +161,15 @@ pub fn sovereign_config(
     .with_model_tier(stored.model_tier.parse().unwrap_or(default_tier))
 }
 
-/// Builds the live seat for `faction`.
+/// Builds the live seat for `faction`. `match_gate` is the match's model-call budget
+/// (`agent.max_concurrency_per_match`), shared by all its model seats.
 #[must_use]
 pub fn build_seat(
     faction: &FactionId,
     seat_type: SeatType,
     stored: Option<&FactionConfig>,
     runtime: &AgentRuntime,
+    match_gate: &Arc<Semaphore>,
 ) -> SeatHandle {
     match seat_type {
         SeatType::Scripted => SeatHandle::scripted(ScriptedSovereign::new(faction.clone())),
@@ -175,14 +178,17 @@ pub fn build_seat(
         }
         SeatType::Llm => {
             let config = sovereign_config(stored, runtime.models.default_tier());
-            SeatHandle::new(LlmSeat::new(
-                faction.clone(),
-                config,
-                None,
-                Arc::clone(&runtime.models),
-                Arc::clone(&runtime.assembler),
-                Arc::clone(&runtime.validation),
-            ))
+            SeatHandle::new(
+                LlmSeat::new(
+                    faction.clone(),
+                    config,
+                    None,
+                    Arc::clone(&runtime.models),
+                    Arc::clone(&runtime.assembler),
+                    Arc::clone(&runtime.validation),
+                )
+                .with_match_gate(Arc::clone(match_gate)),
+            )
         }
     }
 }

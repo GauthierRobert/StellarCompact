@@ -1216,4 +1216,90 @@ mod tests {
         s.server.request_timeout = Duration::ZERO;
         assert!(s.validate().is_err());
     }
+
+    /// Regression (security review, finding 6): dev login lets anyone become any user. It
+    /// must never be reachable from another machine by accident.
+    #[test]
+    fn dev_login_is_refused_on_a_public_bind_unless_explicitly_allowed() {
+        for public in ["0.0.0.0:8080", "[::]:8080", "192.0.2.10:8080"] {
+            let mut s = with_auth(true, None);
+            s.server.bind = public.parse().unwrap();
+            let error = s.validate().expect_err(public).to_string();
+            assert!(error.contains("dev_login"), "{error}");
+            s.auth.dev_login_allow_public = true;
+            s.validate().expect("explicitly allowed");
+            // Without dev login a public bind is fine.
+            let mut s = with_auth(false, Some(STRONG));
+            s.server.bind = public.parse().unwrap();
+            s.validate().expect("production");
+        }
+        for loopback in ["127.0.0.1:8080", "[::1]:8080"] {
+            let mut s = with_auth(true, None);
+            s.server.bind = loopback.parse().unwrap();
+            s.validate().expect(loopback);
+        }
+        assert!(
+            Settings::default().server.bind.ip().is_loopback(),
+            "the default bind is loopback"
+        );
+    }
+
+    #[test]
+    fn external_tokens_need_exactly_one_key_source_and_no_dev_login() {
+        let external = |configure: &dyn Fn(&mut AuthSettings)| {
+            let mut s = with_auth(false, None);
+            s.auth.algorithm = JwtAlgorithm::Es256;
+            configure(&mut s.auth);
+            s.validate()
+        };
+        assert!(external(&|_| {}).is_err(), "no key source");
+        external(&|a| a.jwks_url = Some("https://issuer.example/jwks.json".to_owned()))
+            .expect("JWKS URL");
+        external(&|a| a.public_key_pem = Some("-----BEGIN PUBLIC KEY-----".to_owned()))
+            .expect("inline PEM (parsed when the verifier is built)");
+        assert!(
+            external(&|a| {
+                a.jwks_url = Some("https://issuer.example/jwks.json".to_owned());
+                a.jwks_file = Some("jwks.json".into());
+            })
+            .is_err(),
+            "two key sources"
+        );
+        assert!(
+            external(&|a| a.jwks_url = Some("ftp://issuer.example/jwks".to_owned())).is_err(),
+            "not http(s)"
+        );
+        assert!(
+            external(&|a| {
+                a.jwks_url = Some("https://issuer.example/jwks.json".to_owned());
+                a.dev_login = true;
+            })
+            .is_err(),
+            "dev login cannot mint with an external issuer's key"
+        );
+        // HS256 with a public key configured is a misconfiguration, not a silent fallback.
+        let mut s = with_auth(false, Some(STRONG));
+        s.auth.jwks_url = Some("https://issuer.example/jwks.json".to_owned());
+        assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn edge_settings_are_validated() {
+        let mut s = with_auth(true, None);
+        s.server.trusted_proxies = vec!["not-a-cidr".to_owned()];
+        assert!(s.validate().is_err());
+        let mut s = with_auth(true, None);
+        s.server.trusted_proxies = vec!["10.0.0.0/8".to_owned(), "::1".to_owned()];
+        s.validate().expect("CIDR ranges and single addresses");
+        let mut s = with_auth(true, None);
+        s.metrics.token = Some(Secret::new("short"));
+        assert!(s.validate().is_err(), "a guessable metrics token");
+        let mut s = with_auth(true, None);
+        s.auth.admin_principals = vec![" ".to_owned()];
+        assert!(s.validate().is_err());
+        assert!(
+            !with_auth(true, None).auth.is_admin("alice"),
+            "no operator by default"
+        );
+    }
 }

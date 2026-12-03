@@ -1,6 +1,6 @@
 //! The four-phase tick driver.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -106,6 +106,11 @@ impl TickOrchestrator {
         tick: i64,
     ) -> Result<TickResult, TickError> {
         let mut holds = Vec::new();
+        // Mail is delivered to seated factions only.
+        let seated: BTreeSet<FactionId> = ordered
+            .iter()
+            .map(|seat| seat.faction_id().clone())
+            .collect();
 
         // --- Negotiation: each round perceives the inbox accumulated so far.
         let mut delivered: Inbox = (*ctx.inbox).clone();
@@ -127,8 +132,9 @@ impl TickOrchestrator {
                     continue;
                 }
                 let limits = self.properties.inbox_limits;
-                delivered = delivered.route_within(sender, &decision.messages, tick, limits);
-                outbox = outbox.route_within(sender, &decision.messages, tick, limits);
+                delivered =
+                    delivered.route_seated(sender, &decision.messages, tick, limits, &seated);
+                outbox = outbox.route_seated(sender, &decision.messages, tick, limits, &seated);
                 messages.extend(decision.messages.iter().cloned());
             }
         }
@@ -173,7 +179,7 @@ impl TickOrchestrator {
                 }))
                 .collect();
             if !spoken.is_empty() {
-                outbox = outbox.route_within(seat.faction_id(), &spoken, tick, limits);
+                outbox = outbox.route_seated(seat.faction_id(), &spoken, tick, limits, &seated);
                 messages.extend(spoken);
             }
             for (order, action) in (0u32..).zip(decision.valid_actions) {

@@ -48,8 +48,9 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
  * identity provider (OAuth) must move the credential to an httpOnly, Secure,
  * SameSite cookie (or keep it in memory with silent refresh); nothing else in
  * the app reads the storage key, so that swap is confined to this service.
- * The token is also sent as `?access_token=` on the WebSocket handshake URL
- * (per the protocol spec), where it can appear in proxy/access logs.
+ * On the WebSocket the token travels in the STOMP CONNECT frame, never in the
+ * handshake URL (the server refuses `?access_token=`), so it stays out of
+ * proxy/access logs.
  *
  * Only /api endpoints that require auth are intercepted (see auth.interceptor.ts).
  * Anonymous spectator reads (GET /api/games/**, tiles, /ws/**) remain open.

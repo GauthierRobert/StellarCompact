@@ -97,6 +97,22 @@ fn two_faction_state(tick: i64) -> GameState {
     .with_tick(tick)
 }
 
+fn three_faction_state() -> GameState {
+    state(
+        vec![
+            faction(alpha(), rich()),
+            faction(beta(), rich()),
+            faction(gamma(), rich()),
+        ],
+        vec![
+            owned_system(sys_a(), alpha(), vec![empty_planet(pid("p-sysA"), 0)]),
+            owned_system(sys_b(), beta(), vec![empty_planet(pid("p-sysB"), 0)]),
+            owned_system(sys_neutral(), gamma(), vec![empty_planet(pid("p-sysC"), 0)]),
+        ],
+        vec![],
+    )
+}
+
 fn scripted(id: FactionId) -> SeatHandle {
     SeatHandle::scripted(ScriptedSovereign::new(id))
 }
@@ -999,6 +1015,7 @@ async fn a_spammer_cannot_grow_an_inbox_or_a_message_without_bound() {
         inbox_limits: InboxLimits {
             max_messages_per_recipient: 5,
             max_text_units: 8,
+            ..InboxLimits::UNLIMITED
         },
         ..TickProperties::default()
     };
@@ -1020,6 +1037,149 @@ async fn a_spammer_cannot_grow_an_inbox_or_a_message_without_bound() {
     let limits = InboxLimits::default();
     assert_eq!(limits.max_messages_per_recipient, 64);
     assert_eq!(limits.max_text_units, 4000);
+}
+
+/// Regression (security review, finding 3): one seat could fill a rival's inbox (64
+/// messages of 4000 units each) every tick, pushing the rival's prompt over its budget —
+/// which made the rival Hold. A sender is now capped per recipient per tick, mail goes to
+/// seated factions only, and an inbox over its text budget is trimmed fairly per sender.
+#[tokio::test]
+async fn a_flooding_seat_cannot_crowd_a_rivals_inbox() {
+    let beta_views = views();
+    let long = "x".repeat(900);
+    let seats = [
+        spammer(alpha(), beta(), &long, 40),
+        silent(beta(), &beta_views),
+        sender(gamma(), beta(), "a short, honest offer"),
+    ];
+    let properties = TickProperties {
+        negotiation_rounds: 3,
+        ..TickProperties::default()
+    };
+    let limits = properties.inbox_limits;
+    assert_eq!(limits.max_messages_per_sender, 4);
+    assert_eq!(limits.max_inbox_units, 4000);
+    let result = TickOrchestrator::new(properties)
+        .run_tick(&seats, ctx(three_faction_state()))
+        .await
+        .unwrap();
+
+    for inbox in [
+        beta_views.lock().unwrap().last().unwrap().inbox.clone(),
+        result.outbox.for_recipient(&beta()).to_vec(),
+    ] {
+        let from = |who: &FactionId| inbox.iter().filter(|m| &m.from == who).count();
+        assert!(from(&alpha()) <= 4, "per sender, per recipient, per tick");
+        assert_eq!(from(&gamma()), 1, "the quiet sender is heard in full");
+        assert!(
+            inbox
+                .iter()
+                .any(|m| m.from == gamma() && m.text == "a short, honest offer")
+        );
+        let total: usize = inbox.iter().map(|m| m.text.encode_utf16().count()).sum();
+        assert!(total <= 4000, "{total}");
+    }
+}
+
+#[test]
+fn an_inbox_over_budget_is_trimmed_fairly_and_mail_goes_to_seated_factions_only() {
+    use std::collections::BTreeSet;
+    let seated: BTreeSet<FactionId> = [alpha(), beta(), gamma()].into_iter().collect();
+    let limits = InboxLimits {
+        max_inbox_units: 100,
+        ..InboxLimits::default()
+    };
+    let shout = "A".repeat(80);
+    let inbox = Inbox::empty()
+        .route_seated(
+            &alpha(),
+            &[
+                Message::new(beta(), shout.clone()),
+                Message::new(beta(), shout.clone()),
+                Message::new(beta(), shout.clone()),
+            ],
+            3,
+            limits,
+            &seated,
+        )
+        .route_seated(
+            &gamma(),
+            &[Message::new(beta(), "g".repeat(30))],
+            3,
+            limits,
+            &seated,
+        );
+    let held = inbox.for_recipient(&beta());
+    let units = |who: &FactionId| -> usize {
+        held.iter()
+            .filter(|m| &m.from == who)
+            .map(|m| m.text.len())
+            .sum()
+    };
+    // gamma is under its share (50) and keeps everything; alpha gets what is left (70) and
+    // loses its newest text first.
+    assert_eq!(units(&gamma()), 30);
+    assert_eq!(units(&alpha()), 70);
+    assert_eq!(
+        held[0].text,
+        "A".repeat(70),
+        "the oldest message survives, cut"
+    );
+    assert_eq!(held.len(), 2);
+
+    // The same bytes in, the same inbox out (determinism), whatever the arrival order.
+    let again = Inbox::empty()
+        .route_seated(
+            &gamma(),
+            &[Message::new(beta(), "g".repeat(30))],
+            3,
+            limits,
+            &seated,
+        )
+        .route_seated(
+            &alpha(),
+            &[
+                Message::new(beta(), shout.clone()),
+                Message::new(beta(), shout.clone()),
+            ],
+            3,
+            limits,
+            &seated,
+        );
+    assert_eq!(
+        again
+            .for_recipient(&beta())
+            .iter()
+            .map(|m| (m.from.clone(), m.text.len()))
+            .collect::<Vec<_>>(),
+        vec![(gamma(), 30), (alpha(), 70)]
+    );
+
+    // Unseated and absurd recipients get no mailbox at all.
+    let ghost = FactionId::new("nobody");
+    let absurd = FactionId::new("z".repeat(10_000));
+    let routed = Inbox::empty().route_seated(
+        &alpha(),
+        &[
+            Message::new(ghost.clone(), "hello?"),
+            Message::new(absurd.clone(), "hello?"),
+            Message::new(beta(), "hello"),
+        ],
+        3,
+        limits,
+        &seated,
+    );
+    assert_eq!(routed.len(), 1);
+    assert!(routed.by_recipient().keys().all(|to| to == &beta()));
+
+    // A sender's quota is per recipient and per tick.
+    let five = vec![Message::new(beta(), "hi"); 5];
+    let capped = Inbox::empty()
+        .route_seated(&alpha(), &five, 3, limits, &seated)
+        .route_seated(&alpha(), &five, 3, limits, &seated);
+    assert_eq!(capped.for_recipient(&beta()).len(), 4);
+    let next_tick = capped.route_seated(&alpha(), &five, 4, limits, &seated);
+    assert_eq!(next_tick.for_recipient(&beta()).len(), 8);
 }
 
 #[test]
@@ -1049,6 +1209,7 @@ fn inbox_routing_is_by_recipient_in_delivery_order_and_cuts_on_character_boundar
     let limits = InboxLimits {
         max_messages_per_recipient: 2,
         max_text_units: 3,
+        ..InboxLimits::UNLIMITED
     };
     let cut =
         Inbox::empty().route_within(&alpha(), &[Message::new(beta(), "ab\u{1F680}c")], 0, limits);

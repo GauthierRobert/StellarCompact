@@ -103,6 +103,9 @@ type Filter = 'all' | 'live' | 'lobby' | 'finished';
                   @if (mySeat(g.gameId); as seat) {
                     <span class="sc-chip sc-chip--solid" [title]="'You own ' + seat">Your seat</span>
                   }
+                  @if (g.joinPolicy === 'invite' && (g.status === 'CREATED' || g.status === 'LOBBY')) {
+                    <span class="sc-chip" title="A join code from the creator is needed to claim a seat">Invite only</span>
+                  }
                 </div>
                 <dl class="meta">
                   <div><dt>Tick</dt><dd class="sc-num">{{ fmt(g.tick) }}</dd></div>
@@ -121,10 +124,8 @@ type Filter = 'all' | 'live' | 'lobby' | 'finished';
                     <button type="button" class="sc-btn sc-btn--sm" [disabled]="busyId() === g.gameId" (click)="control(g, 'resume')">Resume</button>
                   }
                 }
-                @if (g.status !== 'CONCLUDED' && g.status !== 'ARCHIVED') {
-                  <a class="sc-btn sc-btn--sm" [routerLink]="['/config', g.gameId]">
-                    {{ mySeat(g.gameId) ? 'Configure' : 'Claim a seat' }}
-                  </a>
+                @if (seatAction(g); as label) {
+                  <a class="sc-btn sc-btn--sm" [routerLink]="['/config', g.gameId]">{{ label }}</a>
                 }
                 @if (g.tick > 0) {
                   <a class="sc-btn sc-btn--sm" [routerLink]="['/spectate', g.gameId]" [queryParams]="{ replay: 1 }">Replay</a>
@@ -285,11 +286,19 @@ export class MatchesComponent implements OnInit, OnDestroy {
     return this.me.myGames()?.find((g) => g.gameId === gameId)?.seatId ?? null;
   }
 
+  /**
+   * Offer start/pause/resume only on matches this browser's user created: the
+   * server lets nobody else (bar an operator) control a match, and a seat
+   * owner is not its creator. The match page asks the server (`/access`).
+   */
   protected canControl(g: GameSummary): boolean {
-    return (
-      this.auth.isAuthenticated() &&
-      (this.mySeat(g.gameId) !== null || this.session.createdHere(g.gameId))
-    );
+    return this.auth.isAuthenticated() && this.session.createdHere(g.gameId);
+  }
+
+  /** A seat can still be claimed or re-briefed only before the first start. */
+  protected seatAction(g: GameSummary): string | null {
+    if (this.mySeat(g.gameId)) return g.status === 'CONCLUDED' || g.status === 'ARCHIVED' ? null : 'Brief';
+    return g.status === 'CREATED' || g.status === 'LOBBY' ? 'Claim a seat' : null;
   }
 
   protected openCreate(): void {
@@ -315,7 +324,12 @@ export class MatchesComponent implements OnInit, OnDestroy {
       else await this.rest.resumeGame(g.gameId);
       await this.refresh();
     } catch (err) {
-      this.actionError.set(`Could not ${action} match ${shortId(g.gameId)}: ${problemMessage(err)}`);
+      const status = (err as { status?: number } | null)?.status;
+      this.actionError.set(
+        status === 403
+          ? `Only the creator of match ${shortId(g.gameId)} can ${action} it.`
+          : `Could not ${action} match ${shortId(g.gameId)}: ${problemMessage(err)}`,
+      );
     } finally {
       this.busyId.set(null);
     }

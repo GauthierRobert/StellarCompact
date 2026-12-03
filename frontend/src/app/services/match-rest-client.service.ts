@@ -43,6 +43,37 @@ export interface GameSummary {
   readonly galaxyShape?: string;
   /** The galaxy's geometry (absent from servers that predate galaxy shapes). */
   readonly galaxy?: GalaxyGeometry;
+  /** Who may take a seat: anyone signed in (`open`) or holders of the join code (`invite`). */
+  readonly joinPolicy?: JoinPolicy;
+}
+
+/** Per-match seat policy, fixed at creation. */
+export type JoinPolicy = 'open' | 'invite';
+
+/**
+ * `201` body of `POST /api/games`: the summary plus — for an `invite` match —
+ * the join code the creator hands to the people they invite.
+ */
+export interface CreatedGame extends GameSummary {
+  readonly joinCode?: string;
+}
+
+/**
+ * `GET /api/games/{id}/access` — what the CALLER may do with a match. The
+ * server stays the authority; this only decides which controls to offer.
+ */
+export interface MatchAccess {
+  readonly gameId: string;
+  readonly joinPolicy: JoinPolicy;
+  /** A first-time seat claim is still possible (the match has never started). */
+  readonly joinable: boolean;
+  /** Briefs are frozen: from the first start until the match concludes. */
+  readonly directivesLocked: boolean;
+  readonly isCreator: boolean;
+  /** The caller may start / pause / resume (creator or operator). */
+  readonly canControl: boolean;
+  /** Only present for the creator (or an operator) of an `invite` match. */
+  readonly joinCode?: string;
 }
 
 /** `GameSummary.galaxy`: everything a client needs to navigate the galaxy. */
@@ -151,6 +182,8 @@ export interface CreateGameRequest {
   readonly victoryCondition?: string;
   readonly balanceProfile?: string;
   readonly seats?: readonly string[];
+  /** Defaults to `invite` server-side. */
+  readonly joinPolicy?: JoinPolicy;
 }
 
 // ---------------------------------------------------------------------------
@@ -245,14 +278,23 @@ export class MatchRestClientService {
    * Create a new match (POST /api/games, E6-01).
    * All fields are optional; omitting them lets the backend apply sensible defaults
    * (2 scripted factions, small-default balance profile, service-derived seed).
-   * Returns the created GameSummary (status: CREATED) or throws on error.
+   * Returns the created match (status: CREATED) — with its `joinCode` when the
+   * policy is `invite`; the code is shown to the creator, never stored client-side.
    */
-  async createGame(request: CreateGameRequest = {}): Promise<GameSummary> {
-    return firstValueFrom(this.http.post<GameSummary>('/api/games', request));
+  async createGame(request: CreateGameRequest = {}): Promise<CreatedGame> {
+    return firstValueFrom(this.http.post<CreatedGame>('/api/games', request));
+  }
+
+  /** GET /api/games/{id}/access — what the caller may do with this match. */
+  async fetchAccess(gameId: string): Promise<MatchAccess> {
+    return firstValueFrom(
+      this.http.get<MatchAccess>(`/api/games/${encodeURIComponent(gameId)}/access`),
+    );
   }
 
   /**
-   * Start a CREATED match (POST /api/games/{gameId}/start, E6-01).
+   * Start a CREATED match (POST /api/games/{gameId}/start, E6-01). Creator or
+   * operator only (401/403 otherwise), like pause and resume.
    * Drives CREATED→LOBBY→RUNNING; an illegal transition (e.g. already running) throws
    * an HTTP 409 which the caller should surface.
    */
@@ -262,14 +304,14 @@ export class MatchRestClientService {
     );
   }
 
-  /** POST /api/games/{id}/pause — creator or seat owner only (401/403 otherwise). */
+  /** POST /api/games/{id}/pause — creator or operator only (401/403 otherwise). */
   async pauseGame(gameId: string): Promise<GameSummary> {
     return firstValueFrom(
       this.http.post<GameSummary>(`/api/games/${encodeURIComponent(gameId)}/pause`, null),
     );
   }
 
-  /** POST /api/games/{id}/resume — creator or seat owner only. */
+  /** POST /api/games/{id}/resume — creator or operator only. */
   async resumeGame(gameId: string): Promise<GameSummary> {
     return firstValueFrom(
       this.http.post<GameSummary>(`/api/games/${encodeURIComponent(gameId)}/resume`, null),

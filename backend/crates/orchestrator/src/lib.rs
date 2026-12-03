@@ -47,4 +47,4 @@ pub use tick::{
     LlmSeat, ScriptedSeat, Seat, SeatDecision, SeatHandle, TickContext, TickOrchestrator,
     TickProperties, TickResult,
 };
-pub use view::{Inbox, SystemAdjacency, WorldView, WorldViewBuilder};
+pub use view::{Inbox, InboxLimits, SystemAdjacency, WorldView, WorldViewBuilder};

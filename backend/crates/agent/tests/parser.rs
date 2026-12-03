@@ -565,3 +565,30 @@ fn mutated_valid_documents_never_panic_and_never_invent_actions() {
         }
     }
 }
+
+/// Regression (security review, finding 3): a recipient id had no length bound, so a model
+/// could address megabytes of "faction id" that the orchestrator then carried around.
+#[test]
+fn a_message_to_an_absurdly_long_recipient_is_dropped_not_carried() {
+    let parser = AgentResponseParser::default();
+    let long = "f".repeat(parser.limits().max_recipient_bytes + 1);
+    let raw = serde_json::json!({
+        "schemaVersion": 1,
+        "messages": [
+            { "to": long, "text": "hello" },
+            { "to": "faction-2", "text": "hello" }
+        ],
+        "actions": [
+            { "type": "SendMessage", "to": long, "text": "hello" },
+            { "type": "SendMessage", "to": "faction-2", "text": "hello" }
+        ]
+    })
+    .to_string();
+    let ParseResult::Parsed(response) = parser.parse(&raw) else {
+        panic!("a long recipient must not cost the faction its answer");
+    };
+    assert_eq!(response.messages.len(), 1);
+    assert_eq!(response.messages[0].to.as_str(), "faction-2");
+    assert!(matches!(response.actions[0], Action::Unknown { .. }));
+    assert!(matches!(response.actions[1], Action::SendMessage { .. }));
+}

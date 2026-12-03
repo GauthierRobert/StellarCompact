@@ -16,3 +16,5 @@ pub const TICKS_TOTAL: &str = "ticks_total";
 pub const EVENTS_PUBLISHED_TOTAL: &str = "events_published_total";
 /// Counter: replay frames folded (cache misses).
 pub const REPLAY_FOLDS_TOTAL: &str = "replay_folds_total";
+/// Counter: idle matches deleted or archived by the janitor.
+pub const MATCHES_RETIRED_TOTAL: &str = "matches_retired_total";

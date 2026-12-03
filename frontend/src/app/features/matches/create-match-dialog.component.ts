@@ -12,7 +12,9 @@ import {
   MatchRestClientService,
   problemMessage,
   type CreateGameRequest,
+  type CreatedGame,
   type GameSummary,
+  type JoinPolicy,
   type LlmStatus,
 } from '../../services/match-rest-client.service';
 import { interval } from '../../util/format';
@@ -37,15 +39,59 @@ export function seedError(raw: string): string | null {
   return null;
 }
 
+const JOIN_POLICIES: readonly { value: JoinPolicy; label: string; hint: string }[] = [
+  {
+    value: 'invite',
+    label: 'Invite only',
+    hint: 'Only you, and people you give the join code to, can claim a seat.',
+  },
+  { value: 'open', label: 'Open', hint: 'Anyone signed in can claim a free seat before the match starts.' },
+];
+
 /**
  * "Create match" dialog (native <dialog>, modal, focus-trapped by the browser).
- * Emits the created match; the lobby decides where to navigate.
+ * Emits the created match; the lobby decides where to navigate. An invite-only
+ * match first shows its join code — the creator's one prompt to pass it on
+ * (it stays readable on the match's Sovereign page, for the creator only).
  */
 @Component({
   selector: 'app-create-match-dialog',
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <dialog #dlg class="sc-dialog" aria-labelledby="cm-title" (close)="onClosed()">
+      @if (invite(); as made) {
+        <div class="form">
+          <div class="sc-dialog-head">
+            <h2 id="cm-title" class="sc-h3">Match created</h2>
+            <button type="button" class="sc-btn sc-btn--quiet sc-btn--icon sc-btn--sm" aria-label="Close" (click)="close()">✕</button>
+          </div>
+          <div class="sc-dialog-body sc-scroll">
+            <div class="sc-field">
+              <span class="sc-label" id="cm-code-label">Join code</span>
+              <div class="code-row">
+                <output class="code sc-num" aria-labelledby="cm-code-label">{{ made.joinCode }}</output>
+                <button type="button" class="sc-btn sc-btn--sm" (click)="copyCode(made.joinCode ?? '')">
+                  {{ copied() ? 'Copied' : 'Copy' }}
+                </button>
+              </div>
+              <span class="sc-hint">
+                This match is invite only. Give the code to the people who should brief a Sovereign in it —
+                they enter it when they claim a seat. You do not need it yourself, and you can read it again
+                on the match's Sovereign page.
+              </span>
+            </div>
+            <div class="sc-notice" role="status">
+              <span>Seats can only be claimed before the match first starts, and briefs lock at that moment.</span>
+            </div>
+            @if (error(); as e) {
+              <div class="sc-notice sc-notice--error" role="alert"><span>{{ e }}</span></div>
+            }
+          </div>
+          <div class="sc-dialog-foot">
+            <button type="button" class="sc-btn sc-btn--primary" (click)="close()">Open match</button>
+          </div>
+        </div>
+      } @else {
       <form (submit)="submit($event)" novalidate class="form">
         <div class="sc-dialog-head">
           <h2 id="cm-title" class="sc-h3">Create match</h2>
@@ -95,6 +141,17 @@ export function seedError(raw: string): string | null {
           }
 
           <div class="sc-field">
+            <span class="sc-label" id="cm-join">Who can claim a seat</span>
+            <div class="sc-seg" role="radiogroup" aria-labelledby="cm-join">
+              @for (p of joinPolicies; track p.value) {
+                <button type="button" class="sc-btn" role="radio" [attr.aria-checked]="joinPolicy() === p.value"
+                  [class.sc-btn--active]="joinPolicy() === p.value" (click)="joinPolicy.set(p.value)">{{ p.label }}</button>
+              }
+            </div>
+            <span class="sc-hint">{{ joinHint() }} Only you can start, pause and resume the match.</span>
+          </div>
+
+          <div class="sc-field">
             <span class="sc-label" id="cm-tick">Tick interval</span>
             <div class="sc-seg" role="radiogroup" aria-labelledby="cm-tick">
               @for (ms of intervals; track ms) {
@@ -141,6 +198,9 @@ export function seedError(raw: string): string | null {
             <input type="checkbox" [checked]="startNow()" (change)="startNow.set($any($event.target).checked)" />
             <span>Start ticking immediately</span>
           </label>
+          @if (startNow()) {
+            <span class="sc-hint">Nobody can claim a seat once the match has started — untick this to brief Sovereigns first.</span>
+          }
 
           @if (error(); as e) {
             <div class="sc-notice sc-notice--error" role="alert"><span>{{ e }}</span></div>
@@ -153,6 +213,7 @@ export function seedError(raw: string): string | null {
           </button>
         </div>
       </form>
+      }
     </dialog>
   `,
   styles: [
@@ -203,6 +264,18 @@ export function seedError(raw: string): string | null {
         height: 20px;
         accent-color: #fff;
       }
+      .code-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: var(--sp-3);
+      }
+      .code {
+        font: 600 var(--fs-xl) / 1.2 var(--din-display);
+        letter-spacing: 3px;
+        overflow-wrap: anywhere;
+        user-select: all;
+      }
     `,
   ],
 })
@@ -225,6 +298,11 @@ export class CreateMatchDialogComponent {
   readonly size = signal('');
   readonly seed = signal('');
   readonly startNow = signal(true);
+  /** Seat policy; `invite` mirrors the server default. */
+  readonly joinPolicy = signal<JoinPolicy>('invite');
+  /** The invite-only match just created, while its join code is on screen. */
+  readonly invite = signal<CreatedGame | null>(null);
+  readonly copied = signal(false);
   readonly busy = signal(false);
   readonly error = signal<string | null>(null);
   readonly llm = signal<LlmStatus | null>(null);
@@ -233,9 +311,15 @@ export class CreateMatchDialogComponent {
   readonly llmSeats = computed(() => this.seats().filter((s) => s === 'LLM').length);
 
   protected readonly fmtInterval = interval;
+  protected readonly joinPolicies = JOIN_POLICIES;
+  protected readonly joinHint = computed(
+    () => JOIN_POLICIES.find((p) => p.value === this.joinPolicy())?.hint ?? '',
+  );
 
   open(): void {
     this.error.set(null);
+    this.invite.set(null);
+    this.copied.set(false);
     const el = this.dlg().nativeElement;
     if (typeof el.showModal === 'function') {
       if (!el.open) el.showModal();
@@ -254,8 +338,24 @@ export class CreateMatchDialogComponent {
     else el.removeAttribute('open');
   }
 
+  /** Closing the join-code step (button, ✕ or Escape) hands the match to the lobby. */
   protected onClosed(): void {
     this.busy.set(false);
+    const made = this.invite();
+    if (made) {
+      this.invite.set(null);
+      this.created.emit(summaryOf(made));
+    }
+  }
+
+  protected async copyCode(code: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(code);
+      this.copied.set(true);
+    } catch {
+      // Clipboard unavailable (permissions, insecure context): the code stays selectable.
+      this.copied.set(false);
+    }
   }
 
   setCount(n: number): void {
@@ -280,6 +380,7 @@ export class CreateMatchDialogComponent {
       seats: this.seats(),
       tickIntervalMs: this.tickMs(),
       balanceProfile: this.profile(),
+      joinPolicy: this.joinPolicy(),
       ...(this.size() ? { size: this.size() } : {}),
       ...(seed !== '' ? { seed: Number(seed) } : {}),
     };
@@ -291,7 +392,8 @@ export class CreateMatchDialogComponent {
     this.busy.set(true);
     this.error.set(null);
     try {
-      let game = await this.rest.createGame(this.request());
+      const made = await this.rest.createGame(this.request());
+      let game: GameSummary = summaryOf(made);
       if (this.startNow()) {
         try {
           game = await this.rest.startGame(game.gameId);
@@ -300,16 +402,36 @@ export class CreateMatchDialogComponent {
           this.error.set(`Match created, but it could not be started: ${problemMessage(err)}`);
         }
       }
+      if (made.joinCode) {
+        // Show the code first; the match is handed over when this step closes.
+        this.invite.set({ ...game, joinCode: made.joinCode });
+        return;
+      }
       this.created.emit(game);
       if (!this.error()) this.close();
     } catch (err) {
-      this.error.set(
-        (err as { status?: number })?.status === 401
-          ? 'Sign in to create a match.'
-          : problemMessage(err),
-      );
+      this.error.set(createError(err));
     } finally {
       this.busy.set(false);
     }
+  }
+}
+
+/** The public summary of a created match (the join code never leaves the dialog). */
+function summaryOf(made: CreatedGame): GameSummary {
+  const summary: Record<string, unknown> = { ...made };
+  delete summary['joinCode'];
+  return summary as unknown as GameSummary;
+}
+
+/** Why a create was refused, in the user's terms. */
+export function createError(err: unknown): string {
+  switch ((err as { status?: number } | null)?.status) {
+    case 401:
+      return 'Sign in to create a match.';
+    case 429:
+      return `You have reached a limit: ${problemMessage(err, 'too many matches or requests.')} Finish or wait for one of your matches, then try again.`;
+    default:
+      return problemMessage(err);
   }
 }

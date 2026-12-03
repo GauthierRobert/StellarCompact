@@ -4,9 +4,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use tokio::sync::Semaphore;
 
 use stellar_agent::chat::{ChatModelRegistry, ModelTier};
-use stellar_agent::prompt::{AssembledPrompt, PromptAssembler, SovereignConfig};
+use stellar_agent::prompt::{AssembledPrompt, PromptAssembler, PromptError, SovereignConfig};
 use stellar_agent::validate::{
     ActionValidationLoop, DecisionOutcome, HoldCause, ValidatedDecision, ValidationContext,
 };
@@ -44,6 +45,9 @@ pub struct LlmSeat {
     prompt_assembler: Arc<PromptAssembler>,
     validation_loop: Arc<ActionValidationLoop>,
     reuse_calls: bool,
+    /// Bounds the model calls of one match (shared by its model seats), so a match with
+    /// many of them queues behind itself instead of taking the whole provider budget.
+    match_gate: Option<Arc<Semaphore>>,
     last_negotiation: Option<(AssembledPrompt, ValidatedDecision)>,
     last_decision: Option<ValidatedDecision>,
 }
@@ -68,6 +72,7 @@ impl LlmSeat {
             prompt_assembler,
             validation_loop,
             reuse_calls: true,
+            match_gate: None,
             last_negotiation: None,
             last_decision: None,
         }
@@ -78,6 +83,14 @@ impl LlmSeat {
     #[must_use]
     pub const fn with_call_reuse(mut self, reuse: bool) -> Self {
         self.reuse_calls = reuse;
+        self
+    }
+
+    /// Shares `gate` with the other model seats of the same match: a model call waits for
+    /// one of its permits (up to the phase deadline — then the seat Holds for the phase).
+    #[must_use]
+    pub fn with_match_gate(mut self, gate: Arc<Semaphore>) -> Self {
+        self.match_gate = Some(gate);
         self
     }
 
@@ -138,10 +151,27 @@ impl Seat for LlmSeat {
             ctx.inbox.for_recipient(&self.faction_id),
             &ctx.profile,
         )?;
-        let prompt = self
-            .prompt_assembler
-            .assemble(&self.config, &view)
-            .map_err(|e| SeatError::Prompt(e.to_string()))?;
+        let prompt = match self.prompt_assembler.assemble(&self.config, &view) {
+            Ok(prompt) => prompt,
+            // What other seats wrote must never cost this seat its turn: over budget, the
+            // prompt is assembled again without the inbox. (The inbox is bounded and trimmed
+            // fairly upstream; this is the backstop for a small model budget.)
+            Err(PromptError::BudgetExceeded { .. }) if !view.inbox.is_empty() => {
+                metrics::counter!(telemetry::LLM_INBOX_DROPPED_TOTAL).increment(1);
+                tracing::warn!(faction = %self.faction_id, messages = view.inbox.len(), "the prompt is over budget; assembling it without the inbox");
+                let bare = WorldViewBuilder::build_with_profile(
+                    &ctx.state,
+                    &ctx.adjacency,
+                    &self.faction_id,
+                    &[],
+                    &ctx.profile,
+                )?;
+                self.prompt_assembler
+                    .assemble(&self.config, &bare)
+                    .map_err(|e| SeatError::Prompt(e.to_string()))?
+            }
+            Err(error) => return Err(SeatError::Prompt(error.to_string())),
+        };
 
         // Taking the cache first means a cancelled call leaves none behind.
         let cached = self.last_negotiation.take();
@@ -155,6 +185,21 @@ impl Seat for LlmSeat {
             return Ok(SeatDecision::new(decision.valid_actions, Vec::new()));
         }
 
+        // Per-match fairness: wait for one of this match's model slots, never past the
+        // phase deadline. Without a slot the seat Holds for this phase.
+        let _slot = match &self.match_gate {
+            Some(gate) => {
+                match tokio::time::timeout_at(call.deadline, Arc::clone(gate).acquire_owned()).await
+                {
+                    Ok(Ok(permit)) => Some(permit),
+                    Ok(Err(_)) | Err(_) => {
+                        metrics::counter!(telemetry::LLM_GATE_TIMEOUTS_TOTAL).increment(1);
+                        return Ok(SeatDecision::default());
+                    }
+                }
+            }
+            None => None,
+        };
         let model = self.models.model(self.tier());
         let check = ValidationContext::new(
             &ctx.state,

@@ -160,6 +160,11 @@ pub struct ParserLimits {
     /// `SendMessage.text`). Longer text is truncated, not rejected: a chatty
     /// diplomat should not cost the faction its one re-prompt.
     pub max_message_chars: usize,
+    /// Maximum length, in bytes, of a message recipient id (`messages[].to` and
+    /// `SendMessage.to`). Real faction ids are short; a message addressed to anything
+    /// longer cannot be delivered and is dropped (a `SendMessage` becomes the inert
+    /// sentinel) rather than carried around.
+    pub max_recipient_bytes: usize,
 }
 
 impl Default for ParserLimits {
@@ -172,6 +177,7 @@ impl Default for ParserLimits {
             max_actions: 64,
             max_messages: 64,
             max_message_chars: 1000,
+            max_recipient_bytes: 64,
         }
     }
 }
@@ -311,6 +317,8 @@ impl AgentResponseParser {
                 let mut messages = Vec::with_capacity(elements.len());
                 for element in elements {
                     match serde_json::from_value::<Message>(element) {
+                        Ok(message)
+                            if message.to.as_str().len() > self.limits.max_recipient_bytes => {}
                         Ok(mut message) => {
                             self.cap_text(&mut message.text);
                             messages.push(message);
@@ -355,6 +363,11 @@ impl AgentResponseParser {
             .unwrap_or(UNKNOWN_TYPE_LABEL)
             .to_owned();
         match serde_json::from_value::<Action>(element) {
+            Ok(Action::SendMessage { to, .. })
+                if to.as_str().len() > self.limits.max_recipient_bytes =>
+            {
+                Action::unknown(clip_label(&label))
+            }
             Ok(Action::SendMessage { to, mut text }) => {
                 self.cap_text(&mut text);
                 Action::SendMessage { to, text }

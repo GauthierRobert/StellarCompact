@@ -57,6 +57,7 @@ pub fn routes() -> Router<AppState> {
         .route("/games/{gameId}/start", post(start))
         .route("/games/{gameId}/pause", post(pause))
         .route("/games/{gameId}/resume", post(resume))
+        .route("/games/{gameId}/access", get(access))
         .route("/games/{gameId}/state", get(state_view))
         .route("/games/{gameId}/events", get(events))
         .route("/games/{gameId}/leaderboard", get(leaderboard))
@@ -110,6 +111,13 @@ fn optional_json<T: serde::de::DeserializeOwned + Default>(body: &Bytes) -> Resu
     })
 }
 
+/// Longest `joinCode` looked at (a real one is 16 characters).
+const MAX_JOIN_CODE_BYTES: usize = 64;
+
+fn invalid_body() -> ApiError {
+    ApiError::bad_request("the request body is not a valid JSON object for this endpoint")
+}
+
 /// Applies `auth.require_login_for_writes`.
 fn writer(state: &AppState, principal: Option<Principal>) -> Result<Option<String>, ApiError> {
     match principal {
@@ -132,6 +140,7 @@ struct CreateBody {
     victory_condition: Option<String>,
     balance_profile: Option<String>,
     seats: Option<Vec<String>>,
+    join_policy: Option<String>,
 }
 
 /// `POST /api/games`
@@ -172,6 +181,7 @@ async fn create(
             seats: body.seats.unwrap_or_default(),
             created_by,
             demo: false,
+            join_policy: body.join_policy,
         })
         .await?;
     Ok((StatusCode::CREATED, ApiJson(summary)).into_response())
@@ -219,6 +229,16 @@ async fn summary(
 ) -> Result<Response, ApiError> {
     let live = state.matches.entry_by_str(&game_id).await?;
     Ok(ApiJson(live.published().summary(&live.meta)).into_response())
+}
+
+/// `GET /api/games/{gameId}/access` — what the caller may do with the match.
+async fn access(
+    State(state): State<AppState>,
+    MaybePrincipal(principal): MaybePrincipal,
+    ApiPath(game_id): ApiPath<String>,
+) -> Result<Response, ApiError> {
+    let principal = principal.as_ref().map(|p| p.name.as_str());
+    Ok(ApiJson(state.matches.access(&game_id, principal).await?).into_response())
 }
 
 /// `POST /api/games/{gameId}/start`
@@ -385,10 +405,25 @@ async fn attach(
             "an authenticated principal is required to attach a Sovereign configuration",
         ));
     };
-    let draft: SovereignDraft = optional_json(&body)?;
+    // `joinCode` rides in the same object as the configuration but is not part of it.
+    let mut body: Value = if body.iter().all(u8::is_ascii_whitespace) {
+        Value::Object(serde_json::Map::new())
+    } else {
+        serde_json::from_slice(&body).map_err(|_| invalid_body())?
+    };
+    let join_code = match body
+        .as_object_mut()
+        .ok_or_else(invalid_body)?
+        .remove("joinCode")
+    {
+        None | Some(Value::Null) => None,
+        Some(Value::String(code)) if code.len() <= MAX_JOIN_CODE_BYTES => Some(code),
+        Some(_) => return Err(ApiError::bad_request("joinCode must be a short string")),
+    };
+    let draft: SovereignDraft = serde_json::from_value(body).map_err(|_| invalid_body())?;
     let attached = state
         .matches
-        .attach(&game_id, &principal.name, draft)
+        .attach(&game_id, &principal.name, draft, join_code.as_deref())
         .await?;
     Ok((StatusCode::CREATED, ApiJson(attached)).into_response())
 }

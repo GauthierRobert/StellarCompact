@@ -430,3 +430,86 @@ impl Sovereign for Talker {
         )
     }
 }
+
+/// Regression (security review, finding 3): an inbox large enough to push the prompt over
+/// the model's budget used to fail prompt assembly, and the seat Held. What other seats
+/// write must never cost a seat its turn: the prompt is assembled without the inbox instead.
+#[tokio::test(start_paused = true)]
+async fn an_oversized_inbox_never_costs_the_seat_its_turn() {
+    use stellar_orchestrator::view::{Inbox, InboxMessage, WorldViewBuilder};
+
+    let model = Arc::new(ScriptedChatModel::new([reply(vec![], vec![build_mine()])]));
+    let bare = PromptAssembler::new(PromptBudget::DISABLED)
+        .assemble(
+            &config(),
+            &WorldViewBuilder::build_with_profile(
+                &state(),
+                &SystemAdjacency::none(),
+                &beta(),
+                &[],
+                &BalanceProfile::small_default(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    // A budget the view alone fits in, with little to spare.
+    let budget = PromptBudget::of(bare.estimated_tokens + 50);
+    let seat = LlmSeat::new(
+        beta(),
+        config(),
+        None,
+        Arc::new(ChatModelRegistry::uniform(
+            "scripted",
+            Arc::clone(&model) as _,
+            4,
+        )),
+        Arc::new(PromptAssembler::new(budget)),
+        Arc::new(ActionValidationLoop::new(AgentResponseParser::default())),
+    );
+    let flood: Vec<InboxMessage> = (0..64)
+        .map(|_| InboxMessage::new(alpha(), "FLOOD ".repeat(600), 0))
+        .collect();
+    let inbox = Inbox::from_map([(beta(), flood)].into_iter().collect());
+    let seats = [
+        SeatHandle::scripted(ScriptedSovereign::new(alpha())),
+        SeatHandle::new(seat),
+    ];
+    let result = orchestrator(0)
+        .run_tick(&seats, ctx(state()).with_inbox(inbox))
+        .await
+        .unwrap();
+
+    assert!(result.holds.is_empty(), "{:?}", result.holds);
+    assert_eq!(model.call_count(), 1, "the model was asked");
+    assert_eq!(actions_of(&result, &beta()), [&build_mine()]);
+    assert!(!model.prompt_text(0).contains("FLOOD"));
+}
+
+/// Regression (security review, finding 5): the model seats of one match share that
+/// match's model-call budget, so one match cannot hold every provider slot.
+#[tokio::test(start_paused = true)]
+async fn model_seats_of_a_match_share_its_gate_and_hold_when_it_never_opens() {
+    let model = Arc::new(ScriptedChatModel::new([reply(vec![], vec![build_mine()])]));
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
+    // Another seat of the same match is mid-call and keeps the only slot.
+    let busy = Arc::clone(&gate).acquire_owned().await.unwrap();
+    let seats = [
+        SeatHandle::scripted(ScriptedSovereign::new(alpha())),
+        SeatHandle::new(llm_seat(&model).with_match_gate(Arc::clone(&gate))),
+    ];
+    let result = orchestrator(0)
+        .run_tick(&seats, ctx(state()))
+        .await
+        .unwrap();
+    assert_eq!(model.call_count(), 0, "no slot, no model call");
+    assert!(actions_of(&result, &beta()).is_empty(), "the seat held");
+
+    drop(busy);
+    let result = orchestrator(0)
+        .run_tick(&seats, ctx(state()))
+        .await
+        .unwrap();
+    assert_eq!(model.call_count(), 1);
+    assert_eq!(actions_of(&result, &beta()), [&build_mine()]);
+    assert_eq!(gate.available_permits(), 1, "the slot is returned");
+}

@@ -116,14 +116,14 @@ async fn stores(settings: &Settings) -> Vec<StoreVariant> {
 const FOUR_BOTS: [&str; 4] = ["SCRIPTED", "AGGRESSIVE", "SCRIPTED", "AGGRESSIVE"];
 
 fn four_bots(seed: i64, interval_ms: u64) -> Value {
-    json!({ "seed": seed, "factionCount": 4, "seats": FOUR_BOTS, "tickIntervalMs": interval_ms })
+    json!({ "seed": seed, "factionCount": 4, "seats": FOUR_BOTS, "tickIntervalMs": interval_ms, "joinPolicy": "open" })
 }
 
 /// Four aggressive bots: wars and eliminations, and a match that lasts (it usually runs to the
 /// profile's hard tick limit), so there is room to interrupt it.
 fn long_match(seed: i64, interval_ms: u64) -> Value {
     let seats = ["AGGRESSIVE"; 4];
-    json!({ "seed": seed, "factionCount": 4, "seats": seats, "tickIntervalMs": interval_ms })
+    json!({ "seed": seed, "factionCount": 4, "seats": seats, "tickIntervalMs": interval_ms, "joinPolicy": "open" })
 }
 
 async fn start(app: &App, user: &str, id: &str) {

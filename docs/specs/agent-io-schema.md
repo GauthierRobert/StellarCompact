@@ -226,6 +226,30 @@ price, or over the order cap.
 messages and validated `SendMessage` actions — is routed, with its sender, into the tick's
 `outbox`; the match loop delivers it as the next tick's `inbox[]`. A message is delivered once.
 
+**Inbox bounds (🔒 no seat can flood another seat's prompt).** `inbox[]` is the one place where
+text written by *other* agents enters a Sovereign's prompt, so it is bounded where it is routed
+(orchestrator `InboxLimits`, filled from the server's `[tick]` section — rule 6):
+
+| bound | key (default) | over it |
+| --- | --- | --- |
+| recipient | — | mail is delivered **only to seated factions**; a message to any other id (unknown, invented, over-long) is dropped. The parser additionally drops a message whose `to` exceeds 64 bytes (`ParserLimits.max_recipient_bytes`; a `SendMessage` action becomes the inert `Unknown` sentinel) |
+| text per message | 4000 UTF-16 units (`MESSAGE_TEXT_CAP`; model output is already cut to 1000 characters by the parser) | cut at a character boundary |
+| messages per sender, per recipient, per tick | `tick.inbox_max_messages_per_sender` (4) | the sender's later messages of that tick are dropped |
+| messages per inbox | `tick.inbox_max_messages` (64) | later messages are dropped |
+| total text per inbox | `tick.inbox_max_chars` (4000 UTF-16 units) | the inbox is trimmed **fairly per sender** |
+
+*Fair trimming* is water-filling: every sender present in the inbox is entitled to an equal share
+of the budget; share a sender does not use is handed to the others; a sender over its share loses
+its **newest** text first (the last message is cut, then dropped). A flood therefore costs the
+flooder its own words and nobody else's. The rule is a pure function of the inbox contents
+(deterministic; nothing here is engine state or part of the state hash).
+
+**An oversized inbox never costs a seat its turn.** If the assembled prompt is still over the
+model's budget (`agent.max_prompt_tokens`) with the inbox in it, the `LlmSeat` assembles it again
+**without the inbox** and plays the tick; only a view that does not fit on its own is a prompt
+error (→ Hold). (Previously any over-budget prompt was `BudgetExceeded` → Hold, so a rival could
+silence a Sovereign by writing to it.)
+
 Design rules carried from §1: own state full; neighbours **fog-limited to ownership + rough strength only** (no hidden enemy state); compact (small lists, top-of-book elsewhere). The type is a plain owned value passed by shared reference (`&WorldView`), so a `WorldView` handed to a (possibly slow, possibly remote) Sovereign cannot be mutated under the orchestrator.
 
 **`NeighbourView` frontier/colonise fields (E10-01).** Three additive, fog-safe fields end the scripted bot's Explore busy-loop (finding F1) and enable colonisation:

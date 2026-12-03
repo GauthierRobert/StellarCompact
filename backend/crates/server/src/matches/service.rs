@@ -34,9 +34,12 @@ use uuid::Uuid;
 use super::{
     actor::{Actor, ActorInit, Command, Exit, STOP_TIMEOUT, advance},
     bootstrap::{self, GalaxySize, MAX_FACTIONS, MIN_FACTIONS},
-    model::{GalaxyDto, GameSummaryDto, Head, MatchMeta, MatchParams, PublishedMatch, public_tick},
+    model::{
+        CreatedMatchDto, GalaxyDto, GameSummaryDto, Head, JoinPolicy, MatchAccessDto, MatchMeta,
+        MatchParams, PublishedMatch, public_tick,
+    },
     replay::ReplayCache,
-    seats::{AgentRuntime, build_seat, parse_seats},
+    seats::{AgentRuntime, SeatType, build_seat, parse_seats},
     store::{
         FactionConfig, GameSummary, MAX_GAMES_PAGE, MatchStore, NewMatch, NewSeat, StateSnapshot,
         StoreConflict, StoreError,
@@ -58,6 +61,8 @@ pub const DEFAULT_BALANCE_PROFILE: &str = "small-default";
 pub const DEFAULT_FACTION_COUNT: usize = 2;
 /// How often idle matches are swept from memory.
 const JANITOR_PERIOD: Duration = Duration::from_secs(30);
+/// Idle matches retired per janitor pass.
+const RETIRE_BATCH: u32 = 64;
 /// Distinct creation rate-limit keys remembered at once (see [`KeyedLimiter`]: a full table
 /// recycles its least recently seen bucket, it never refuses a key).
 const MAX_LIMITER_KEYS: usize = 10_000;
@@ -294,6 +299,7 @@ impl MatchService {
                 running: Arc::new(AtomicUsize::new(0)),
                 tasks: TaskTracker::new(),
                 limiter,
+                quota: tokio::sync::Mutex::new(()),
                 replay,
                 booted: AtomicBool::new(false),
                 epoch: Instant::now(),
@@ -670,7 +676,42 @@ fn decode_envelope(id: Uuid, messages: &Value) -> (Inbox, BTreeMap<String, Value
     (inbox, memory)
 }
 
-type ControlGuard = tokio::sync::OwnedMutexGuard<Control>;
+pub(super) type ControlGuard = tokio::sync::OwnedMutexGuard<Control>;
+
+/// Whether a match has left the lobby: nobody joins, and no seat changes hands, after this.
+pub(super) fn has_started(head: &GameSummary) -> bool {
+    head.committed_ticks > 0 || !matches!(head.status, GameStatus::Created | GameStatus::Lobby)
+}
+
+/// Whether Sovereign configuration is frozen: from the first start until the match is over.
+/// Pausing does not thaw it — a pause must not be a window for re-steering a Sovereign with
+/// what the public spectator stream showed.
+pub(super) fn directives_locked(head: &GameSummary) -> bool {
+    has_started(head) && !matches!(head.status, GameStatus::Concluded | GameStatus::Archived)
+}
+
+/// `LLM` seats of a stored match, from its creation parameters.
+fn llm_seats_of(head: &GameSummary) -> usize {
+    head.params
+        .get("seats")
+        .and_then(Value::as_array)
+        .map_or(0, |seats| {
+            seats
+                .iter()
+                .filter(|seat| seat.as_str() == Some(SeatType::Llm.name()))
+                .count()
+        })
+}
+
+/// A fresh invite secret: 80 bits from the OS random source as 16 characters of RFC 4648
+/// base32 (`[A-Z2-7]`, easy to read out and to paste).
+fn new_join_code() -> String {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let bits = Uuid::new_v4().as_u128() ^ Uuid::new_v4().as_u128().rotate_left(64);
+    (0..16)
+        .map(|i| char::from(ALPHABET[((bits >> (i * 5)) & 31) as usize]))
+        .collect()
+}
 
 /// Who is asking for a lifecycle change.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -683,7 +724,10 @@ pub enum Caller {
 
 impl MatchService {
     /// The entry of a match with its control lock held.
-    async fn with_control(&self, id: Uuid) -> Result<(Arc<LiveMatch>, ControlGuard), ApiError> {
+    pub(super) async fn with_control(
+        &self,
+        id: Uuid,
+    ) -> Result<(Arc<LiveMatch>, ControlGuard), ApiError> {
         loop {
             let live = self.entry(id).await?;
             let control = Arc::clone(&live.control).lock_owned().await;
@@ -734,11 +778,19 @@ impl MatchService {
 
     /// The unfinished matches `creator` already has, for quota checks (at most the cap + 1).
     async fn unfinished_of(&self, creator: &str) -> Result<Vec<GameSummary>, ApiError> {
-        let cap = self.inner.deps.settings.matches.max_unfinished_per_principal;
+        let cap = self
+            .inner
+            .deps
+            .settings
+            .matches
+            .max_unfinished_per_principal;
         self.inner
             .deps
             .store
-            .unfinished_created_by(creator, u32::try_from(cap).unwrap_or(u32::MAX).saturating_add(1))
+            .unfinished_created_by(
+                creator,
+                u32::try_from(cap).unwrap_or(u32::MAX).saturating_add(1),
+            )
             .await
             .map_err(store_error)
     }
@@ -980,40 +1032,83 @@ impl MatchService {
         detached(async move { this.resume_inner(id, &caller).await }).await
     }
 
-    /// Only the creator or a seat owner may drive a match. When `auth.require_login_for_writes`
-    /// is off, a match nobody is recorded as having created is open to anyone.
-    async fn authorize_control(&self, live: &LiveMatch, caller: &Caller) -> Result<(), ApiError> {
+    /// Whether `principal` may start, pause and resume `meta`'s match: its creator, or an
+    /// operator. Owning a seat grants nothing. A match nobody is recorded as having created
+    /// is open to anyone only in development (`auth.require_login_for_writes = false`) and
+    /// never when it is the demo match.
+    pub(super) fn may_control(&self, meta: &MatchMeta, principal: Option<&str>) -> bool {
+        if principal.is_some_and(|p| self.is_admin(p)) {
+            return true;
+        }
+        match (&meta.created_by, principal) {
+            (Some(creator), Some(principal)) => creator == principal,
+            (Some(_), None) => false,
+            (None, _) => !meta.demo && !self.inner.deps.settings.auth.require_login_for_writes,
+        }
+    }
+
+    fn authorize_control(&self, live: &LiveMatch, caller: &Caller) -> Result<(), ApiError> {
         let principal = match caller {
             Caller::System => return Ok(()),
             Caller::Request(principal) => principal.as_deref(),
         };
-        let open = !self.inner.deps.settings.auth.require_login_for_writes
-            && live.meta.created_by.is_none();
-        if open {
-            return Ok(());
+        if self.may_control(&live.meta, principal) {
+            Ok(())
+        } else if principal.is_none() {
+            Err(ApiError::unauthorized("authentication is required"))
+        } else {
+            Err(ApiError::forbidden(
+                "only the creator of this match may start, pause or resume it",
+            ))
         }
-        let Some(principal) = principal else {
-            return Err(ApiError::unauthorized("authentication is required"));
+    }
+
+    /// The quota guard of a `start`/`resume` asked for by a request: the creator's running
+    /// matches are counted under the lock the status write is made under.
+    async fn running_quota(
+        &self,
+        live: &LiveMatch,
+        caller: &Caller,
+    ) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>, ApiError> {
+        let metered = match (caller, &live.meta.created_by) {
+            (Caller::Request(_), Some(creator)) if !live.meta.demo && !self.is_admin(creator) => {
+                creator
+            }
+            _ => return Ok(None),
         };
-        if live.meta.created_by.as_deref() == Some(principal) {
-            return Ok(());
-        }
-        let seats = self
+        let guard = self.inner.quota.lock().await;
+        self.check_running_quota(metered).await?;
+        Ok(Some(guard))
+    }
+
+    /// What `principal` may do with a match (`GET /api/games/{id}/access`).
+    ///
+    /// # Errors
+    /// `404`, or `503` when the store is unavailable.
+    pub async fn access(
+        &self,
+        game_id: &str,
+        principal: Option<&str>,
+    ) -> Result<MatchAccessDto, ApiError> {
+        let live = self.entry_by_str(game_id).await?;
+        let head = self
             .inner
             .deps
             .store
-            .seats(live.meta.id)
+            .get(live.meta.id)
             .await
             .map_err(store_error)?;
-        if seats
-            .iter()
-            .any(|s| s.owner_principal.as_deref() == Some(principal))
-        {
-            return Ok(());
-        }
-        Err(ApiError::forbidden(
-            "only the match creator or a seat owner may control this match",
-        ))
+        let is_creator = principal.is_some() && live.meta.created_by.as_deref() == principal;
+        let sees_code = is_creator || principal.is_some_and(|p| self.is_admin(p));
+        Ok(MatchAccessDto {
+            game_id: live.meta.game_id.clone(),
+            join_policy: live.meta.join_policy.name(),
+            joinable: !has_started(&head),
+            directives_locked: directives_locked(&head),
+            is_creator,
+            can_control: self.may_control(&live.meta, principal),
+            join_code: live.meta.join_code.clone().filter(|_| sees_code),
+        })
     }
 
     fn claim_slot(&self) -> Result<RunningSlot, ApiError> {
@@ -1043,7 +1138,7 @@ impl MatchService {
 
     async fn start_inner(&self, id: Uuid, caller: &Caller) -> Result<GameSummaryDto, ApiError> {
         let (live, mut control) = self.with_control(id).await?;
-        self.authorize_control(&live, caller).await?;
+        self.authorize_control(&live, caller)?;
         let store = &self.inner.deps.store;
         let mut head = store.get(id).await.map_err(store_error)?;
         if !matches!(head.status, GameStatus::Created | GameStatus::Lobby) {
@@ -1052,6 +1147,7 @@ impl MatchService {
                 head.status
             )));
         }
+        let _quota = self.running_quota(&live, caller).await?;
         let slot = self.claim_slot()?;
         if head.status == GameStatus::Created {
             head = store
@@ -1069,7 +1165,7 @@ impl MatchService {
 
     async fn pause_inner(&self, id: Uuid, caller: &Caller) -> Result<GameSummaryDto, ApiError> {
         let (live, mut control) = self.with_control(id).await?;
-        self.authorize_control(&live, caller).await?;
+        self.authorize_control(&live, caller)?;
         let store = &self.inner.deps.store;
         let head = store.get(id).await.map_err(store_error)?;
         if head.status != GameStatus::Running {
@@ -1106,11 +1202,12 @@ impl MatchService {
 
     async fn resume_inner(&self, id: Uuid, caller: &Caller) -> Result<GameSummaryDto, ApiError> {
         let (live, mut control) = self.with_control(id).await?;
-        self.authorize_control(&live, caller).await?;
+        self.authorize_control(&live, caller)?;
         let store = &self.inner.deps.store;
         let head = store.get(id).await.map_err(store_error)?;
         match head.status {
             GameStatus::Paused => {
+                let _quota = self.running_quota(&live, caller).await?;
                 let slot = self.claim_slot()?;
                 store
                     .update_status(id, GameStatus::Running, head.version)
@@ -1175,13 +1272,18 @@ impl MatchService {
         }
         self.hydrate_ownership(&stored);
 
+        // One model-call budget per match: its seats queue behind each other, not in front
+        // of other matches.
+        let gate = Arc::new(tokio::sync::Semaphore::new(
+            deps.settings.agent.max_concurrency_per_match.max(1),
+        ));
         let mut seats: Vec<SeatHandle> = Vec::with_capacity(live.meta.seats.len());
         for seat in &live.meta.seats {
             let row = stored
                 .seats
                 .iter()
                 .find(|row| row.seat_id == seat.faction.as_str());
-            let handle = build_seat(&seat.faction, seat.seat_type, row, &deps.agents);
+            let handle = build_seat(&seat.faction, seat.seat_type, row, &deps.agents, &gate);
             if let Some(memory) = stored.seat_memory.get(seat.faction.as_str())
                 && let Err(error) = handle.restore(memory).await
             {
@@ -1246,16 +1348,6 @@ impl MatchService {
         );
     }
 
-    /// Tells a running loop that a seat's stored configuration changed.
-    pub(super) async fn notify_seat_changed(&self, live: &LiveMatch, seat_id: &str) {
-        let control = live.control.lock().await;
-        if let Some(actor) = control.actor.as_ref().filter(|a| !a.task.is_finished()) {
-            let _ = actor
-                .commands
-                .try_send(Command::SeatChanged(seat_id.to_owned()));
-        }
-    }
-
     // ---- listing -----------------------------------------------------------------
 
     /// The `GameSummary` of a stored head (no state is loaded).
@@ -1285,6 +1377,10 @@ impl MatchService {
             size: text("size").unwrap_or(GalaxySize::Small.name()).to_owned(),
             galaxy_shape: shape.name(),
             galaxy: GalaxyDto::of(shape),
+            join_policy: text("joinPolicy")
+                .and_then(JoinPolicy::from_name)
+                .unwrap_or_default()
+                .name(),
         }
     }
 
@@ -1413,6 +1509,7 @@ impl MatchService {
                 seats: Vec::new(),
                 created_by: None,
                 demo: true,
+                join_policy: None,
             })
             .await?;
         self.start(live.meta.id, Caller::System).await?;
@@ -1430,6 +1527,7 @@ impl MatchService {
                 () = self.inner.deps.shutdown.cancelled() => break,
                 _ = tick.tick() => {
                     self.evict(idle, usize::MAX);
+                    self.retire_idle().await;
                     // Reconcile matches whose loop stopped on a failed tick.
                     let stale: Vec<Arc<LiveMatch>> = self
                         .live_read()
@@ -1442,6 +1540,94 @@ impl MatchService {
                     }
                 }
             }
+        }
+    }
+
+    /// Retires matches that are not ticking and have not changed for
+    /// `matches.idle_archive_after`: a never-started one is deleted (it has no history), a
+    /// paused one is concluded and archived (its replay is kept). Returns how many.
+    pub async fn retire_idle(&self) -> usize {
+        let ttl = self.inner.deps.settings.matches.idle_archive_after;
+        if ttl.is_zero() {
+            return 0;
+        }
+        let now: chrono::DateTime<chrono::Utc> = self.inner.deps.clock.now().into();
+        let Some(cutoff) = chrono::Duration::from_std(ttl)
+            .ok()
+            .and_then(|ttl| now.checked_sub_signed(ttl))
+        else {
+            return 0;
+        };
+        let store = &self.inner.deps.store;
+        let idle = match store.list_idle(cutoff, RETIRE_BATCH).await {
+            Ok(idle) => idle,
+            Err(error) => {
+                tracing::warn!(%error, "could not list idle matches");
+                return 0;
+            }
+        };
+        let mut retired = 0;
+        for stale in idle {
+            if stale.params.get("demo").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            match self.retire(stale.id, cutoff).await {
+                Ok(true) => retired += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(game_id = %stale.id, %error, "an idle match could not be retired");
+                }
+            }
+        }
+        if retired > 0 {
+            metrics::counter!(telemetry::MATCHES_RETIRED_TOTAL).increment(retired as u64);
+            tracing::info!(retired, "idle matches retired");
+        }
+        retired
+    }
+
+    async fn retire(
+        &self,
+        id: Uuid,
+        cutoff: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, ApiError> {
+        let (live, mut control) = self.with_control(id).await?;
+        let store = &self.inner.deps.store;
+        // Re-read under the control lock: the match may have been started meanwhile.
+        let head = store.get(id).await.map_err(store_error)?;
+        if head.updated_at >= cutoff || control.actor_alive() {
+            return Ok(false);
+        }
+        match head.status {
+            GameStatus::Created | GameStatus::Lobby if head.committed_ticks == 0 => {
+                store.delete_match(id).await.map_err(store_error)?;
+                control.evicted = true;
+                self.live_write().remove(&id);
+                self.inner.deps.ownership.clear_game(&live.meta.game_id);
+                self.inner.replay.forget(id);
+                metrics::gauge!(telemetry::MATCHES_LOADED).set(self.loaded_count() as f64);
+                tracing::info!(game_id = %id, "idle match that never started deleted");
+                Ok(true)
+            }
+            GameStatus::Paused => {
+                let head = store
+                    .update_status(id, GameStatus::Concluded, head.version)
+                    .await
+                    .map_err(store_error)?;
+                let head = store
+                    .update_status(id, GameStatus::Archived, head.version)
+                    .await
+                    .map_err(store_error)?;
+                let snapshot = live
+                    .published()
+                    .with_status(GameStatus::Archived, head.version);
+                let tick = snapshot.tick;
+                live.publish(snapshot);
+                self.heartbeat(&live.meta.game_id, tick, GameStatus::Archived);
+                tracing::info!(game_id = %id, "idle paused match archived");
+                Ok(true)
+            }
+            _ => Ok(false),
         }
     }
 

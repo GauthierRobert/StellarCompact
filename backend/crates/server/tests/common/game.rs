@@ -29,6 +29,10 @@ pub fn fast_settings() -> Settings {
     settings.matches.min_tick_interval = Duration::from_millis(1);
     settings.matches.create_per_minute = 100_000;
     settings.matches.max_running = 256;
+    // Tests create many matches as one user; the quota tests lower these again.
+    settings.matches.max_running_per_principal = 256;
+    settings.matches.max_unfinished_per_principal = 10_000;
+    settings.matches.max_llm_seats_per_principal = 10_000;
     settings.tick.negotiation_timeout = Duration::from_millis(500);
     settings.tick.action_timeout = Duration::from_millis(500);
     settings

@@ -49,7 +49,7 @@ async fn llm_match(app: &App, interval_ms: u64) -> (String, String) {
     let id = app
         .create(
             "alice",
-            &json!({ "seed": 5, "seats": ["LLM", "SCRIPTED"], "tickIntervalMs": interval_ms }),
+            &json!({ "seed": 5, "seats": ["LLM", "SCRIPTED"], "tickIntervalMs": interval_ms, "joinPolicy": "open" }),
         )
         .await;
     let attached = app

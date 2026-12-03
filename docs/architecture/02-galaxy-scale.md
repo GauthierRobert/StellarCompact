@@ -184,6 +184,8 @@ Scripted through the real input path (wheel + drag): whole galaxy → one star a
 
 (Per-phase rows and the remaining rows are run 1 of `colossal`; run 2 was within noise on every counter: 4 102 requests, 12.5 MB, heap peak 46.8 MB.) All runs: zero page errors, zero failed tiles, no bound violated. The frame-time difference (≈ 17 ms at p50) is the extra primitives of the aggregate views (≈ 11 500 instances against ≈ 700) under software rasterisation; at star-list and deep zooms the two galaxies are indistinguishable (100 ms p50 each).
 
+**After the visual-quality pass** (physical detail ramps, view-following mid-zoom haze, spacing-sized impostors, a third dive into the match's home system; machine shared with other builds, load ≈ 3): `small` 117 / 167 / 200 / 267 ms (p50 / p95 / p99 / max), `colossal` 133 / 200 / 250 / 350 ms; aggregate-zoom pans 100 ms p50 (`small`) vs 167 ms (`colossal`). The richer intermediate-zoom haze costs roughly 15–50 ms per frame of software rasterisation at aggregate zooms; star-list and deep zooms stay within ~15 ms of `small`. Counters unchanged in kind: caches at their caps (256 / 384), ≤ 64 tiles and ≤ 7 680 stars + 3 840 impostors per view, ≤ 69 requests in flight, heap peak 59 MB, and no tile is requested for a placeholder seed any more.
+
 What this shows: frame time, tiles held, requests on the wire and tiles per view are the same order for 683 stars and 2.9 billion — they are bounded by the screen and the caches. What it does not show: real-GPU frame rates (not measurable here), or behaviour on a slow network (localhost).
 
 ### 9.7 Known limits

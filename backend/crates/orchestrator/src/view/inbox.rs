@@ -1,6 +1,6 @@
 //! The negotiation inbox carried between rounds and across ticks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +19,15 @@ pub struct InboxLimits {
     pub max_messages_per_recipient: usize,
     /// Longest message text kept, in UTF-16 code units; longer text is cut.
     pub max_text_units: usize,
+    /// Most messages one sender may put into one recipient's inbox in one tick; the rest
+    /// are dropped. Stops a single seat from filling a rival's inbox before anyone else
+    /// has spoken.
+    pub max_messages_per_sender: usize,
+    /// Total text one recipient's inbox may hold, in UTF-16 code units. Over it, the inbox
+    /// is trimmed *fairly per sender* (see [`Inbox::route_seated`]): whoever wrote the most
+    /// is cut first, so a flood costs the flooder, never the other senders — and the inbox
+    /// can never push its reader's prompt over the model's budget.
+    pub max_inbox_units: usize,
 }
 
 impl InboxLimits {
@@ -26,15 +35,20 @@ impl InboxLimits {
     pub const UNLIMITED: Self = Self {
         max_messages_per_recipient: usize::MAX,
         max_text_units: usize::MAX,
+        max_messages_per_sender: usize::MAX,
+        max_inbox_units: usize::MAX,
     };
 }
 
 impl Default for InboxLimits {
-    /// 64 messages per recipient, text capped like a `SendMessage` action.
+    /// 64 messages per recipient, text capped like a `SendMessage` action, 4 messages per
+    /// sender per recipient per tick, 4000 code units per inbox.
     fn default() -> Self {
         Self {
             max_messages_per_recipient: 64,
             max_text_units: MESSAGE_TEXT_CAP,
+            max_messages_per_sender: 4,
+            max_inbox_units: 4000,
         }
     }
 }
@@ -103,15 +117,58 @@ impl Inbox {
     /// character boundary and messages past a recipient's quota are dropped.
     #[must_use]
     pub fn route_within(
-        mut self,
+        self,
         from: &FactionId,
         messages: &[Message],
         sent_tick: i64,
         limits: InboxLimits,
     ) -> Self {
+        self.route_filtered(from, messages, sent_tick, limits, None)
+    }
+
+    /// [`route_within`](Self::route_within), delivering only to `seated` factions: a
+    /// message addressed to anyone else (a typo, an invented or over-long id) is dropped
+    /// instead of growing a mailbox nobody reads.
+    ///
+    /// Bounds, in order: the per-message text cap; `max_messages_per_sender` messages from
+    /// this sender to one recipient in this tick; `max_messages_per_recipient` in total;
+    /// then the recipient's inbox is trimmed to `max_inbox_units` **fairly per sender**:
+    /// every sender is entitled to an equal share of the budget, unused share is handed to
+    /// the others (water-filling), and a sender over its share loses its newest text first.
+    /// Deterministic: it depends only on the inbox contents.
+    #[must_use]
+    pub fn route_seated(
+        self,
+        from: &FactionId,
+        messages: &[Message],
+        sent_tick: i64,
+        limits: InboxLimits,
+        seated: &BTreeSet<FactionId>,
+    ) -> Self {
+        self.route_filtered(from, messages, sent_tick, limits, Some(seated))
+    }
+
+    fn route_filtered(
+        mut self,
+        from: &FactionId,
+        messages: &[Message],
+        sent_tick: i64,
+        limits: InboxLimits,
+        seated: Option<&BTreeSet<FactionId>>,
+    ) -> Self {
+        let mut touched: BTreeSet<&FactionId> = BTreeSet::new();
         for message in messages {
+            if seated.is_some_and(|seated| !seated.contains(&message.to)) {
+                continue;
+            }
             let slot = self.by_recipient.entry(message.to.clone()).or_default();
-            if slot.len() >= limits.max_messages_per_recipient {
+            let from_sender = slot
+                .iter()
+                .filter(|held| held.tick == sent_tick && &held.from == from)
+                .count();
+            if from_sender >= limits.max_messages_per_sender
+                || slot.len() >= limits.max_messages_per_recipient
+            {
                 continue;
             }
             slot.push(InboxMessage::new(
@@ -119,6 +176,14 @@ impl Inbox {
                 truncate_utf16(&message.text, limits.max_text_units),
                 sent_tick,
             ));
+            touched.insert(&message.to);
+        }
+        if limits.max_inbox_units != usize::MAX {
+            for recipient in touched {
+                if let Some(slot) = self.by_recipient.get_mut(recipient) {
+                    trim_fairly(slot, limits.max_inbox_units);
+                }
+            }
         }
         self
     }
@@ -135,6 +200,53 @@ impl Inbox {
                 inbox.route(from, messages, sent_tick)
             })
     }
+}
+
+fn units(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// Trims one inbox to `budget` UTF-16 code units, fairly per sender (water-filling).
+fn trim_fairly(slot: &mut Vec<InboxMessage>, budget: usize) {
+    let mut totals: BTreeMap<FactionId, usize> = BTreeMap::new();
+    for message in slot.iter() {
+        *totals.entry(message.from.clone()).or_default() += units(&message.text);
+    }
+    if totals.values().sum::<usize>() <= budget {
+        return;
+    }
+    // The level: senders at or under it keep everything; the others are cut down to it.
+    let mut ascending: Vec<usize> = totals.values().copied().collect();
+    ascending.sort_unstable();
+    let mut remaining = budget;
+    let mut level = 0;
+    for (index, total) in ascending.iter().enumerate() {
+        let share = remaining / (ascending.len() - index);
+        if *total <= share {
+            remaining -= total;
+            level = level.max(*total);
+        } else {
+            level = share;
+            break;
+        }
+    }
+    // Oldest first: each over-level sender keeps its earliest text and loses its newest.
+    let mut kept: BTreeMap<FactionId, usize> = BTreeMap::new();
+    slot.retain_mut(|message| {
+        if totals.get(&message.from).copied().unwrap_or(0) <= level {
+            return true;
+        }
+        let used = kept.entry(message.from.clone()).or_default();
+        let room = level.saturating_sub(*used);
+        if room == 0 {
+            return false;
+        }
+        if units(&message.text) > room {
+            message.text = truncate_utf16(&message.text, room).to_owned();
+        }
+        *used += units(&message.text);
+        !message.text.is_empty()
+    });
 }
 
 /// The longest prefix of `text` that fits in `max_units` UTF-16 code units.

@@ -3,9 +3,14 @@
 #   docker compose up -d db          # just PostgreSQL (host port 5433) for `cargo run`
 #   docker compose up --build        # PostgreSQL + the server image (UI + API on :8080)
 #
-# The `app` service runs in DEV mode (username-only login, demo match autostarted).
-# For a real deployment set STELLAR_AUTH__JWT_SECRET (>= 32 random bytes) and leave
-# STELLAR_AUTH__DEV_LOGIN unset.
+# The `app` service runs in DEV mode (username-only login, demo match autostarted), so it
+# is published on the host's LOOPBACK only (127.0.0.1:8080). Dev login lets anyone who can
+# reach the port be any user: the server refuses to boot with it on a non-loopback bind
+# unless STELLAR_AUTH__DEV_LOGIN_ALLOW_PUBLIC=true — set here only because the container
+# binds 0.0.0.0 internally while the published port below stays loopback-only.
+# For a real deployment drop both DEV_LOGIN variables and either set
+# STELLAR_AUTH__JWT_SECRET (>= 32 random bytes) or configure an external issuer
+# (STELLAR_AUTH__ALGORITHM + STELLAR_AUTH__JWKS_URL, see backend/README.md).
 services:
   db:
     image: postgres:16-alpine
@@ -15,7 +20,7 @@ services:
       POSTGRES_PASSWORD: stellar
       POSTGRES_DB: stellar
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - stellar-db-data:/var/lib/postgresql/data
     healthcheck:
@@ -34,11 +39,12 @@ services:
     environment:
       STELLAR_DATABASE__URL: postgres://stellar:stellar@db:5432/stellar
       STELLAR_AUTH__DEV_LOGIN: "true"
+      STELLAR_AUTH__DEV_LOGIN_ALLOW_PUBLIC: "true"
       STELLAR_DEMO__AUTOSTART: "true"
       # Point at an Ollama (or any OpenAI-compatible) endpoint to enable LLM seats.
       STELLAR_AGENT__BASE_URL: ${STELLAR_AGENT__BASE_URL:-http://host.docker.internal:11434}
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
 
 volumes:
   stellar-db-data:

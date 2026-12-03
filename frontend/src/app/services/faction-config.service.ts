@@ -60,10 +60,10 @@ export interface UpdateDirectivesRequest {
   customPersona?: string;
 }
 
-/** Structured error for the between-matches lifecycle gate (409). */
+/** Structured error for the lifecycle gate (409): frozen from first start to conclusion. */
 export class DirectivesLockedException extends Error {
   constructor() {
-    super('Faction directives are locked while the match is RUNNING.');
+    super('Faction directives are locked from the first start until the match concludes.');
     this.name = 'DirectivesLockedException';
   }
 }
@@ -98,14 +98,21 @@ export class FactionConfigService {
   }
 
   /**
-   * Attach a Sovereign config to the first free seat in the given game.
+   * Attach a Sovereign config to the first free seat in the given game — only
+   * possible before the match first starts. An `invite` match needs its
+   * `joinCode` unless the caller created it (403 otherwise).
    * Returns 201 AttachFactionResponse on success.
    */
-  async attach(gameId: string, body: CreateFactionRequest): Promise<AttachFactionResponse> {
+  async attach(
+    gameId: string,
+    body: CreateFactionRequest,
+    joinCode?: string,
+  ): Promise<AttachFactionResponse> {
+    const code = joinCode?.trim();
     return firstValueFrom(
       this.http.post<AttachFactionResponse>(
         `/api/games/${encodePathSegment(gameId)}/factions`,
-        body,
+        code ? { ...body, joinCode: code } : body,
         { headers: this.headers },
       ),
     );
@@ -125,8 +132,8 @@ export class FactionConfigService {
   }
 
   /**
-   * Update standing directives for a faction (between matches only).
-   * Throws DirectivesLockedException on 409 (match is RUNNING).
+   * Update standing directives for a faction (before the first start, or once
+   * the match has concluded). Throws DirectivesLockedException on 409.
    * Throws on 403 when the requester is not the owner.
    */
   async updateDirectives(

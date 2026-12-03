@@ -3,6 +3,7 @@ import { AuthService } from '../services/auth.service';
 import {
   MatchRestClientService,
   type FactionRow,
+  type MatchAccess,
 } from '../services/match-rest-client.service';
 import { MeRestClientService } from '../services/me-rest-client.service';
 import { ReplayClientService } from '../services/replay-client.service';
@@ -53,6 +54,8 @@ export class MatchSessionStore {
   private readonly _mode = signal<'live' | 'replay' | null>(null);
   private readonly _roster = signal<readonly FactionRow[]>([]);
   private readonly _mySeat = signal<string | null>(null);
+  /** The server's answer to "what may I do here?" (null until known / signed out). */
+  private readonly _access = signal<MatchAccess | null>(null);
   private readonly _lastMatch = signal<string>(readStored(LAST_MATCH_KEY));
   private readonly _replayLog = signal<readonly PublicEvent[]>([]);
   private readonly _replayBase = signal<readonly SystemOverlay[]>([]);
@@ -111,14 +114,19 @@ export class MatchSessionStore {
   });
 
   /**
-   * May the signed-in user start/pause/resume this match? The server is the
-   * authority (creator or seat owner; 403 otherwise) — this only decides
-   * whether to OFFER the control.
+   * May the signed-in user start/pause/resume this match? Only its creator (or
+   * an operator) may — owning a seat is not enough. The server is the authority
+   * (403 otherwise); this only decides whether to OFFER the control: the
+   * server's `/access` answer when known, else the "created in this browser" hint.
    */
   readonly canControl = computed<boolean>(() => {
     if (!this.auth.isAuthenticated() || !this._gameId()) return false;
-    return this.isOwner() || readCreated().includes(this._gameId());
+    const access = this._access();
+    if (access && access.gameId === this._gameId()) return access.canControl;
+    return readCreated().includes(this._gameId());
   });
+  /** What the server lets the signed-in user do with the open match (null if unknown). */
+  readonly access = this._access.asReadonly();
 
   /** Winner of a concluded match (rank 1), from the public roster. */
   readonly winner = computed<FactionRow | null>(() => {
@@ -182,6 +190,7 @@ export class MatchSessionStore {
       if (!this.auth.isAuthenticated() && untracked(() => this._mySeat()) !== null) {
         untracked(() => {
           this._mySeat.set(null);
+          this._access.set(null);
           this.ownerView.reset();
         });
       }
@@ -232,6 +241,7 @@ export class MatchSessionStore {
     this._mode.set(null);
     this._roster.set([]);
     this._mySeat.set(null);
+    this._access.set(null);
     this._replayLog.set([]);
     this._replayBase.set([]);
     this._tickSeenAt.set(0);
@@ -288,6 +298,13 @@ export class MatchSessionStore {
     }
     if (epoch !== this.epoch) return;
     this._mySeat.set(seat);
+    if (this.auth.isAuthenticated()) {
+      // Which controls to offer (creator/operator only). Never blocks the stream.
+      void this.rest
+        .fetchAccess(gameId)
+        .then((access) => epoch === this.epoch && this._access.set(access))
+        .catch(() => undefined);
+    }
     this.stomp.connect(seat ? { gameId, factionId: seat } : { gameId });
     if (seat) {
       try {
@@ -425,11 +442,11 @@ function controlMessage(err: unknown): string {
     case 401:
       return 'Sign in to control this match.';
     case 403:
-      return 'Only the match creator or a seat owner can do that.';
+      return 'Only the creator of this match can start, pause or resume it.';
     case 409:
       return 'The match is not in a state that allows that.';
     case 429:
-      return 'Too many matches are running right now. Try again shortly.';
+      return 'You (or the server) have too many matches running. Pause or finish one, then try again.';
     default:
       return 'The server did not accept the request.';
   }

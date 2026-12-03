@@ -40,7 +40,8 @@ on_both_stores!(
     create_requires_login_and_reads_require_none,
     list_is_newest_first_and_filters_by_status,
     lifecycle_transitions_and_conflicts,
-    lifecycle_is_restricted_to_creator_and_seat_owners,
+    lifecycle_is_restricted_to_the_creator,
+    seats_are_taken_by_invitation_and_only_before_the_start,
     spectator_state_is_strictly_public,
     world_view_only_for_the_verified_seat_owner,
     events_page_with_a_forward_cursor,
@@ -374,26 +375,298 @@ async fn lifecycle_transitions_and_conflicts(app: App) {
         .ok(StatusCode::OK);
 }
 
-async fn lifecycle_is_restricted_to_creator_and_seat_owners(app: App) {
-    let id = app.create("alice", &fast(json!({}))).await;
+/// Regression (security review, finding 1): any logged-in user could claim a free seat of
+/// anyone's match, and any seat owner could start, pause and resume it.
+async fn lifecycle_is_restricted_to_the_creator(app: App) {
+    let id = app
+        .create("alice", &fast(json!({ "joinPolicy": "open" })))
+        .await;
     let start = format!("/api/games/{id}/start");
+    let access = |user: &'static str| {
+        let app = &app;
+        let path = format!("/api/games/{id}/access");
+        async move { app.get_as(user, &path).await.ok(StatusCode::OK) }
+    };
     app.call(Method::POST, &start, None, None)
         .await
         .problem(StatusCode::UNAUTHORIZED);
     app.post_empty("mallory", &start)
         .await
         .problem(StatusCode::FORBIDDEN);
-    // A seat owner may drive the match too.
+    // Owning a seat grants no control over the match.
     app.post("bob", &format!("/api/games/{id}/factions"), &json!({}))
         .await
         .ok(StatusCode::CREATED);
-    app.post_empty("bob", &start).await.ok(StatusCode::OK);
-    app.post_empty("mallory", &format!("/api/games/{id}/pause"))
+    app.post_empty("bob", &start)
         .await
         .problem(StatusCode::FORBIDDEN);
+    assert_eq!(app.summary(&id).await["status"], "CREATED");
+    assert_eq!(access("bob").await["canControl"], false);
+    assert_eq!(access("alice").await["canControl"], true);
+    assert_eq!(access("alice").await["isCreator"], true);
+
+    app.post_empty("alice", &start).await.ok(StatusCode::OK);
+    for action in ["pause", "resume"] {
+        for stranger in ["mallory", "bob"] {
+            app.post_empty(stranger, &format!("/api/games/{id}/{action}"))
+                .await
+                .problem(StatusCode::FORBIDDEN);
+        }
+    }
+    assert_eq!(app.summary(&id).await["status"], "RUNNING");
     app.post_empty("alice", &format!("/api/games/{id}/pause"))
         .await
         .ok(StatusCode::OK);
+    // An operator (`auth.admin_principals`) may control any match.
+    app.post_empty(common::ADMIN, &format!("/api/games/{id}/resume"))
+        .await
+        .ok(StatusCode::OK);
+    assert_eq!(access(common::ADMIN).await["canControl"], true);
+    assert_eq!(access(common::ADMIN).await["isCreator"], false);
+}
+
+/// Regression (security review, finding 1): seats are taken by invitation, and only before
+/// the match first starts.
+async fn seats_are_taken_by_invitation_and_only_before_the_start(app: App) {
+    // The default policy is `invite`; the code is returned once, to the creator.
+    let created = app
+        .post("alice", "/api/games", &fast(json!({ "factionCount": 3 })))
+        .await
+        .ok(StatusCode::CREATED);
+    let id = created["gameId"].as_str().expect("id").to_owned();
+    let code = created["joinCode"].as_str().expect("join code").to_owned();
+    assert_eq!(created["joinPolicy"], "invite");
+    assert_eq!(code.len(), 16);
+    assert!(
+        code.bytes()
+            .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b))
+    );
+    let attach = format!("/api/games/{id}/factions");
+    let access = format!("/api/games/{id}/access");
+
+    // The code is in no public payload, and only its creator (or an operator) can read it.
+    let summary = app.summary(&id).await;
+    assert_eq!(summary["joinPolicy"], "invite");
+    for public in [
+        summary.to_string(),
+        app.get("/api/games").await.ok(StatusCode::OK).to_string(),
+        app.get(&access).await.ok(StatusCode::OK).to_string(),
+        app.get_as("mallory", &access)
+            .await
+            .ok(StatusCode::OK)
+            .to_string(),
+        app.get(&format!("/api/games/{id}/factions"))
+            .await
+            .ok(StatusCode::OK)
+            .to_string(),
+    ] {
+        assert!(!public.contains(&code), "{public}");
+        assert!(!public.contains("joinCode"), "{public}");
+    }
+    assert_eq!(
+        app.get_as("alice", &access).await.ok(StatusCode::OK)["joinCode"],
+        code.as_str()
+    );
+    assert_eq!(
+        app.get_as(common::ADMIN, &access).await.ok(StatusCode::OK)["joinCode"],
+        code.as_str()
+    );
+
+    // Without the code — or with a wrong one — a stranger gets no seat.
+    for body in [
+        json!({}),
+        json!({ "joinCode": "AAAAAAAAAAAAAAAA" }),
+        json!({ "joinCode": "" }),
+        json!({ "joinCode": code.to_lowercase() }),
+    ] {
+        app.post("mallory", &attach, &body)
+            .await
+            .problem(StatusCode::FORBIDDEN);
+    }
+    app.post("mallory", &attach, &json!({ "joinCode": 7 }))
+        .await
+        .problem(StatusCode::BAD_REQUEST);
+    assert_eq!(app.state.ownership.owner_of(&id, "faction-1"), None);
+    // The creator needs none; an invitee presents the code.
+    app.post("alice", &attach, &json!({}))
+        .await
+        .ok(StatusCode::CREATED);
+    let bob = app
+        .post(
+            "bob",
+            &attach,
+            &json!({ "joinCode": code, "customPersona": "An invited guest." }),
+        )
+        .await
+        .ok(StatusCode::CREATED);
+    let handle = bob["factionId"].as_str().expect("handle").to_owned();
+    assert_eq!(
+        app.get_as("bob", &format!("/api/factions/{handle}"))
+            .await
+            .ok(StatusCode::OK)["persona"],
+        "An invited guest.",
+        "the join code is not part of the configuration"
+    );
+
+    // Once started nobody joins — not with the code, not in an open match, not when paused.
+    assert_eq!(app.get(&access).await.ok(StatusCode::OK)["joinable"], true);
+    app.post_empty("alice", &format!("/api/games/{id}/start"))
+        .await
+        .ok(StatusCode::OK);
+    app.post("carol", &attach, &json!({ "joinCode": code }))
+        .await
+        .problem(StatusCode::CONFLICT);
+    app.post_empty("alice", &format!("/api/games/{id}/pause"))
+        .await
+        .ok(StatusCode::OK);
+    app.post("carol", &attach, &json!({ "joinCode": code }))
+        .await
+        .problem(StatusCode::CONFLICT);
+    assert_eq!(app.get(&access).await.ok(StatusCode::OK)["joinable"], false);
+
+    let open = app
+        .post(
+            "alice",
+            "/api/games",
+            &fast(json!({ "joinPolicy": "OPEN" })),
+        )
+        .await
+        .ok(StatusCode::CREATED);
+    assert_eq!(open["joinPolicy"], "open");
+    assert_eq!(open.get("joinCode"), None, "an open match has no code");
+    let open_id = open["gameId"].as_str().expect("id");
+    app.post_empty("alice", &format!("/api/games/{open_id}/start"))
+        .await
+        .ok(StatusCode::OK);
+    app.post(
+        "carol",
+        &format!("/api/games/{open_id}/factions"),
+        &json!({}),
+    )
+    .await
+    .problem(StatusCode::CONFLICT);
+    app.post("alice", "/api/games", &json!({ "joinPolicy": "friends" }))
+        .await
+        .problem(StatusCode::BAD_REQUEST);
+}
+
+/// Regression (security review, finding 5): one account could fill the server with matches,
+/// model seats and running loops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn creators_have_quotas() {
+    for app in apps_with(|settings| {
+        settings.matches.max_unfinished_per_principal = 3;
+        settings.matches.max_llm_seats_per_principal = 2;
+        settings.matches.max_running_per_principal = 1;
+    })
+    .await
+    {
+        creators_have_quotas_on(app).await;
+    }
+}
+
+/// The app on the in-memory store and, when a test database is configured, on PostgreSQL.
+async fn apps_with(customize: impl Fn(&mut stellar_server::Settings)) -> Vec<App> {
+    let mut apps = vec![App::memory_with(&customize)];
+    if let Some(schema) = common::game::TestSchema::create().await {
+        let mut settings = common::game::fast_settings();
+        customize(&mut settings);
+        apps.push(App::on_schema(&schema, settings).await);
+    }
+    apps
+}
+
+async fn creators_have_quotas_on(app: App) {
+    let llm = json!({ "seats": ["LLM", "SCRIPTED"] });
+    let first = app.create("quentin", &fast(llm.clone())).await;
+    let second = app.create("quentin", &fast(llm.clone())).await;
+    let refused = app
+        .post("quentin", "/api/games", &fast(llm))
+        .await
+        .problem(StatusCode::TOO_MANY_REQUESTS);
+    assert!(refused.contains("LLM seats"), "{refused}");
+    let third = app.create("quentin", &fast(json!({}))).await;
+    let refused = app
+        .post("quentin", "/api/games", &fast(json!({})))
+        .await
+        .problem(StatusCode::TOO_MANY_REQUESTS);
+    assert!(refused.contains("unfinished"), "{refused}");
+    // Another creator is unaffected; an operator is exempt.
+    app.create("rita", &fast(json!({}))).await;
+    for _ in 0..4 {
+        app.create(common::ADMIN, &fast(json!({}))).await;
+    }
+
+    app.post_empty("quentin", &format!("/api/games/{first}/start"))
+        .await
+        .ok(StatusCode::OK);
+    let refused = app
+        .post_empty("quentin", &format!("/api/games/{third}/start"))
+        .await
+        .problem(StatusCode::TOO_MANY_REQUESTS);
+    assert!(refused.contains("running"), "{refused}");
+    assert_eq!(app.summary(&third).await["status"], "CREATED");
+    app.post_empty("quentin", &format!("/api/games/{first}/pause"))
+        .await
+        .ok(StatusCode::OK);
+    app.post_empty("quentin", &format!("/api/games/{third}/start"))
+        .await
+        .ok(StatusCode::OK);
+    app.post_empty("quentin", &format!("/api/games/{first}/resume"))
+        .await
+        .problem(StatusCode::TOO_MANY_REQUESTS);
+    let _ = second;
+}
+
+/// Regression (security review, finding 5): abandoned matches used to stay for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_matches_are_retired() {
+    for app in apps_with(|settings| {
+        settings.matches.idle_archive_after = std::time::Duration::from_millis(1500);
+    })
+    .await
+    {
+        idle_matches_are_retired_on(app).await;
+    }
+}
+
+async fn idle_matches_are_retired_on(app: App) {
+    let never_started = app.create("alice", &fast(json!({}))).await;
+    let paused = app.create("rita", &fast(json!({}))).await;
+    app.post_empty("rita", &format!("/api/games/{paused}/start"))
+        .await
+        .ok(StatusCode::OK);
+    app.until_tick(&paused, 2).await;
+    app.post_empty("rita", &format!("/api/games/{paused}/pause"))
+        .await
+        .ok(StatusCode::OK);
+    assert_eq!(
+        app.state.matches.retire_idle().await,
+        0,
+        "nothing is idle yet"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(1700)).await;
+    // A match that is ticking, and one touched a moment ago, are not idle.
+    let running = app.create("sam", &fast(json!({}))).await;
+    app.post_empty("sam", &format!("/api/games/{running}/start"))
+        .await
+        .ok(StatusCode::OK);
+    let fresh = app.create("sam", &fast(json!({}))).await;
+    assert_eq!(app.state.matches.retire_idle().await, 2);
+    assert_eq!(app.summary(&fresh).await["status"], "CREATED");
+
+    app.get(&format!("/api/games/{never_started}"))
+        .await
+        .problem(StatusCode::NOT_FOUND);
+    assert_eq!(app.summary(&paused).await["status"], "ARCHIVED");
+    app.get(&format!("/api/games/{paused}/replay"))
+        .await
+        .ok(StatusCode::OK);
+    app.post_empty("rita", &format!("/api/games/{paused}/resume"))
+        .await
+        .problem(StatusCode::CONFLICT);
+    assert_eq!(app.summary(&running).await["status"], "RUNNING");
+    assert_eq!(app.state.matches.retire_idle().await, 0);
 }
 
 async fn spectator_state_is_strictly_public(app: App) {
@@ -496,7 +769,9 @@ const OWNER_ONLY_KEYS: &[&str] = &[
 ];
 
 async fn world_view_only_for_the_verified_seat_owner(app: App) {
-    let id = app.create("alice", &fast(json!({}))).await;
+    let id = app
+        .create("alice", &fast(json!({ "joinPolicy": "open" })))
+        .await;
     let attached = app
         .post("bob", &format!("/api/games/{id}/factions"), &json!({}))
         .await
@@ -637,7 +912,7 @@ async fn factions_listing_reports_seats(app: App) {
     let id = app
         .create(
             "alice",
-            &json!({ "factionCount": 3, "seats": ["SCRIPTED", "LLM", "AGGRESSIVE"] }),
+            &json!({ "factionCount": 3, "seats": ["SCRIPTED", "LLM", "AGGRESSIVE"], "joinPolicy": "open" }),
         )
         .await;
     app.post("bob", &format!("/api/games/{id}/factions"), &json!({}))
@@ -765,7 +1040,9 @@ async fn replay_is_deterministic_and_hash_verified(app: App) {
 }
 
 async fn faction_config_attach_view_and_patch(app: App) {
-    let id = app.create("alice", &fast(json!({}))).await;
+    let id = app
+        .create("alice", &fast(json!({ "joinPolicy": "open" })))
+        .await;
     let attach = format!("/api/games/{id}/factions");
     app.call(Method::POST, &attach, None, Some(&json!({})))
         .await
@@ -856,7 +1133,7 @@ async fn faction_config_attach_view_and_patch(app: App) {
         "A warlord."
     );
 
-    // …and is refused, like PATCH, once it runs.
+    // …and is refused, like PATCH, once the match has started.
     app.post_empty("alice", &format!("/api/games/{id}/start"))
         .await
         .ok(StatusCode::OK);
@@ -869,21 +1146,46 @@ async fn faction_config_attach_view_and_patch(app: App) {
     app.call(Method::PATCH, &path, Some("mallory"), Some(&patch))
         .await
         .problem(StatusCode::FORBIDDEN);
+    // Regression (security review, finding 2): pausing used to thaw the directives, so an
+    // owner could pause, feed what the public spectator stream showed into the persona and
+    // goals, and resume. Directives stay frozen from the first start until CONCLUDED.
     app.post_empty("alice", &format!("/api/games/{id}/pause"))
         .await
         .ok(StatusCode::OK);
-    app.call(
-        Method::PATCH,
-        &path,
-        Some("bob"),
-        Some(&json!({ "modelTier": "LARGE" })),
-    )
-    .await
-    .ok(StatusCode::OK);
+    let access = app
+        .get_as("bob", &format!("/api/games/{id}/access"))
+        .await
+        .ok(StatusCode::OK);
+    assert_eq!(access["directivesLocked"], true);
+    assert_eq!(access["joinable"], false);
+    for body in [
+        json!({ "modelTier": "LARGE" }),
+        json!({ "goals": ["Exploit what the leaderboard showed"] }),
+        json!({ "customPersona": "Now a raider." }),
+    ] {
+        let refused = app
+            .call(Method::PATCH, &path, Some("bob"), Some(&body))
+            .await
+            .problem(StatusCode::CONFLICT);
+        assert!(refused.contains("frozen"), "{refused}");
+    }
+    app.post("bob", &attach, &json!({ "customPersona": "Now a raider." }))
+        .await
+        .problem(StatusCode::CONFLICT);
+    let kept = app.get_as("bob", &path).await.ok(StatusCode::OK);
+    assert_eq!(kept["persona"], "A warlord.");
+    assert_eq!(
+        kept["goals"],
+        json!([]),
+        "as the last pre-start attach left them"
+    );
+    assert_eq!(kept["modelTier"], "SMALL");
 }
 
 async fn two_owners_get_separate_seats_and_a_full_match_refuses(app: App) {
-    let id = app.create("alice", &json!({ "factionCount": 2 })).await;
+    let id = app
+        .create("alice", &json!({ "factionCount": 2, "joinPolicy": "open" }))
+        .await;
     let attach = format!("/api/games/{id}/factions");
     let empty = json!({});
     let (bob, carol) = tokio::join!(
@@ -909,8 +1211,12 @@ async fn two_owners_get_separate_seats_and_a_full_match_refuses(app: App) {
 async fn my_games_lists_owned_seats(app: App) {
     let empty = app.get_as("bob", "/api/me/games").await.ok(StatusCode::OK);
     assert_eq!(empty, json!({ "username": "bob", "games": [] }));
-    let first = app.create("alice", &json!({ "seed": 3 })).await;
-    let second = app.create("alice", &json!({ "seed": 4 })).await;
+    let first = app
+        .create("alice", &json!({ "seed": 3, "joinPolicy": "open" }))
+        .await;
+    let second = app
+        .create("alice", &json!({ "seed": 4, "joinPolicy": "open" }))
+        .await;
     for id in [&first, &second] {
         app.post("bob", &format!("/api/games/{id}/factions"), &json!({}))
             .await

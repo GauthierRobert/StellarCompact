@@ -49,9 +49,12 @@ class MockStompClient {
   subscriptions: { destination: string; handler: (msg: { body: string }) => void }[] = [];
 
   private readonly callbacks: StompCallbacks;
+  /** The raw client configuration (URL, CONNECT headers) the service built. */
+  readonly config: { brokerURL?: string; connectHeaders?: Record<string, string> };
 
   constructor(config: StompCallbacks) {
     this.callbacks = config;
+    this.config = config as { brokerURL?: string; connectHeaders?: Record<string, string> };
   }
 
   activate(): void {
@@ -168,7 +171,7 @@ describe('StompClientService', () => {
 
   it('transitions to connected after broker activates', () => {
     const { service } = buildService();
-    service.connect({ gameId: 'game-1', principal: 'alice' });
+    service.connect({ gameId: 'game-1' });
     expect(service.connectionState()).toBe('connected');
   });
 
@@ -183,7 +186,7 @@ describe('StompClientService', () => {
 
   it('subscribes to all three public topics on connect', () => {
     const { service, http } = buildService();
-    service.connect({ gameId: 'game-42', principal: 'alice' });
+    service.connect({ gameId: 'game-42' });
 
     const mock = lastMockClient!;
     const destinations = mock.subscriptions.map((s) => s.destination);
@@ -688,6 +691,30 @@ describe('StompClientService', () => {
       .forEach((r) => {
         if (!r.cancelled) r.flush({ events: [], nextFromTick: -1 });
       });
+  });
+});
+
+describe('StompClientService handshake credentials', () => {
+  it('sends the token in the STOMP CONNECT frame and never in the URL', () => {
+    const { service, http } = setup();
+    service.connect({ gameId: 'game-1', accessToken: 'header.payload.signature' });
+
+    const config = lastMockClient!.config;
+    expect(config.connectHeaders).toEqual({ Authorization: 'Bearer header.payload.signature' });
+    expect(config.brokerURL).toContain('?gameId=game-1');
+    expect(config.brokerURL).not.toContain('access_token');
+    expect(config.brokerURL).not.toContain('header.payload.signature');
+    expect(config.brokerURL).not.toContain('principal');
+    http.match(() => true).forEach((r) => !r.cancelled && r.flush({ events: [], nextFromTick: -1 }));
+  });
+
+  it('an anonymous spectator sends no credential at all', () => {
+    const { service, http } = setup();
+    service.connect({ gameId: 'game-1' });
+
+    expect(lastMockClient!.config.connectHeaders).toEqual({});
+    expect(lastMockClient!.config.brokerURL).not.toContain('access_token');
+    http.match(() => true).forEach((r) => !r.cancelled && r.flush({ events: [], nextFromTick: -1 }));
   });
 });
 

@@ -31,7 +31,6 @@ use tokio::{sync::mpsc, time::MissedTickBehavior};
 
 use super::{
     model::{Head, PublishedMatch},
-    seats::{SeatType, build_seat},
     service::{Deps, LiveMatch},
     store::{EventRecord, StateSnapshot, StoreConflict, StoreError, TickCommitRequest},
     telemetry,
@@ -44,8 +43,6 @@ pub(super) enum Command {
     /// Stop ticking and exit (pause). An in-flight seat fan-out is abandoned; a commit in
     /// progress always completes first.
     Stop,
-    /// The stored configuration of a seat changed: rebuild it before the next tick.
-    SeatChanged(String),
 }
 
 /// Why an actor exited.
@@ -108,12 +105,20 @@ impl Actor {
         init: ActorInit,
     ) -> Self {
         let tick = &deps.settings.tick;
-        let orchestrator = TickOrchestrator::new(stellar_orchestrator::TickProperties::new(
+        let mut properties = stellar_orchestrator::TickProperties::new(
             live.meta.tick_interval,
             tick.negotiation_timeout,
             tick.action_timeout,
             tick.negotiation_rounds,
-        ));
+        );
+        // Inbox bounds (`tick.inbox_*`): a seat cannot flood another seat's prompt.
+        properties.inbox_limits = stellar_orchestrator::InboxLimits {
+            max_messages_per_recipient: tick.inbox_max_messages,
+            max_messages_per_sender: tick.inbox_max_messages_per_sender,
+            max_inbox_units: tick.inbox_max_chars,
+            ..properties.inbox_limits
+        };
+        let orchestrator = TickOrchestrator::new(properties);
         Self {
             deps,
             live,
@@ -139,10 +144,6 @@ impl Actor {
                 () = self.deps.shutdown.cancelled() => break Exit::Shutdown,
                 command = self.commands.recv() => match command {
                     Some(Command::Stop) | None => break Exit::Stopped,
-                    Some(Command::SeatChanged(seat)) => {
-                        self.reload_seat(&seat).await;
-                        continue;
-                    }
                 },
                 _ = interval.tick() => {}
             }
@@ -175,7 +176,6 @@ impl Actor {
             meta.scene.adjacency.clone(),
         )
         .with_inbox(Arc::clone(&self.inbox));
-        let mut changed_seats: Vec<String> = Vec::new();
         let result = {
             let run = self.orchestrator.run_tick(&self.seats, ctx);
             tokio::pin!(run);
@@ -190,7 +190,6 @@ impl Actor {
                     result = &mut run => break result,
                     command = self.commands.recv() => match command {
                         Some(Command::Stop) | None => return Step::Exit(Exit::Stopped),
-                        Some(Command::SeatChanged(seat)) => changed_seats.push(seat),
                     },
                     () = self.deps.shutdown.cancelled(), if !draining => {
                         drain_until = Some(tokio::time::Instant::now() + drain);
@@ -322,9 +321,6 @@ impl Actor {
             .record(started.elapsed().as_secs_f64());
         tracing::debug!(game_id = %meta.game_id, tick, events = event_count, elapsed = ?started.elapsed(), "tick committed");
 
-        for seat in changed_seats {
-            self.reload_seat(&seat).await;
-        }
         if prepared.concluded {
             tracing::info!(game_id = %meta.game_id, tick, "match concluded");
             return Step::Exit(Exit::Concluded);
@@ -463,38 +459,6 @@ impl Actor {
         self.live.mark_stale();
         tracing::error!(game_id = %meta.game_id, tick, reason, paused = paused.is_some(), "match stopped after a failed tick");
         Step::Exit(Exit::Failed)
-    }
-
-    /// Rebuilds one seat from its stored configuration (only model seats have any).
-    async fn reload_seat(&mut self, seat_id: &str) {
-        let meta = &self.live.meta;
-        let Some(seat) = meta.seat(seat_id) else {
-            return;
-        };
-        if seat.seat_type != SeatType::Llm {
-            return;
-        }
-        match self.deps.store.seat(meta.id, seat_id).await {
-            Ok(stored) => {
-                let handle = build_seat(
-                    &seat.faction,
-                    seat.seat_type,
-                    stored.as_ref(),
-                    &self.deps.agents,
-                );
-                if let Some(slot) = self
-                    .seats
-                    .iter_mut()
-                    .find(|s| s.faction_id() == &seat.faction)
-                {
-                    *slot = handle;
-                    tracing::info!(game_id = %meta.game_id, seat = seat_id, "seat configuration reloaded");
-                }
-            }
-            Err(error) => {
-                tracing::warn!(game_id = %meta.game_id, seat = seat_id, %error, "could not reload a seat configuration; keeping the current one");
-            }
-        }
     }
 }
 

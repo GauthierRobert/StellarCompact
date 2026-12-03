@@ -12,10 +12,11 @@ import type { ScaleTier } from '../../stores/selection.store';
  * (Galaxy / Region / System / Planet) derived from camera.levelF.
  *
  * Thresholds match the game-design §5 table and the PoC zoom model:
- *   levelF < 1    → Galaxy
- *   1 ≤ levelF < 4 → Region
- *   4 ≤ levelF < 8 → System
- *   levelF ≥ 8    → Planet
+ *   levelF < 1              → Galaxy   (relative to this galaxy's fit)
+ *   physicalLevelF < 4      → Region
+ *   4 ≤ physicalLevelF < 8  → System
+ *   physicalLevelF ≥ 8      → Planet
+ * where physicalLevelF = levelF − log2(rMax / 1000) (= levelF for the small galaxy).
  *
  * Display-only.
  */
@@ -48,8 +49,13 @@ export class ScaleTierComponent {
 
   /** Current scale tier derived from camera.levelF. */
   readonly tier = computed<ScaleTier>(() => {
-    const lf = this.camera.levelF();
-    if (lf < 1)  return 'galaxy';
+    // "Galaxy" is relative to this galaxy (the whole disc is on screen); the
+    // deeper tiers are PHYSICAL depths — the zoom a small galaxy would be at for
+    // the same pixels per world unit — so a billion-star galaxy reads "Region"
+    // through its many intermediate zooms and "System"/"Planet" only when
+    // systems / planets actually resolve. Identical to levelF for rMax = 1000.
+    if (this.camera.levelF() < 1) return 'galaxy';
+    const lf = this.camera.physicalLevelF();
     if (lf < 4)  return 'region';
     if (lf < 8)  return 'system';
     return 'planet';

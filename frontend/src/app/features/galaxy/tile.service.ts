@@ -2,7 +2,7 @@ import { Injectable, inject } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { DemoModeService } from '../../services/demo-mode.service';
 import type { WorldBbox } from '../../stores';
-import { SMALL_SHAPE, shapeForRMax, type GalaxyShape } from './catalog-generator';
+import { IMPOSTOR_GRID, SMALL_SHAPE, shapeForRMax, type GalaxyShape } from './catalog-generator';
 import {
   normalizeBrightness,
   normalizeSize,
@@ -398,7 +398,25 @@ export function toRenderStar(s: StarDto): RenderStar {
 }
 
 export function toRenderAggregates(t: AggregateTileDto): RenderAggregate[] {
-  return t.impostors.map((im) => ({ x: im.x, y: im.y, weight: im.weight }));
+  if (t.shape === undefined || t.shape === SMALL_SHAPE.name) {
+    // The small galaxy keeps its historical impostors exactly.
+    return t.impostors.map((im) => ({ x: im.x, y: im.y, weight: im.weight }));
+  }
+  // Larger shapes: the 8x8 sample grid is regular, and drawn as fixed-size
+  // blobs it reads as a dot lattice. Each impostor is nudged off its lattice
+  // point by a stable offset hashed from its own position (same tile ⇒ same
+  // offsets, every frame and every zoom) and carries the sample spacing so the
+  // draw layer can size the blob to merge with its neighbours.
+  const spacing = (t.bbox.maxX - t.bbox.minX) / IMPOSTOR_GRID;
+  return t.impostors.map((im) => {
+    const ix = Math.round((im.x - t.bbox.minX) / spacing - 0.5);
+    const iy = Math.round((im.y - t.bbox.minY) / spacing - 0.5);
+    let h = Math.imul((t.level * 73856093) ^ ((t.x * 8 + ix) * 19349663), 0x85ebca6b) >>> 0;
+    h = Math.imul(h ^ ((t.y * 8 + iy) * 83492791) ^ (h >>> 15), 0xc2b2ae35) >>> 0;
+    const u = (h & 0xffff) / 65536 - 0.5;
+    const v = (h >>> 16) / 65536 - 0.5;
+    return { x: im.x + u * spacing * 0.8, y: im.y + v * spacing * 0.8, weight: im.weight, spacing };
+  });
 }
 
 @Injectable({ providedIn: 'root' })

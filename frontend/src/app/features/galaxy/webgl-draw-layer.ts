@@ -182,6 +182,12 @@ void main() {
   // circles (the smooth galaxy haze is the dominant zoomed-out structure).
   if (aAggregate > 0.5) {
     quadR = max(6.0, 0.026 * min(uViewportPx.x, uViewportPx.y));
+    // Larger galaxy shapes carry the impostor sample spacing (world units) in
+    // aGiant: size the blob to ~1.5 spacings so neighbours always merge into
+    // continuous haze, at every zoom of the level. 0 = historical fixed blob.
+    if (aGiant > 0.0) {
+      quadR = max(quadR, aGiant * uScalePx * 1.5);
+    }
     spikeT = 0.0;
   }
 
@@ -227,6 +233,14 @@ void main() {
     // Soft density blob with a very broad, coreless falloff so many overlap
     // into smooth galaxy haze (never a discrete circle). Tinted by the radial
     // blackbody gradient carried in vColor (warm core -> blue arms).
+    if (vGiant > 0.0) {
+      // Spacing-sized blob (larger shapes): flat-topped, peakless falloff so the
+      // jittered samples sum to a smooth, clumpy density haze with no dots.
+      float q = 1.0 - d * d;
+      float h = q * q * (0.05 + vBright * 0.30) * 0.62;
+      outColor = vec4(vColor * h, h);
+      return;
+    }
     float a = (1.0 - d);
     a = a * a * a * (0.05 + vBright * 0.30);
     outColor = vec4(vColor * a, a);
@@ -431,13 +445,20 @@ void main() {
   // interstellar-object gate (objects fade in 3..8 as the haze fades out).
   float fitScalePx = min(uViewportPx.x, uViewportPx.y) / (uRmax * 2.4);
   float zoomFactor = uScalePx / max(fitScalePx, 1e-6);
+  // The hand-off to resolved stars is a PHYSICAL event (pixels per world
+  // unit), so the ramps below run on the zoom factor a small (rMax = 1000)
+  // galaxy would have at this magnification. sizeK is exactly 1 for the small
+  // galaxy (nothing changes); a colossal galaxy keeps its haze through all the
+  // intermediate zooms where its stars are still unresolved.
+  float sizeK = max(uRmax / 1000.0, 1.0);
+  float physZoom = zoomFactor / sizeK;
   // Full at galaxy scale, handed off to resolved stars by ~6x zoom so zooming
   // in reveals the star field rather than magnifying a smooth bloom blob.
-  float fade = clamp(1.0 - (zoomFactor - 1.5) / 4.5, 0.0, 1.0);
+  float fade = clamp(1.0 - (physZoom - 1.5) / 4.5, 0.0, 1.0);
   // A faint disc haze (unresolved-star glow + interstellar medium) lingers at
   // region/system zoom so the disk never reads as empty black, then fades out
   // on a deep single-system dive so the close-up stays clean.
-  float floorHaze = 0.14 * clamp(1.0 - (zoomFactor - 6.0) / 60.0, 0.0, 1.0);
+  float floorHaze = 0.14 * clamp(1.0 - (physZoom - 6.0) / 60.0, 0.0, 1.0);
   float vis = max(fade, floorHaze);
 
   // Exponential stellar disc (catalog DISC_SCALE_LENGTH = 420) + faint halo
@@ -506,6 +527,28 @@ void main() {
   col += cArm * halo * 0.022;              // faint outer halo into black
 
   col *= (1.0 - dust * 0.82);              // carve the dust lanes
+
+  // Intermediate zooms of a larger galaxy (past the overview, before stars
+  // resolve): the galaxy-scale structure above is magnified into a smooth
+  // wash, so break it up with cloud detail whose wavelength FOLLOWS the view
+  // (two adjacent octave bands, cross-faded by the fractional zoom — continuous,
+  // no popping), dim it so the representative stars read against it, and
+  // compress the nucleus so a core view is a warm glow, not a white screen.
+  // mid is exactly 0 for the small galaxy and at any whole-galaxy view.
+  float mid = (sizeK > 1.0) ? smoothstep(1.5, 10.0, zoomFactor) : 0.0;
+  if (mid > 0.0) {
+    float viewW = min(uViewportPx.x, uViewportPx.y) / max(uScalePx, 1e-6);
+    float lod = log2(max(viewW, 1e-3));
+    float b0 = floor(lod);
+    float bf = lod - b0;
+    float n0 = fbm(world / exp2(b0) * 3.0 + 17.0);
+    float n1 = fbm(world / exp2(b0 + 1.0) * 3.0 + 17.0);
+    float detail = mix(n0, n1, bf);
+    float knots = smoothstep(0.35, 0.8, detail);
+    col *= mix(1.0, 0.30 + 1.25 * knots, mid);
+    float lum = dot(col, vec3(0.30, 0.55, 0.15));
+    col *= mix(1.0, 0.9 / (1.0 + lum * 2.2), mid);
+  }
   col *= vis;
 
   // Always-on faint background star field (NOT faded by vis) so the void is
@@ -1791,7 +1834,8 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
         // Subtle: impostors add clumping over the smooth nebulosity, they are not
         // the structure themselves — keep them from reading as discrete circles.
         buf[o + 6] = ag.weight * fade * 0.5;
-        buf[o + 7] = 0;
+        // Sample spacing (world units) for the larger shapes; 0 = fixed blob.
+        buf[o + 7] = ag.spacing ?? 0;
         buf[o + 8] = 1;
         o += FLOATS_PER_INSTANCE;
       }
@@ -2359,7 +2403,9 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
     // visible when zoomed out, and fades in across ~1.5x..4x as you zoom into a
     // region/system where unexplored detail should be hidden.
     const rMax = scene.rMax || 1000;
-    const fitScaleCss = Math.min(W, H) / Math.max(view.dpr, 1e-6) / (rMax * 2.4);
+    // Physical zoom factor: relative to the fit of a SMALL (rMax = 1000) galaxy,
+    // so a larger galaxy veils at the same pixels per world unit.
+    const fitScaleCss = Math.min(W, H) / Math.max(view.dpr, 1e-6) / (Math.min(rMax, 1000) * 2.4);
     const zoomFactor = view.scale / Math.max(fitScaleCss, 1e-6);
     const veilStrength = Math.min(1, Math.max(0, (zoomFactor - 1.5) / 2.5));
     if (veilStrength <= 0.001) {

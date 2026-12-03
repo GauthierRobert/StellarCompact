@@ -1212,7 +1212,9 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     // dwarfing the disc). Fade them in only once you have zoomed toward them, on
     // the same regime where individual systems start to resolve. zoomFactor is
     // relative to fit (1 = whole galaxy on screen); fade 0→1 across 3×..8×.
-    const zf = this.camera.zoomFactor();
+    // (physical: the equivalent small-galaxy zoom factor, so a larger galaxy
+    // gates landmarks at the same pixels per world unit.)
+    const zf = this.camera.physicalZoomFactor();
     const t = Math.min(1, Math.max(0, (zf - 3) / (8 - 3)));
     const objAlpha = t * t * (3 - 2 * t); // smoothstep(3, 8, zoomFactor)
     if (objAlpha <= 0.001) {

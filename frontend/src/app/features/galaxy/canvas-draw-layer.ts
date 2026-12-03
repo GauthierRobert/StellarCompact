@@ -187,7 +187,9 @@ export class CanvasDrawLayer implements GalaxyDrawLayer {
     // detail. Mirrors the WebGL fog pass. (Fog-correctness comes from the
     // overlay store, already server-side fog-filtered; the veil is visual only.)
     const rMax = scene.rMax || 1000;
-    const fitScaleCss = Math.min(W, H) / Math.max(view.dpr, 1e-6) / (rMax * 2.4);
+    // Physical zoom factor: relative to the fit of a SMALL (rMax = 1000) galaxy,
+    // so a larger galaxy veils at the same pixels per world unit.
+    const fitScaleCss = Math.min(W, H) / Math.max(view.dpr, 1e-6) / (Math.min(rMax, 1000) * 2.4);
     const zoomFactor = view.scale / Math.max(fitScaleCss, 1e-6);
     const veilStrength = Math.min(1, Math.max(0, (zoomFactor - 1.5) / 2.5));
     if (veilStrength <= 0.001) {

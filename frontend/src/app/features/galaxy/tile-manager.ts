@@ -1,5 +1,6 @@
 import { Injectable, inject } from '@angular/core';
 import type { WorldBbox } from '../../stores';
+import { diagnosticsEnabled } from '../../stores/camera.store';
 import {
   TileService,
   effectiveTileLevel,
@@ -212,7 +213,11 @@ export class TileManager {
   constructor() {
     // Read-only diagnostics probe for the galaxy-scale perf script
     // (frontend/e2e/galaxy-scale.perf.mjs): cache occupancy, requests on the
-    // wire, and what the last assembled view drew. Exposes no mutators.
+    // wire, and what the last assembled view drew. Opt-in (dev mode or
+    // ?diag=1, see diagnosticsEnabled); exposes no mutators.
+    if (!diagnosticsEnabled()) {
+      return;
+    }
     (globalThis as { __stellarTiles?: () => Record<string, number | null> }).__stellarTiles = () =>
       this.diagnostics();
   }

@@ -1,4 +1,4 @@
-import { computed, Injectable, signal } from '@angular/core';
+import { isDevMode, computed, Injectable, signal } from '@angular/core';
 
 /**
  * Camera store — signal-based service mirroring the PoC camera model exactly.
@@ -91,6 +91,31 @@ export const CAMERA_ZMAX_REFERENCE_R_MAX = 1000;
 export function cameraZMax(rMax: number): number {
   const extra = Math.log2(rMax / CAMERA_ZMAX_REFERENCE_R_MAX);
   return CAMERA_ZMAX + (Number.isFinite(extra) && extra > 0 ? extra : 0);
+}
+/**
+ * Whether the read-only galaxy diagnostics probes (`__stellarCamera`,
+ * `__stellarTiles`) may be installed: Angular dev mode, or an explicit
+ * `?diag=1` on the page URL. Never on by default in a production build.
+ */
+export function diagnosticsEnabled(): boolean {
+  if (isDevMode()) {
+    return true;
+  }
+  try {
+    return new URLSearchParams(globalThis.location?.search ?? '').get('diag') === '1';
+  } catch {
+    return false;
+  }
+}
+/**
+ * How many zoom levels deeper than the reference (small) galaxy a galaxy of
+ * radius `rMax` is: `log2(rMax / 1000)`, never negative. Subtracting it from a
+ * zoom exponent gives the PHYSICAL depth — the exponent at which a small galaxy
+ * shows the same pixels per world unit — which is what every "how much detail
+ * do we draw" ramp must be keyed to (0 for the small galaxy: nothing changes).
+ */
+export function cameraDepthOffset(rMax: number): number {
+  return cameraZMax(rMax) - CAMERA_ZMAX;
 }
 /** Default galaxy radius — matches PoC seed R_MAX; updated from tile metadata when E7-03 lands. */
 export const GALAXY_R_MAX_DEFAULT = 8000;
@@ -197,6 +222,21 @@ export class CameraStore {
   /** Zoom factor relative to fit (1.0 = galaxy fills screen). PoC readout: `s / fit()`. */
   readonly zoomFactor = computed<number>(() => this.scale() / this.fitScale());
 
+  /** Zoom levels this galaxy is deeper than the small one (see cameraDepthOffset). */
+  readonly depthOffset = computed<number>(() => cameraDepthOffset(this._rMax()));
+
+  /**
+   * Physical zoom exponent: the eased exponent a SMALL galaxy would be at for
+   * the same pixels per world unit. Key detail ramps (scale tier, object and
+   * label gates) to this, not to the raw exponent — equal to it when rMax = 1000.
+   */
+  readonly physicalLevelF = computed<number>(() => this._cam().z - this.depthOffset());
+
+  /** Physical zoom factor: `zoomFactor` of the equivalent small-galaxy view. */
+  readonly physicalZoomFactor = computed<number>(
+    () => this.zoomFactor() / Math.pow(CAMERA_BASE, this.depthOffset()),
+  );
+
   /** Continuous LOD exponent (eased) — consumers derive tile zoom from this. */
   readonly levelF = computed<number>(() => this._cam().z);
 
@@ -243,7 +283,11 @@ export class CameraStore {
 
   constructor() {
     // Read-only diagnostics probe for the galaxy-scale perf script
-    // (frontend/e2e/galaxy-scale.perf.mjs). Exposes no mutators.
+    // (frontend/e2e/galaxy-scale.perf.mjs). Opt-in: only installed in dev mode
+    // or when the page URL carries ?diag=1. Exposes no mutators.
+    if (!diagnosticsEnabled()) {
+      return;
+    }
     (globalThis as { __stellarCamera?: () => Record<string, number> }).__stellarCamera = () => {
       const c = this._cam();
       const o = this._origin();

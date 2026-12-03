@@ -151,7 +151,7 @@ async function flyThrough(shapeName) {
     requestAnimationFrame(tick);
   });
 
-  await page.goto(`${BASE}/spectate/${game.gameId}`, { waitUntil: 'domcontentloaded' });
+  await page.goto(`${BASE}/spectate/${game.gameId}?diag=1`, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('canvas');
   await page.waitForFunction(() => typeof window.__stellarCamera === 'function' && typeof window.__stellarTiles === 'function');
   await page.waitForFunction((r) => window.__stellarCamera().rMax === r, geo.rMax, { timeout: 15000 });

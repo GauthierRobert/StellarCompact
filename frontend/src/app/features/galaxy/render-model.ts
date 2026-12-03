@@ -147,6 +147,13 @@ export interface RenderAggregate {
   /** Relative density weight, drives glow intensity. */
   readonly weight: number;
   /**
+   * World-unit spacing of the tile's impostor sample grid, for impostors of the
+   * larger galaxy shapes: the draw layer sizes the blob to the spacing (so
+   * neighbours merge into continuous haze at any zoom) instead of the fixed
+   * small-galaxy blob. Absent/0 = the historical fixed-size blob.
+   */
+  readonly spacing?: number;
+  /**
    * LOD cross-fade weight in [0,1] (see RenderStar.a). Defaults to 1. Lets the
    * coarse aggregate layer fade out as the fine star layer fades in across a
    * zoom boundary, so the galaxy glow dissolves into resolved stars seamlessly.

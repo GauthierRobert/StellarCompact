@@ -313,7 +313,8 @@
   },
   "war": {
     "whitePeaceQuietTicks": 40,
-    "whitePeaceCeasefireTicks": 30
+    "whitePeaceCeasefireTicks": 30,
+    "exhaustionPeaceThreshold": 40
   },
   "bootstrap": {
     "neutralsPerFaction": { "small": 3, "medium": 5, "large": 7 },

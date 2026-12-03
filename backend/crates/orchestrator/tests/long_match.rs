@@ -106,7 +106,8 @@ fn report(label: &str, record: &MatchRecord) {
     println!("   systems {owners:?}");
 }
 
-/// Every milestone of a match is announced exactly once.
+/// Every milestone of a match is announced exactly once (a war: once until
+/// the two sign a peace).
 fn assert_milestones_are_unique(label: &str, record: &MatchRecord) {
     let mut seen = BTreeSet::new();
     for event in record.event_log() {
@@ -126,6 +127,16 @@ fn assert_milestones_are_unique(label: &str, record: &MatchRecord) {
                     (target, declarer)
                 };
                 format!("war {a} {b}")
+            }
+            // A peace between two factions (a Ceasefire, signed or white)
+            // closes their war: it may be declared again later — a bot that
+            // denies a leader breaks the Ceasefire and goes back to war.
+            PublicEvent::TreatySigned { signatories, .. } => {
+                if let [x, y] = signatories.as_slice() {
+                    let (a, b) = if x <= y { (x, y) } else { (y, x) };
+                    seen.remove(&format!("war {a} {b}"));
+                }
+                continue;
             }
             _ => continue,
         };
@@ -218,6 +229,14 @@ fn four_bot_matches_play_a_whole_game_and_end() {
                 );
                 let cap = if per_action {
                     record.tick_count() * 2
+                } else if event == "TechUnlocked" {
+                    // Each faction unlocks each tech once (asserted above),
+                    // however quickly the match is decided.
+                    record.final_state.factions.len()
+                        * stellar_engine::config::BalanceProfile::small_default()
+                            .tech
+                            .costs
+                            .len()
                 } else {
                     record.tick_count() / 4 + 20
                 };

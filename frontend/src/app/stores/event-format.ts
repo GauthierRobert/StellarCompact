@@ -88,7 +88,7 @@ export function eventTypeLabel(e: PublicEvent): string {
     case 'PlanetTerraformed':
       return 'TERRAFORM';
     case 'VictoryImminent':
-      return 'CLOSING IN';
+      return 'ON COURSE';
     default:
       // Unknown kind from a newer server: show it rather than hide the event.
       return String(e.type).toUpperCase();
@@ -148,7 +148,11 @@ export function eventTitle(e: PublicEvent): string {
  * behind the ticker, the event log, the replay timeline and the screen-reader
  * live region.
  */
-export function eventSentence(e: PublicEvent, nameOf: FactionNameLookup = identity): string {
+export function eventSentence(
+  e: PublicEvent,
+  nameOf: FactionNameLookup = identity,
+  imminent?: ImminentLookup,
+): string {
   const a = e.parties[0] !== undefined ? nameOf(e.parties[0]) : 'An unknown power';
   const b = e.parties[1] !== undefined ? nameOf(e.parties[1]) : null;
   const sys = e.systemId ? systemName(e.systemId) : null;
@@ -186,9 +190,49 @@ export function eventSentence(e: PublicEvent, nameOf: FactionNameLookup = identi
     case 'PlanetTerraformed':
       return `${a} terraformed a planet${sys ? ` at ${sys}` : ''}`;
     case 'VictoryImminent':
-      return `${a} is closing in on victory`;
+      return imminentSentence(a, e.parties[0] !== undefined ? imminent?.(e.parties[0], e.tick) : undefined);
     default:
       return `${humanize(String(e.type))}: ${e.parties.map(nameOf).join(', ') || '—'}`;
+  }
+}
+
+/**
+ * What a `VictoryImminent` event was about. The event itself carries only the
+ * leader and the tick; the hold it announced (which condition, for how long)
+ * is public state (`victory.holds`), looked up by the caller when it has it.
+ */
+export interface ImminentHold {
+  /** `CONDITION` | `ALTERNATE` | `INFLUENCE_TOP`. */
+  readonly kind: string;
+  /** The condition the hold is about (`DOMINATION`, `ECONOMIC`, ...). */
+  readonly condition: string;
+  readonly requiredTicks: number;
+}
+export type ImminentLookup = (leader: string, tick: number) => ImminentHold | undefined;
+
+/**
+ * "X is on course to win": true of every hold. With the hold known, say which
+ * way — a lead on Influence is not a share of the map, and neither is close to
+ * over on the tick it starts.
+ */
+function imminentSentence(who: string, hold: ImminentHold | undefined): string {
+  if (!hold) return `${who} is on course to win`;
+  const n = hold.requiredTicks;
+  const keep = n > 0 ? ` for ${n} ${n === 1 ? 'tick' : 'ticks'}` : '';
+  if (hold.kind === 'INFLUENCE_TOP') {
+    return `${who} took the lead on Influence and wins on prestige if it keeps it${keep}`;
+  }
+  switch (hold.condition) {
+    case 'DOMINATION':
+      return `${who} holds enough of the map to win by domination if it keeps it${keep}`;
+    case 'DIPLOMATIC':
+      return `${who} is part of an alliance that wins if it keeps its majority${keep}`;
+    case 'WONDER':
+      return `${who} completed a Wonder and wins if it keeps it${keep}`;
+    case 'ASCENSION':
+      return `${who} reached the Ascension tier and wins if it keeps it${keep}`;
+    default:
+      return `${who} is on course to win if it holds on${keep}`;
   }
 }
 

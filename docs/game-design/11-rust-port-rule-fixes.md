@@ -183,7 +183,8 @@ mechanics"). Tests: `backend/crates/engine/tests/resolve_mechanics.rs` (rule by 
 | **Alternate victory** | `victory.alternate` names a second condition that also wins, evaluated after the primary with its own hold (`ALTERNATE`); absent, only the primary counts. With Economic as either condition both of its rules run: the Influence target and the timed lead. See 07 §1. |
 | **Honoured treaties** | An `ACTIVE` treaty that reaches its `expiresTick` unbroken gives every signatory `diplomacy.reputation.gainHonourTreaty`, once, on the tick it lapses. A proposal that lapses unanswered, a declined one and a broken treaty give nothing. (An open-ended treaty never expires, so it is never "honoured to term".) |
 | **White peace** | A war in which neither side has fought the other — no battle, no raid — for `war.whitePeaceQuietTicks` ticks (counted from the declaration or the last such act; 0: never) ends by itself at the start of the diplomatic step: the war is removed, an open Ceasefire proposal between the two lapses, and unless an active Ceasefire already binds them one is recorded for `war.whitePeaceCeasefireTicks` ticks (`treaty:<a>:<b>:ceasefire:<tick>:peace`) and announced with `TreatySigned`. It binds like any Ceasefire (no `DeclareWar` until it is broken or lapses) and, kept to its end, is an honoured treaty. A war with an eliminated faction is left alone. |
-| **Raid escorts** | A raid that lands puts the route under escort: further raids on that route do nothing for `routes.raidCooldownTicks` ticks (0: a route can be raided every tick). One raid, one `RouteRaided`. |
+| **Raid escorts** | A raid that lands puts the route under escort: further raids on that route do nothing for `routes.raidCooldownTicks` ticks (0: a route can be raided every tick). One raid, one `RouteRaided`. A faction that sights the route sees the escort in its view (`sightedRoutes[].escorted`). |
+| **Announced Influence lead** | The economic lead (`INFLUENCE_TOP`) emits `VictoryImminent` for the leader on the tick it starts and each time it passes to another faction, exactly like the holds on the primary and the alternate condition. No state changes with it: only the event stream. |
 | **Standing from trade** | The reputation a completed directed trade earns is `trade.reputationGainPerTrade x min(1, smaller leg / trade.reputationFullValue)`, the legs measured in summed physical units (0: the full gain whatever the size). Token exchanges no longer farm reputation. |
 | **Sabotage** | A sabotaged building is back in service after `espionage.sabotageRepairTicks` ticks (0: never). |
 | **Attrition** | A stack loses `floor(count x deficitAttritionRate)` ships per deficit tick, and the fractional remainder is a seeded roll (gameSeed, tick, fleet) — a one-ship fleet no longer dies on the first deficit tick. |
@@ -205,6 +206,11 @@ The honoured-treaty reward moved the four differential fixtures from the first t
 (their embedded profiles carry `gainHonourTreaty`); the balance pass of 08 §10 moved everything
 played on the shipped profiles. All of it was re-blessed into the Rust-golden sidecars; no JVM
 recording was touched.
+
+Announcing the Influence lead changed no state hash: in the engine's differential fixtures only
+the `victory ECONOMIC` sub-step digest moved (14 ticks of `small`, 94 of `famine`), and the
+orchestrator sidecars moved with the bots' new play (victory awareness, 08 §10) — three of seven
+matches, `frontier3_scripted` now decided on prestige at tick 118 instead of 148.
 
 The Java-recorded fixtures are kept as **inputs**; where the fixed engine produces different
 outputs, the expected outputs now live in Rust-golden sidecars. See

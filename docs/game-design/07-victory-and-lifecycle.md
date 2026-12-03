@@ -18,7 +18,9 @@ A match is configured with **one** primary victory condition, and optionally one
 the engine emits `VictoryImminent` (who, which condition, how many ticks are left) — the rest of the
 galaxy's cue to deny the leader. Losing the condition, or a change in who holds it, resets the
 clock. The economic "top Influence" variant needs the strict leader to hold at least
-`victory.economic.orTopMinShare` of the target for `victory.economic.orTopForTicks` ticks.
+`victory.economic.orTopMinShare` of the target for `victory.economic.orTopForTicks` ticks; that
+lead is a hold like the others (record `INFLUENCE_TOP`) and is announced with `VictoryImminent`
+on the tick it starts and every time it changes hands, so a prestige win is never a surprise.
 
 **The alternate condition.** A profile may name a second condition in `victory.alternate` (it must
 differ from the primary; absent: there is none). It is evaluated every tick after the primary, by
@@ -29,6 +31,12 @@ of builders that never go to war is still decided, on Influence, instead of runn
 tick limit. When either condition is Economic, both Economic rules apply: the Influence target, and
 the lead (`orTopMinShare` of the target held as strict leader for `orTopForTicks`, hold record
 `INFLUENCE_TOP`).
+
+**What everyone can see.** Both conditions, their thresholds and hold lengths are public
+configuration, and so is every running hold (who, which condition, since when, how long it must
+run): spectators read them from `GET /api/games/{id}/state` (`victory`), agents from their view
+(`rules.victoryCondition` / `victoryAlternate`, `victoryHolds`). How much Influence a rival holds
+stays private — only *who leads* is public.
 
 **Last one standing.** Whatever the active condition, when elimination is enabled and a single
 faction is left in a match that began with several, it wins at once.

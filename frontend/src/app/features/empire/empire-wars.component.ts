@@ -87,6 +87,7 @@ import { fleetName, systemName } from '../../util/system-names';
                 <span class="sc-row-sub">In reach of {{ r.fleet }}</span></span>
               @if (r.blockaded) { <span class="sc-chip sc-chip--warn">Blockaded</span> }
               @else if (r.suspended) { <span class="sc-chip">Suspended</span> }
+              @else if (r.escorted) { <span class="sc-chip" title="Raided recently: a raid ordered now would take nothing">Escorted</span> }
               @else { <span class="sc-chip sc-chip--good">Running</span> }
             </li>
           } @empty {
@@ -217,6 +218,7 @@ export class EmpireWarsComponent {
         fleet: fleetName(r.viaFleet),
         blockaded: r.status === 'BLOCKADED',
         suspended: r.status === 'SUSPENDED',
+        escorted: r.escorted,
       };
     });
   });

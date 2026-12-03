@@ -313,9 +313,23 @@ RULES OF PLAY (compact summary):
 - Negotiation text is non-binding - only accepted structured proposals (treaties/trades)
   bind. Breaking an active treaty costs reputation for a limited time. A war ends only
   when both sides sign a CEASEFIRE treaty.
-- Victory conditions must be HELD for a number of ticks (watch VictoryImminent events
-  and deny a leader); the last faction standing wins at once. A faction with no
-  systems and no fleets is eliminated.
+- There can be TWO ways to win, and either one ends the match: \"rules\" names the
+  primary condition (victoryCondition, victoryThresholds, victoryHoldTicks) and, when
+  the match has one, a second (victoryAlternate: condition, thresholds, holdTicks).
+  DOMINATION = hold the systemPct share of all systems (alone or with allies) for the
+  hold ticks. ECONOMIC (prestige) = reach influenceTarget Influence, OR be the strict
+  Influence leader with at least orTopMinShare of the target for orTopForTicks ticks.
+  Influence comes from owned systems, Monuments, working routes and active treaties,
+  and decays; spending it (espionage) sets you back.
+- A condition must be HELD: \"victoryHolds\" lists who is on course to win right now
+  (kind CONDITION = primary, ALTERNATE = second condition, INFLUENCE_TOP = the
+  Influence lead), since which tick, and requiredTicks. A VictoryImminent event marks
+  the start of each. If a rival is listed, deny it before the hold runs out: retake
+  systems, overtake its Influence, stop trading with it. The last faction standing
+  wins at once; at hardTickLimit the top score wins. A faction with no systems and no
+  fleets is eliminated.
+- A sighted enemy route marked \"escorted\" was raided recently: a Raid on it now
+  takes nothing.
 - If you have nothing useful to do, return a single Hold action.";
 
 const UNTRUSTED_DATA_NOTICE: &str = "\

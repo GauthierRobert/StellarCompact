@@ -80,6 +80,8 @@ export interface SightedRouteView {
   readonly at: string;
   readonly status: string;
   readonly viaFleet: string;
+  /** Raided recently: a raid ordered now would take nothing. */
+  readonly escorted: boolean;
 }
 /** A directed trade offer the owner made or received, with both legs. */
 export interface TradeOfferView {
@@ -103,14 +105,29 @@ export interface MarketOrderView {
 }
 /** A running victory hold (public knowledge). */
 export interface VictoryHoldView {
+  /** `CONDITION` (primary) | `ALTERNATE` | `INFLUENCE_TOP` (the Influence lead). */
   readonly kind: string;
   readonly holders: readonly string[];
   readonly sinceTick: number;
+  /** The condition the hold is about; '' when the server did not say. */
+  readonly condition: string;
+  /** Ticks the hold must reach to win; null when the server did not say. */
+  readonly requiredTicks: number | null;
+}
+/** The alternate victory condition: a second way to win. */
+export interface VictoryAlternateView {
+  readonly condition: string;
+  readonly holdTicks: number;
+  readonly thresholds: Readonly<Record<string, number>>;
 }
 /** The part of the `rules` price list the UI shows; null without a profile. */
 export interface RulesView {
   readonly victoryCondition: string;
   readonly victoryHoldTicks: number;
+  readonly victoryThresholds: Readonly<Record<string, number>>;
+  /** The second condition that also wins; null when the match has one way to win. */
+  readonly victoryAlternate: VictoryAlternateView | null;
+  readonly hardTickLimit: number;
   readonly shipQueuePerSystem: number;
   readonly fleetSlotsFree: number;
   readonly routeSlotsFree: number;
@@ -374,6 +391,7 @@ export function normalizeOwnerView(raw: unknown): OwnerView | null {
         at: str(o['at']),
         status: str(o['status'], 'ACTIVE'),
         viaFleet: str(o['viaFleet']),
+        escorted: o['escorted'] === true,
       };
     }),
     tradeOffers: rows(r['tradeOffers']).map((e) => {
@@ -402,9 +420,36 @@ export function normalizeOwnerView(raw: unknown): OwnerView | null {
     tradeHubs: strs(r['tradeHubs']).slice(0, LIST_MAX),
     victoryHolds: rows(r['victoryHolds']).map((e) => {
       const o = obj(e);
-      return { kind: str(o['kind']), holders: strs(o['holders']), sinceTick: num(o['sinceTick']) };
+      return {
+        kind: str(o['kind']),
+        holders: strs(o['holders']),
+        sinceTick: num(o['sinceTick']),
+        condition: str(o['condition']),
+        requiredTicks: numOrNull(o['requiredTicks']),
+      };
     }),
     rules: normalizeRules(r['rules']),
+  };
+}
+
+function numberMap(raw: unknown): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (typeof raw !== 'object' || raw === null) return out;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>).slice(0, 16)) {
+    if (typeof v === 'number' && Number.isFinite(v)) out[k.slice(0, 64)] = v;
+  }
+  return out;
+}
+
+function normalizeAlternate(raw: unknown): VictoryAlternateView | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const o = obj(raw);
+  const condition = str(o['condition']);
+  if (condition === '') return null;
+  return {
+    condition,
+    holdTicks: num(o['holdTicks']),
+    thresholds: numberMap(o['thresholds']),
   };
 }
 
@@ -414,6 +459,9 @@ function normalizeRules(raw: unknown): RulesView | null {
   return {
     victoryCondition: str(o['victoryCondition']),
     victoryHoldTicks: num(o['victoryHoldTicks']),
+    victoryThresholds: numberMap(o['victoryThresholds']),
+    victoryAlternate: normalizeAlternate(o['victoryAlternate']),
+    hardTickLimit: num(o['hardTickLimit']),
     shipQueuePerSystem: num(o['shipQueuePerSystem']),
     fleetSlotsFree: num(o['fleetSlotsFree']),
     routeSlotsFree: num(o['routeSlotsFree']),

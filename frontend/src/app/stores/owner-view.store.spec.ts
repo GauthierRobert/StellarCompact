@@ -118,14 +118,28 @@ describe('OwnerViewStore', () => {
       neighbours: [{ systemId: 'sys-2', owner: null, roughStrength: 0, lastSeenTick: 7, surveyed: true }],
       shipBuilds: [{ id: 'build-1', system: 'sys-1', shipSpec: 'corvette', remainingTicks: 3 }, 'junk'],
       routes: [{ id: 'route-1', systemA: 'sys-1', systemB: 'sys-2', status: 'BLOCKADED', volume: 2.5 }],
-      sightedRoutes: [{ id: 'route-9', owner: 'faction-2', at: 'sys-2', status: 'ACTIVE', viaFleet: 'fleet-1' }],
+      sightedRoutes: [
+        { id: 'route-9', owner: 'faction-2', at: 'sys-2', status: 'ACTIVE', viaFleet: 'fleet-1' },
+        { id: 'route-8', owner: 'faction-2', at: 'sys-2', status: 'ACTIVE', viaFleet: 'fleet-1', escorted: true },
+      ],
       tradeOffers: [
         { id: 'offer-1', from: 'faction-1', to: 'faction-2', give: { minerals: 10 }, receive: { food: 5 }, expiresTick: 12 },
       ],
       orders: [{ id: 'order-1', hub: 'sys-1', side: 'SELL', resource: 'MINERALS', quantity: 4, price: 1.5, expiresTick: 20 }],
       tradeHubs: ['sys-1', 3],
-      victoryHolds: [{ kind: 'CONDITION', holders: ['faction-1'], sinceTick: 5 }],
-      rules: { victoryCondition: 'DOMINATION', victoryHoldTicks: 20, fleetSlotsFree: 2, marketCurrency: 'ENERGY' },
+      victoryHolds: [
+        { kind: 'CONDITION', holders: ['faction-1'], sinceTick: 5 },
+        { kind: 'INFLUENCE_TOP', condition: 'ECONOMIC', holders: ['faction-2'], sinceTick: 6, requiredTicks: 40 },
+      ],
+      rules: {
+        victoryCondition: 'DOMINATION',
+        victoryHoldTicks: 20,
+        victoryThresholds: { systemPct: 0.55, junk: 'x' },
+        victoryAlternate: { condition: 'ECONOMIC', holdTicks: 0, thresholds: { influenceTarget: 700 } },
+        hardTickLimit: 400,
+        fleetSlotsFree: 2,
+        marketCurrency: 'ENERGY',
+      },
     });
     const v = normalizeOwnerView(raw);
     expect(v?.ownSystems[0].buildings).toEqual([
@@ -139,10 +153,15 @@ describe('OwnerViewStore', () => {
     expect(v?.shipBuilds.length).toBe(2);
     expect(v?.routes[0].status).toBe('BLOCKADED');
     expect(v?.sightedRoutes[0].viaFleet).toBe('fleet-1');
+    expect(v?.sightedRoutes.map((r) => r.escorted)).toEqual([false, true]);
     expect(v?.tradeOffers[0].give).toEqual({ energy: 0, minerals: 10, food: 0, tech: 0, influence: 0 });
     expect(v?.orders[0]).toEqual(expect.objectContaining({ side: 'SELL', quantity: 4, price: 1.5 }));
     expect(v?.tradeHubs).toEqual(['sys-1']);
     expect(v?.victoryHolds[0].holders).toEqual(['faction-1']);
+    expect(v?.victoryHolds[1]).toEqual(expect.objectContaining({ kind: 'INFLUENCE_TOP', condition: 'ECONOMIC', requiredTicks: 40 }));
+    expect(v?.rules?.victoryThresholds).toEqual({ systemPct: 0.55 });
+    expect(v?.rules?.victoryAlternate).toEqual({ condition: 'ECONOMIC', holdTicks: 0, thresholds: { influenceTarget: 700 } });
+    expect(v?.rules?.hardTickLimit).toBe(400);
     expect(v?.rules).toEqual(expect.objectContaining({ victoryCondition: 'DOMINATION', victoryHoldTicks: 20, fleetSlotsFree: 2, offerSlotsFree: 0 }));
     store.apply(raw);
     expect(store.totals().shipsBuilding).toBe(2);

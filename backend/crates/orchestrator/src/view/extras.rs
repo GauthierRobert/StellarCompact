@@ -57,6 +57,17 @@ pub struct SightedRouteView {
     pub status: RouteStatus,
     /// The own fleet in range (lowest id).
     pub via_fleet: FleetId,
+    /// True while the route is under escort after a raid
+    /// (`routes.raidCooldownTicks`): a `Raid` ordered now would take nothing.
+    /// Only what the raider would learn, free of charge, by ordering the raid
+    /// (no `RouteRaided` follows); written only when true. Needs a profile.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub escorted: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "serde's skip signature")]
+const fn is_false(flag: &bool) -> bool {
+    !*flag
 }
 
 /// A directed trade offer the observer made or received, with both legs.
@@ -97,16 +108,38 @@ pub struct OrderView {
     pub expires_tick: i64,
 }
 
-/// A running victory hold: who is on course to win and since when. Public.
+/// A running victory hold: who is on course to win and since when. Public
+/// (the same record `VictoryImminent` announced and the spectator read lists).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VictoryHoldView {
-    /// `CONDITION` (the active victory condition) or `INFLUENCE_TOP`.
+    /// `CONDITION` (the primary victory condition), `ALTERNATE` (the
+    /// alternate one) or `INFLUENCE_TOP` (the Influence lead).
     pub kind: String,
     /// The factions holding it.
     pub holders: Vec<FactionId>,
     /// The tick the hold started on.
     pub since_tick: i64,
+    /// The condition the hold is about (`DOMINATION`, `ECONOMIC`, ...). Needs
+    /// a profile; absent without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
+    /// Ticks the hold must reach to win, counted from `since_tick`. Needs a
+    /// profile; absent without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_ticks: Option<i64>,
+}
+
+/// The alternate victory condition of the match: a second way to win.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VictoryAlternateView {
+    /// The condition (`DOMINATION`, `ECONOMIC`, ...).
+    pub condition: String,
+    /// Ticks it must be held for (0: it wins when met).
+    pub hold_ticks: i64,
+    /// Its thresholds, by balance-config key.
+    pub thresholds: BTreeMap<String, f64>,
 }
 
 /// Cost and build time of one hull.
@@ -165,8 +198,23 @@ pub struct RulesView {
     pub order_slots_free: i32,
     /// The resource market orders are priced in.
     pub market_currency: PhysicalResource,
-    /// The active victory condition.
+    /// The primary victory condition.
     pub victory_condition: String,
-    /// Ticks the victory condition must be held for.
+    /// Ticks the primary victory condition must be held for.
     pub victory_hold_ticks: i64,
+    /// The primary condition's thresholds, by balance-config key
+    /// (`systemPct`, `influenceTarget`, ...).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub victory_thresholds: BTreeMap<String, f64>,
+    /// The second condition that also wins, when the match has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub victory_alternate: Option<VictoryAlternateView>,
+    /// Tick at which the top-scored survivor wins regardless (0: no limit).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub hard_tick_limit: i64,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "serde's skip signature")]
+const fn is_zero(n: &i64) -> bool {
+    *n == 0
 }

@@ -123,6 +123,17 @@ impl Default for PlanMemory {
 ///   [`HOME_GUARD`](Self::HOME_GUARD) warships in its yards and asks every
 ///   enemy for a ceasefire.
 ///
+/// * **Victory** — it reads both ways to win from the price list and the
+///   running holds from the view. While a rival is on course to win it
+///   embargoes that rival (no trade, no aid, no new pact or route with it);
+///   against an Influence lead it researches
+///   [`PRESTIGE_TECH`](Self::PRESTIGE_TECH) and raises Monuments (up to one
+///   per owned system) to take the lead itself; against a territorial hold
+///   on its border, or when it is itself on course to win, it arms as if at
+///   war; on course to win it also fortifies, a Defence Platform on every
+///   system of its own. Whenever Influence can win the match it keeps one
+///   Monument per three owned systems.
+///
 /// "First free slot" is: lowest-id owned system, then lowest-id planet, then its
 /// lowest free slot. The thresholds are stockpile proxies because costs live in
 /// the balance profile, not in the view; the engine still validates every action.
@@ -205,6 +216,9 @@ impl ScriptedSovereign {
     /// The most warships the bot keeps, however many systems it owns (it
     /// keeps [`HOME_GUARD`](Self::HOME_GUARD) plus one per owned system).
     pub const HOME_GUARD_CAP: usize = 12;
+    /// The tech that unlocks the Monument, researched first while a rival
+    /// leads on Influence.
+    pub const PRESTIGE_TECH: &'static str = "monumentalWorks";
     /// Ticks between treaty proposals (so a refused one is not asked every tick).
     pub const PROPOSAL_CADENCE: i64 = 20;
     /// Ticks between directed trade proposals and between market orders.
@@ -327,8 +341,9 @@ impl ScriptedSovereign {
 
     /// The development desk: a Shipyard first, then the economy.
     fn choose_development(&self, view: &WorldView, budget: &mut Budget) -> Option<Action> {
-        let build = self
-            .choose_shipyard(view)
+        let build = choose_platform(view)
+            .or_else(|| choose_monument(view))
+            .or_else(|| self.choose_shipyard(view))
             .or_else(|| choose_special_building(view))
             .or_else(|| self.choose_build(view))?;
         let Action::Build { building_type, .. } = &build else {
@@ -381,7 +396,15 @@ impl ScriptedSovereign {
             return None;
         }
         let defence = TechId::new(Self::DEFENCE_TECH);
-        let urgent = (!view.at_war_with.is_empty()).then_some(&defence);
+        let prestige = TechId::new(Self::PRESTIGE_TECH);
+        let threat = victory_threat(view);
+        let urgent = if alarmed(view) {
+            Some(&defence)
+        } else if threat.is_some_and(|threat| threat.prestige) {
+            Some(&prestige)
+        } else {
+            None
+        };
         // Its queue first; with a price list, then whatever else can be
         // researched, cheapest first (ties by id).
         let mut further: Vec<(&TechId, f64)> = view
@@ -416,12 +439,21 @@ impl ScriptedSovereign {
     /// The diplomacy desk's one-shot actions: accept peaceful proposals, propose
     /// Non-Aggression to every foreign neighbour without one.
     fn choose_diplomacy(&self, view: &WorldView) -> Vec<Action> {
+        let leader = victory_threat(view);
         let mut actions: Vec<Action> = view
             .treaties
             .iter()
             .filter(|t| {
+                // Peace with anyone; commerce and common cause not with a
+                // rival that is on course to win (the proposal lapses).
+                let from_leader = t
+                    .parties
+                    .first()
+                    .is_some_and(|p| leader.is_some_and(|threat| threat.names(p)));
                 t.status == TreatyStatus::Proposed
                     && t.parties.first() != Some(&self.faction_id)
+                    && !(from_leader
+                        && matches!(t.treaty_type, TreatyType::TradePact | TreatyType::Alliance))
                     && (matches!(
                         t.treaty_type,
                         TreatyType::NonAggression | TreatyType::TradePact | TreatyType::Ceasefire
@@ -466,12 +498,16 @@ impl ScriptedSovereign {
                         || (!live && t.status == TreatyStatus::Proposed))
             })
         };
+        let threat = victory_threat(view);
         let partners: BTreeSet<&FactionId> = view
             .treaties
             .iter()
             .filter(|t| t.status == TreatyStatus::Active)
             .flat_map(|t| t.parties.iter())
             .filter(|party| **party != self.faction_id)
+            // Every pact is Influence for both sides: none for a rival that
+            // is on course to win.
+            .filter(|party| !threat.is_some_and(|threat| threat.names(party)))
             .collect();
         for other in partners {
             if with(TreatyType::NonAggression, other, true)
@@ -495,6 +531,7 @@ impl ScriptedSovereign {
                     with(TreatyType::TradePact, other, true)
                         && !with(TreatyType::Alliance, other, false)
                         && !view.at_war_with.contains(*other)
+                        && !threat.is_some_and(|threat| threat.names(other))
                 })
                 .collect();
             for other in allies {
@@ -565,7 +602,7 @@ impl ScriptedSovereign {
     /// The defence desk: at war, keep [`HOME_GUARD`](Self::HOME_GUARD) warships.
     fn choose_defence(&self, view: &WorldView, budget: &mut Budget) -> Option<Action> {
         view.rules.as_ref()?;
-        if view.at_war_with.is_empty() {
+        if !alarmed(view) {
             return None;
         }
         let afloat: i32 = view
@@ -593,6 +630,9 @@ impl ScriptedSovereign {
         };
         let me = &self.faction_id;
         let mut actions = Vec::new();
+        // A rival on course to win gets nothing from this bot.
+        let threat = victory_threat(view);
+        let embargoed = |other: &FactionId| threat.is_some_and(|threat| threat.names(other));
         // Incoming: accept what is fair and affordable, decline the rest.
         for offer in view.trade_offers.iter().filter(|o| o.to == *me) {
             let left = budget.left.minus(offer.receive);
@@ -604,7 +644,11 @@ impl ScriptedSovereign {
             let fair = total(offer.give) >= 0.9 * total(offer.receive)
                 && offer.give.influence >= 0.0
                 && offer.receive.influence <= 0.0;
-            if keeps_reserve && fair && !view.at_war_with.contains(&offer.from) {
+            if keeps_reserve
+                && fair
+                && !view.at_war_with.contains(&offer.from)
+                && !embargoed(&offer.from)
+            {
                 budget.left = left;
                 actions.push(Action::AcceptTrade {
                     offer_id: offer.id.clone(),
@@ -619,7 +663,10 @@ impl ScriptedSovereign {
         // offered to a faction that has since become an enemy.
         let mut open = 0usize;
         for offer in view.trade_offers.iter().filter(|o| o.from == *me) {
-            if budget.left.can_afford(offer.give) && !view.at_war_with.contains(&offer.to) {
+            if budget.left.can_afford(offer.give)
+                && !view.at_war_with.contains(&offer.to)
+                && !embargoed(&offer.to)
+            {
                 open += 1;
             } else {
                 actions.push(Action::WithdrawTrade {
@@ -643,7 +690,7 @@ impl ScriptedSovereign {
             .iter()
             .filter(|t| t.status == TreatyStatus::Active)
             .flat_map(|t| t.parties.iter())
-            .filter(|party| *party != me && !view.at_war_with.contains(party))
+            .filter(|party| *party != me && !view.at_war_with.contains(party) && !embargoed(party))
             .min();
         if let Some(partner) = partner
             && open == 0
@@ -692,6 +739,9 @@ impl ScriptedSovereign {
         if rules.route_slots_free <= 0 {
             return None;
         }
+        // A route into a partner's system pays that partner: not one who is
+        // on course to win.
+        let threat = victory_threat(view);
         let partners: BTreeSet<&FactionId> = view
             .treaties
             .iter()
@@ -700,6 +750,7 @@ impl ScriptedSovereign {
                     && matches!(t.treaty_type, TreatyType::TradePact | TreatyType::Alliance)
             })
             .flat_map(|t| t.parties.iter())
+            .filter(|party| !threat.is_some_and(|threat| threat.names(party)))
             .collect();
         let serviceable = |system: &SystemId| {
             view.own_systems.iter().any(|s| s.id == *system)
@@ -827,6 +878,59 @@ impl Sovereign for ScriptedSovereign {
         self.plan = PlanMemory::deserialize(snapshot).map_err(|e| RestoreError(e.to_string()))?;
         Ok(())
     }
+}
+
+/// A rival on course to win: the holders of the running victory hold (public,
+/// `victoryHolds`) that is closest to its end and that this bot has no part
+/// in.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Threat<'a> {
+    /// The factions holding it, ascending.
+    pub(super) holders: &'a [FactionId],
+    /// True iff the hold is about Influence (the prestige condition or the
+    /// Influence lead) rather than territory.
+    pub(super) prestige: bool,
+}
+
+impl Threat<'_> {
+    /// True iff `faction` is one of the holders.
+    pub(super) fn names(&self, faction: &FactionId) -> bool {
+        self.holders.contains(faction)
+    }
+}
+
+/// The condition name of the Influence win.
+const ECONOMIC: &str = "ECONOMIC";
+/// The hold record of the Influence lead.
+const INFLUENCE_TOP: &str = "INFLUENCE_TOP";
+
+/// The most pressing [`Threat`] in the view: the hold with the fewest ticks
+/// left (an unknown length counts as none left), then the lowest kind.
+pub(super) fn victory_threat(view: &WorldView) -> Option<Threat<'_>> {
+    let me = &view.self_view.id;
+    view.victory_holds
+        .iter()
+        .filter(|hold| !hold.holders.is_empty() && !hold.holders.contains(me))
+        .min_by_key(|hold| {
+            let left = hold.required_ticks.map_or(0, |required| {
+                required.saturating_sub(view.tick.saturating_sub(hold.since_tick))
+            });
+            (left, &hold.kind)
+        })
+        .map(|hold| Threat {
+            holders: &hold.holders,
+            prestige: hold.kind == INFLUENCE_TOP || hold.condition.as_deref() == Some(ECONOMIC),
+        })
+}
+
+/// True iff the match can be won on Influence: the primary or the alternate
+/// victory condition is the economic one.
+pub(super) fn prestige_wins(rules: &RulesView) -> bool {
+    rules.victory_condition == ECONOMIC
+        || rules
+            .victory_alternate
+            .as_ref()
+            .is_some_and(|alternate| alternate.condition == ECONOMIC)
 }
 
 /// What is left of the stockpiles after the orders already chosen this tick.
@@ -986,6 +1090,93 @@ pub(super) fn choose_special_building(view: &WorldView) -> Option<Action> {
     None
 }
 
+/// The prestige desk, when Influence can win the match: a Monument in the
+/// first free slot, up to one per three owned systems — and up to one per
+/// owned system while a rival holds an Influence lead, to take it. Only with
+/// a price list that has the Monument unlocked.
+fn choose_monument(view: &WorldView) -> Option<Action> {
+    let rules = view.rules.as_ref()?;
+    if !prestige_wins(rules) {
+        return None;
+    }
+    let contested = victory_threat(view).is_some_and(|threat| threat.prestige);
+    let kind = BuildingType::Monument;
+    if !rules.buildings.contains_key(kind.name()) {
+        return None;
+    }
+    let have: usize = view
+        .own_systems
+        .iter()
+        .map(|s| usize::try_from(s.count_of(kind)).unwrap_or(0))
+        .sum();
+    let wanted = if contested {
+        view.own_systems.len()
+    } else {
+        view.own_systems.len() / 3
+    };
+    if have >= wanted {
+        return None;
+    }
+    slot_for(view, kind).map(|(planet, slot)| Action::Build {
+        planet,
+        slot,
+        building_type: kind,
+    })
+}
+
+/// Fortifying a lead: while the bot itself is on course to win (and so is
+/// what every rival wants to stop), a Defence Platform on the lowest-id own
+/// system that has none and a free slot. Only with a price list that offers it.
+fn choose_platform(view: &WorldView) -> Option<Action> {
+    let rules = view.rules.as_ref()?;
+    let kind = BuildingType::DefensePlatform;
+    if !holds_the_lead(view) || !rules.buildings.contains_key(kind.name()) {
+        return None;
+    }
+    let mut systems: Vec<_> = view
+        .own_systems
+        .iter()
+        .filter(|s| s.count_of(kind) == 0)
+        .collect();
+    systems.sort_by(|a, b| a.id.cmp(&b.id));
+    systems.into_iter().find_map(|system| {
+        system
+            .owned_planets
+            .iter()
+            .filter(|p| p.has_free_slot())
+            .min_by(|a, b| a.id.cmp(&b.id))
+            .map(|planet| Action::Build {
+                planet: planet.id.clone(),
+                slot: planet.first_free_slot,
+                building_type: kind,
+            })
+    })
+}
+
+/// True iff the bot itself is on course to win (and so is everyone's target).
+fn holds_the_lead(view: &WorldView) -> bool {
+    view.rules.is_some()
+        && view
+            .victory_holds
+            .iter()
+            .any(|hold| hold.holders.contains(&view.self_view.id))
+}
+
+/// True iff the bot should arm: it is at war, or a rival it can see is
+/// holding a territorial victory condition (a conqueror on its border).
+fn alarmed(view: &WorldView) -> bool {
+    !view.at_war_with.is_empty()
+        || holds_the_lead(view)
+        || (view.rules.is_some()
+            && victory_threat(view).is_some_and(|threat| {
+                !threat.prestige
+                    && view
+                        .neighbours
+                        .iter()
+                        .any(|n| n.owner.as_ref().is_some_and(|owner| threat.names(owner)))
+            }))
+}
+
 /// One terraform step on the lowest-id planet that is ready for one.
 fn choose_terraform(view: &WorldView, budget: &mut Budget) -> Option<Action> {
     let rules = view.rules.as_ref()?;
@@ -1088,6 +1279,7 @@ fn choose_aid(view: &WorldView, me: &FactionId, budget: &mut Budget) -> Vec<Acti
         .filter(|t| t.treaty_type == TreatyType::Alliance && t.status == TreatyStatus::Active)
         .flat_map(|t| t.parties.iter())
         .filter(|party| *party != me)
+        .filter(|party| !victory_threat(view).is_some_and(|threat| threat.names(party)))
         .collect();
     for ally in allies {
         let (rich, amount) = richest(budget.left);

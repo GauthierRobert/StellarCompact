@@ -1111,11 +1111,41 @@ fn the_influence_leader_wins_by_holding_the_top_spot() {
     let (tied, _) = run(with_influence(600.0, 600.0), 6, &p, &no_lanes());
     assert_eq!(tied.status, GameStatus::Running);
 
+    // The lead is announced once, on the tick it starts.
     let (t4, events) = run(with_influence(600.0, 550.0), 4, &p, &no_lanes());
-    assert!(events.is_empty());
+    assert_eq!(
+        events,
+        vec![PublicEvent::VictoryImminent {
+            leader: a(),
+            tick: 10
+        }]
+    );
     assert_eq!(
         t4.victory_holds[VictoryHold::INFLUENCE_TOP].holders,
         vec![a()]
+    );
+    // A new leader restarts the clock and is announced in turn.
+    let mut overtaken = t4.clone();
+    overtaken
+        .factions
+        .get_mut(&b())
+        .unwrap()
+        .stockpiles
+        .influence = 700.0;
+    let (t5, events) = tick(overtaken, &[], &p, &no_lanes());
+    assert_eq!(
+        events,
+        vec![PublicEvent::VictoryImminent {
+            leader: b(),
+            tick: 14
+        }]
+    );
+    assert_eq!(
+        t5.victory_holds[VictoryHold::INFLUENCE_TOP],
+        VictoryHold {
+            holders: vec![b()],
+            since_tick: 14
+        }
     );
     let (won, events) = tick(t4, &[], &p, &no_lanes());
     assert_eq!(

@@ -287,12 +287,14 @@ export class MatchesComponent implements OnInit, OnDestroy {
   }
 
   /**
-   * Offer start/pause/resume only on matches this browser's user created: the
-   * server lets nobody else (bar an operator) control a match, and a seat
-   * owner is not its creator. The match page asks the server (`/access`).
+   * Offer start/pause/resume where the server says the signed-in caller may
+   * control the match (its creator, or an operator). A server that predates
+   * the flag falls back to the "created in this browser" hint. Display only:
+   * the server checks every control call.
    */
   protected canControl(g: GameSummary): boolean {
-    return this.auth.isAuthenticated() && this.session.createdHere(g.gameId);
+    if (!this.auth.isAuthenticated()) return false;
+    return g.canControl ?? this.session.createdHere(g.gameId);
   }
 
   /** A seat can still be claimed or re-briefed only before the first start. */

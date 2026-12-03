@@ -2,6 +2,7 @@ import { Injectable, inject, signal } from '@angular/core';
 import { FactionStore, type FactionSnapshot } from '../stores/faction.store';
 import { OverlayStore, type RouteOverlay, type SystemOverlay } from '../stores/overlay.store';
 import { EventsStore, type PublicEvent } from '../stores/events.store';
+import { VictoryStore } from '../stores/victory.store';
 import {
   EmpireStore,
   type BuildOrder,
@@ -257,12 +258,23 @@ const TERRAFORM_CHAIN: Record<string, string> = {
   terran: 'oceanic',
 };
 
+type DemoHoldKind = 'CONDITION' | 'INFLUENCE_TOP';
+
+/** The demo's victory rule: illustrative numbers, mirroring the small profile's shape. */
+const DEMO_VICTORY = {
+  systemPct: 0.6,
+  holdTicks: 20,
+  influenceTarget: 20_000,
+  orTopForTicks: 120,
+} as const;
+
 @Injectable({ providedIn: 'root' })
 export class DemoModeService {
   private readonly factionStore = inject(FactionStore);
   private readonly overlayStore = inject(OverlayStore);
   private readonly eventsStore = inject(EventsStore);
   private readonly empireStore = inject(EmpireStore);
+  private readonly victoryStore = inject(VictoryStore);
 
   /** True while the demo simulation is driving the stores. */
   readonly enabled = signal<boolean>(false);
@@ -288,6 +300,10 @@ export class DemoModeService {
   private timer: ReturnType<typeof setInterval> | null = null;
   private nextRouteId = 1;
   private nextBuildId = 1;
+  /** Running victory timers, shaped like the server's `victory.holds`. */
+  private holds = new Map<DemoHoldKind, { holder: string; sinceTick: number }>();
+  /** The show goes on after a win, but it is announced only once. */
+  private victoryAnnounced = false;
 
   // --- player Kardashev-era empire model ---
   /** Per-tech runtime state by id. */
@@ -349,6 +365,8 @@ export class DemoModeService {
     this.tick.set(0);
     this.eventsStore.reset();
     this.routes.clear();
+    this.holds.clear();
+    this.victoryAnnounced = false;
     this.initFactions();
     this.initEmpire();
     this.enabled.set(true);
@@ -832,6 +850,9 @@ export class DemoModeService {
     if (this.chance(0.16)) {
       this.raidRoute(events, t);
     }
+    if (this.chance(0.14)) {
+      this.completeTrade(events, t);
+    }
 
     // 7) Diplomacy shifts.
     if (this.chance(0.12)) {
@@ -839,7 +860,7 @@ export class DemoModeService {
     }
 
     // 8) Player dashboard progression.
-    this.advancePlayerEmpire(t);
+    this.advancePlayerEmpire(events, t);
 
     // 9) Victory check (display proxy).
     this.maybeVictory(events, t);
@@ -940,7 +961,23 @@ export class DemoModeService {
     const st = this.systems.get(target.id)!;
     st.blockade = 4 + Math.floor(this.rnd() * 5);
     st.activity = Math.max(st.activity, 1);
-    events.push(this.evt('RouteRaided', [st.owner ?? '?'], String(target.id), t));
+    // A blockade names the blockader first, then the route's owner.
+    const blockader = st.owner ? this.nearestRivalOwner(target, st.owner) : null;
+    if (st.owner && blockader) {
+      events.push(this.evt('RouteBlockaded', [blockader, st.owner], String(target.id), t));
+    } else {
+      events.push(this.evt('RouteRaided', [st.owner ?? '?'], String(target.id), t));
+    }
+  }
+
+  /** Two Sovereigns that are not at war settle a trade. */
+  private completeTrade(events: PublicEvent[], t: number): void {
+    const alive = this.factions.filter((f) => !f.eliminated);
+    if (alive.length < 2) return;
+    const a = this.pick(alive);
+    const b = this.pick(alive);
+    if (a.id === b.id || this.getRelation(a.id, b.id) === 'war') return;
+    events.push(this.evt('TradeCompleted', [a.id, b.id], undefined, t));
   }
 
   private tryCreateRoute(initial: boolean, events?: PublicEvent[], t = 0): void {
@@ -1039,7 +1076,7 @@ export class DemoModeService {
     }
   }
 
-  private advancePlayerEmpire(t: number): void {
+  private advancePlayerEmpire(events: PublicEvent[], t: number): void {
     // Builds progress; completed ones are replaced with a fresh order.
     this.builds = this.builds.map((b) => {
       const np = Math.min(1, b.progress + 0.06 + this.rnd() * 0.05);
@@ -1067,6 +1104,7 @@ export class DemoModeService {
         p.terraform = { ...p.terraform, progress: Math.min(1, p.terraform.progress + 0.01) };
         if (p.terraform.progress >= 1) {
           p.biome = p.terraform.target;
+          events.push(this.evt('PlanetTerraformed', [this.playerFactionId()], String(p.systemId), t));
           p.terraform = TERRAFORM_CHAIN[p.biome]
             ? { target: TERRAFORM_CHAIN[p.biome], progress: 0 }
             : null;
@@ -1186,13 +1224,76 @@ export class DemoModeService {
     return this.world!.systems.find((s) => s.id === id)?.name ?? 'Deep Space';
   }
 
+  /**
+   * Victory timers (display proxy of the engine's): one Sovereign holding the
+   * domination share, and one leading on Influence. A timer that starts or
+   * changes hands is announced once (`VictoryImminent`); a completed one ends
+   * in a single `VictoryAchieved`.
+   */
   private maybeVictory(events: PublicEvent[], t: number): void {
     const total = this.world!.systems.length;
-    for (const f of this.factions) {
-      if (this.systemCount(f.id) / total > 0.6) {
-        events.push(this.evt('VictoryAchieved', [f.id], undefined, t));
-      }
+    const alive = this.factions.filter((f) => !f.eliminated);
+    const dominant = alive.find((f) => this.systemCount(f.id) / total >= DEMO_VICTORY.systemPct);
+    const ranked = [...alive].sort((x, y) => y.resources.influence - x.resources.influence);
+    const leads =
+      ranked.length > 1 && ranked[0].resources.influence > ranked[1].resources.influence
+        ? ranked[0]
+        : undefined;
+    this.trackHold('CONDITION', dominant?.id, DEMO_VICTORY.holdTicks, events, t);
+    this.trackHold('INFLUENCE_TOP', leads?.id, DEMO_VICTORY.orTopForTicks, events, t);
+  }
+
+  private trackHold(
+    kind: DemoHoldKind,
+    holder: string | undefined,
+    required: number,
+    events: PublicEvent[],
+    t: number,
+  ): void {
+    const running = this.holds.get(kind);
+    if (!holder) {
+      this.holds.delete(kind);
+      return;
     }
+    if (running?.holder !== holder) {
+      this.holds.set(kind, { holder, sinceTick: t });
+      if (!this.victoryAnnounced) events.push(this.evt('VictoryImminent', [holder], undefined, t));
+      return;
+    }
+    if (!this.victoryAnnounced && t - running.sinceTick >= required) {
+      this.victoryAnnounced = true;
+      events.push(this.evt('VictoryAchieved', [holder], undefined, t));
+    }
+  }
+
+  /** The public `victory` block, in the shape `GET /api/games/{id}/state` serves. */
+  private victoryBlock(t: number): unknown {
+    const required = (kind: DemoHoldKind): number =>
+      kind === 'CONDITION' ? DEMO_VICTORY.holdTicks : DEMO_VICTORY.orTopForTicks;
+    return {
+      enabled: true,
+      condition: 'DOMINATION',
+      thresholds: { systemPct: DEMO_VICTORY.systemPct },
+      holdTicks: DEMO_VICTORY.holdTicks,
+      hardTickLimit: 0,
+      alternate: {
+        condition: 'ECONOMIC',
+        thresholds: {
+          influenceTarget: DEMO_VICTORY.influenceTarget,
+          orTopForTicks: DEMO_VICTORY.orTopForTicks,
+          orTopMinShare: 0,
+        },
+        holdTicks: 0,
+      },
+      holds: [...this.holds.entries()].map(([kind, h]) => ({
+        kind,
+        condition: kind === 'CONDITION' ? 'DOMINATION' : 'ECONOMIC',
+        holders: [h.holder],
+        sinceTick: h.sinceTick,
+        heldTicks: Math.min(t - h.sinceTick, required(kind)),
+        requiredTicks: required(kind),
+      })),
+    };
   }
 
   // ---- publish to stores ----
@@ -1233,6 +1334,9 @@ export class DemoModeService {
 
     // Tick heartbeat for the event feed badge.
     this.eventsStore.applyTick({ tick: t, status: 'RUNNING', startedAt: 0 });
+
+    // The ways to win and who is on course (standings + match panel).
+    this.victoryStore.apply(this.victoryBlock(t));
 
     // Owner-private empire detail (dashboard).
     this.empireStore.set(this.buildEmpireState());

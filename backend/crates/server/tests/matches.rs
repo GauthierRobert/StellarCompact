@@ -423,6 +423,50 @@ async fn lifecycle_is_restricted_to_the_creator(app: App) {
         .ok(StatusCode::OK);
     assert_eq!(access(common::ADMIN).await["canControl"], true);
     assert_eq!(access(common::ADMIN).await["isCreator"], false);
+
+    // The summary and the list carry the same two flags for the caller — from the
+    // server, so a creator on another device gets its controls — and never the name
+    // of the creator.
+    let flags = |summary: &Value| {
+        (
+            summary["isCreator"].as_bool().expect("isCreator"),
+            summary["canControl"].as_bool().expect("canControl"),
+        )
+    };
+    for (user, expected) in [
+        (Some("alice"), (true, true)),
+        (Some("bob"), (false, false)),
+        (Some(common::ADMIN), (false, true)),
+        (None, (false, false)),
+    ] {
+        let get = |path: String| {
+            let app = &app;
+            async move {
+                match user {
+                    Some(user) => app.get_as(user, &path).await.ok(StatusCode::OK),
+                    None => app
+                        .call(Method::GET, &path, None, None)
+                        .await
+                        .ok(StatusCode::OK),
+                }
+            }
+        };
+        let one = get(format!("/api/games/{id}")).await;
+        assert_eq!(flags(&one), expected, "summary as {user:?}");
+        let listed = get("/api/games?limit=100".to_owned()).await;
+        let row = listed
+            .as_array()
+            .expect("a list")
+            .iter()
+            .find(|row| row["gameId"] == id.as_str())
+            .expect("the match is listed");
+        assert_eq!(flags(row), expected, "list as {user:?}");
+        assert!(
+            !listed.to_string().contains("alice"),
+            "the creator is not named"
+        );
+        assert!(row.get("createdBy").is_none());
+    }
 }
 
 /// Regression (security review, finding 1): seats are taken by invitation, and only before

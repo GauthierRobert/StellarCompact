@@ -17,6 +17,7 @@ use crate::view::{FleetView, WorldView};
 use super::retry::RetryBook;
 use super::scripted::{
     Budget, balanced_build, choose_colonise, order_hull, route, set_out_with, slot_for,
+    victory_threat,
 };
 use super::{RestoreError, Sovereign, SovereignConfigError};
 
@@ -68,7 +69,16 @@ use super::{RestoreError, Sovereign, SovereignConfigError};
 /// * it assaults only with a fleet that can capture and outguns the target's
 ///   estimated defence, advances when it is strong enough for a target out of
 ///   range, and otherwise musters at its Shipyard, where new hulls join it;
-///   enemy routes its fleets sight are blockaded, then raided;
+///   enemy routes its fleets sight are blockaded, then raided — a route the
+///   view shows under escort (`escorted`) is left alone until the escort is
+///   gone, so no raid is ordered that could take nothing;
+/// * it denies a leader: a faction holding a running victory hold (territory
+///   or Influence, `victoryHolds`) that this bot has no part in becomes its
+///   rival ahead of everyone else — it breaks a Non-Aggression pact or
+///   Ceasefire with that faction once armed, declares war and campaigns
+///   against it, and sabotages it every
+///   [`SABOTAGE_CADENCE`](Self::SABOTAGE_CADENCE) ticks even while it cannot
+///   reach it;
 /// * it keeps settling neutral systems: at peace with whatever fleet is idle
 ///   (one that cannot capture first), at war with the fleets that cannot
 ///   capture only — its warfleets have other orders, and a conqueror that
@@ -122,8 +132,6 @@ impl AggressiveScriptedSovereign {
     pub const DEMAND_CADENCE: i64 = 12;
     /// Ticks between sabotage operations while at war.
     pub const SABOTAGE_CADENCE: i64 = 20;
-    /// Ticks between raids on a blockaded route.
-    pub const RAID_CADENCE: i64 = 6;
     /// Ships a fleet needs before the bot breaks a pact to start a new war.
     pub const BREAKOUT_SHIPS: i32 = 4;
 
@@ -216,7 +224,10 @@ impl AggressiveScriptedSovereign {
         None
     }
 
-    /// The faction to fight: the lowest-id current enemy that still owns a
+    /// The faction to fight: with a price list, the lowest-id holder of a
+    /// running victory hold (see [`victory_threat`]) that owns a revealed
+    /// neighbour system and is an enemy already or not shielded by a binding
+    /// peace; else the lowest-id current enemy that still owns a
     /// revealed neighbour system (one war at a time), else the lowest-id owner
     /// of a revealed neighbour system that is neither this bot nor shielded by a
     /// binding peace.
@@ -227,6 +238,18 @@ impl AggressiveScriptedSovereign {
                 .filter_map(|n| n.owner.as_ref())
                 .filter(|owner| **owner != self.faction_id)
         };
+        // A faction on course to win comes first, whoever else it is fighting.
+        if view.rules.is_some()
+            && let Some(threat) = victory_threat(view)
+            && let Some(leader) = owners()
+                .filter(|owner| threat.names(owner))
+                .filter(|owner| {
+                    view.at_war_with.contains(owner) || !self.has_binding_peace(view, owner)
+                })
+                .min()
+        {
+            return Some(leader);
+        }
         owners()
             .filter(|owner| view.at_war_with.contains(owner))
             .min()
@@ -441,6 +464,43 @@ impl AggressiveScriptedSovereign {
                 }
             }
         }
+        // Denying a leader it is not fighting yet: sabotage wherever it is,
+        // and no pact with it once this bot is armed.
+        if let Some(threat) = victory_threat(view) {
+            let fighting = rival.is_some_and(|rival| at_war && threat.names(rival));
+            if !fighting
+                && tick % Self::SABOTAGE_CADENCE == 0
+                && let Some(leader) = threat.holders.first()
+                && let Some(cost) = rules.espionage.get(EspionageOperation::Sabotage.name())
+                && budget.spend(*cost)
+            {
+                actions.push(Action::Espionage {
+                    target: leader.clone(),
+                    operation_type: EspionageOperation::Sabotage,
+                });
+            }
+            let pact = view
+                .treaties
+                .iter()
+                .filter(|t| {
+                    t.status == TreatyStatus::Active
+                        && matches!(
+                            t.treaty_type,
+                            TreatyType::NonAggression | TreatyType::Ceasefire
+                        )
+                        && t.parties.iter().any(|party| threat.names(party))
+                })
+                .map(|t| &t.id)
+                .min();
+            if armed && let Some(pact) = pact {
+                let break_out = Action::BreakTreaty {
+                    treaty_id: pact.clone(),
+                };
+                if !actions.contains(&break_out) {
+                    actions.push(break_out);
+                }
+            }
+        }
         // Commerce raiding: blockade a working route, raid a blockaded one.
         for sighted in &view.sighted_routes {
             match sighted.status {
@@ -450,7 +510,8 @@ impl AggressiveScriptedSovereign {
                         route: sighted.id.clone(),
                     },
                 }),
-                RouteStatus::Blockaded if tick % Self::RAID_CADENCE == 0 => {
+                // One raid per escort period: each one ordered lands.
+                RouteStatus::Blockaded if !sighted.escorted => {
                     actions.push(Action::Raid {
                         fleet: sighted.via_fleet.clone(),
                         route_id: sighted.id.clone(),

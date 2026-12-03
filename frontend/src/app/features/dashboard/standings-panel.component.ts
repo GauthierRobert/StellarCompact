@@ -1,11 +1,7 @@
 import { ChangeDetectionStrategy, Component, computed, inject, input } from '@angular/core';
 import { FactionStore, type FactionSnapshot } from '../../stores/faction.store';
-import {
-  VictoryStore,
-  victoryConditionLabel,
-  victoryRuleText,
-  type HoldProgress,
-} from '../../stores/victory.store';
+import { VictoryStore, type HoldProgress } from '../../stores/victory.store';
+import { VictoryWaysComponent } from '../hud/victory-ways.component';
 import { compact, percent } from '../../util/format';
 import { seatTypeLabel } from '../../util/status';
 
@@ -15,16 +11,16 @@ interface StandingRow {
   readonly share: number;
   readonly scoreText: string;
   readonly you: boolean;
-  /** Running victory hold this Sovereign is part of, if any. */
-  readonly hold: HoldProgress | null;
+  /** Running victory holds this Sovereign is part of (most advanced first). */
+  readonly holds: readonly HoldProgress[];
 }
 
 /**
  * Standings: every Sovereign with its server tint, name, score, territory and
  * share bar. Shared by the live HUD and the demo — it reads only the
  * FactionStore, which the live session feeds from `GET /factions` and the demo
- * feeds from its script — plus the VictoryStore (the public victory rule and
- * its running hold timers), which stays empty in the demo.
+ * feeds from its script — plus the VictoryStore (every way to win and the hold
+ * timers running on each), shown above the rows by `app-victory-ways`.
  *
  * Rows are a fixed grid with tabular numerals, so a tick that changes a score
  * re-renders text in place with no layout shift.
@@ -32,23 +28,16 @@ interface StandingRow {
 @Component({
   selector: 'app-standings-panel',
   changeDetection: ChangeDetectionStrategy.OnPush,
+  imports: [VictoryWaysComponent],
   template: `
     <section class="sc-panel" aria-labelledby="standings-h">
       <h2 class="sc-head" id="standings-h">Standings<span class="sc-head-rule"></span>
         <span class="sc-num">{{ active() }} active</span>
       </h2>
-      @if (win(); as w) {
-        <div class="win">
-          <span class="sc-eyebrow">Victory · {{ w.label }}</span>
-          <span class="win-text">{{ w.text }}</span>
-          @if (w.limit > 0) {
-            <span class="win-sub">Hard limit: tick <span class="sc-num">{{ w.limit }}</span> — top score wins</span>
-          }
-        </div>
-      }
+      <app-victory-ways />
       <ol class="rows">
         @for (r of rows(); track r.f.factionId) {
-          <li class="row" [class.row--out]="r.f.eliminated" [class.row--you]="r.you" [class.row--hold]="r.hold">
+          <li class="row" [class.row--out]="r.f.eliminated" [class.row--you]="r.you" [class.row--hold]="r.holds.length > 0">
             <span class="rank sc-num">{{ r.rank }}</span>
             <span class="sc-swatch" [style.background]="r.f.colour"></span>
             <span class="who">
@@ -65,16 +54,18 @@ interface StandingRow {
             <span class="sc-meter share" role="img" [attr.aria-label]="'Territory share ' + pct(r.share)">
               <span [style.width]="pct(r.share)" [style.background]="r.f.colour"></span>
             </span>
-            @if (r.hold; as h) {
+            @if (r.holds.length > 0) {
               <span class="hold">
-                <span class="hold-label">
-                  <span class="sc-warn">{{ h.kind === 'INFLUENCE_TOP' ? 'Leading on Influence' : 'Closing in on victory' }}</span>
-                  <span class="sc-num">{{ h.heldTicks }} / {{ h.requiredTicks }} ticks</span>
-                </span>
-                <span class="sc-meter hold-meter" role="img"
-                  [attr.aria-label]="'Victory hold: ' + h.heldTicks + ' of ' + h.requiredTicks + ' ticks, ' + h.remaining + ' to go'">
-                  <span [style.width]="pct(h.fraction)"></span>
-                </span>
+                @for (h of r.holds; track h.kind) {
+                  <span class="hold-label">
+                    <span class="sc-warn">{{ h.label }}</span>
+                    <span class="sc-num">{{ h.remaining }} {{ h.remaining === 1 ? 'tick' : 'ticks' }} to win</span>
+                  </span>
+                  <span class="sc-meter hold-meter" role="img"
+                    [attr.aria-label]="h.label + ': ' + h.heldTicks + ' of ' + h.requiredTicks + ' ticks, ' + h.remaining + ' to go'">
+                    <span [style.width]="pct(h.fraction)"></span>
+                  </span>
+                }
               </span>
             }
           </li>
@@ -113,21 +104,6 @@ interface StandingRow {
       }
       .row--hold {
         grid-template-areas: 'rank sw who score' '. . share share' '. . hold hold';
-      }
-      .win {
-        display: flex;
-        flex-direction: column;
-        gap: 4px;
-        padding: 0 14px 10px;
-        border-bottom: 1px solid var(--sc-border);
-      }
-      .win-text {
-        font-size: var(--fs-label);
-        color: #fff;
-      }
-      .win-sub {
-        font-size: var(--fs-micro);
-        color: var(--sc-text-faint);
       }
       .hold {
         grid-area: hold;
@@ -213,20 +189,9 @@ export class StandingsPanelComponent {
       share: total > 0 && !f.eliminated ? f.systemCount / total : 0,
       scoreText: f.score !== undefined ? compact(f.score) : String(f.systemCount),
       you: you !== '' && f.factionId === you,
-      hold: f.eliminated ? null : (holds.get(f.factionId) ?? null),
+      holds: f.eliminated ? [] : (holds.get(f.factionId) ?? []),
     }));
   });
-  /** The victory rule in words; null until the server has told us. */
-  protected readonly win = computed(() => {
-    const rule = this.victory.rule();
-    if (!rule) return null;
-    return {
-      label: rule.enabled ? victoryConditionLabel(rule.condition) : 'None',
-      text: victoryRuleText(rule),
-      limit: rule.hardTickLimit,
-    };
-  });
-
   protected readonly seatLabel = seatTypeLabel;
   protected pct(v: number): string {
     return percent(Math.min(1, Math.max(0, v)));

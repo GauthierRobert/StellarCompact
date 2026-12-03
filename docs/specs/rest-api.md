@@ -198,7 +198,7 @@ GET /api/galaxy/{gameId}/overlay?bbox=minX,minY,maxX,maxY&sinceTick=N
 ## Match lifecycle
 
 ```
-POST /api/games                      { seed?, size?, galaxyShape?, factionCount?, tickIntervalMs?, victoryCondition?, balanceProfile?, seats?, joinPolicy? } → 201 GameSummary { gameId, gameSeed, status:CREATED, tick, balanceProfile, factions[], size, galaxyShape, galaxy { shape, rMax, starListMinLevel, maxLevel, expectedStars }, joinPolicy } + { joinCode? }
+POST /api/games                      { seed?, size?, galaxyShape?, factionCount?, tickIntervalMs?, victoryCondition?, balanceProfile?, seats?, joinPolicy? } → 201 GameSummary { gameId, gameSeed, status:CREATED, tick, isCreator, canControl, balanceProfile, factions[], size, galaxyShape, galaxy { shape, rMax, starListMinLevel, maxLevel, expectedStars }, joinPolicy } + { joinCode? }
 GET  /api/games/{gameId}/access      → MatchAccess { gameId, joinPolicy, joinable, directivesLocked, isCreator, canControl, joinCode? }
 GET  /api/games[?status=&limit=]     → GameSummary[]  (newest first)
 GET  /api/games/{gameId}             → GameSummary
@@ -242,6 +242,12 @@ Implemented contract (Rust server, `crates/server/src/matches`). Every response 
   `joinCode` — present only for the creator or an operator of an `invite` match. Anonymous callers
   get the public fields with `isCreator:false` (and `canControl:false` unless the match is open to
   everyone as described above). It is advisory: every write re-checks server-side.
+  Every `GameSummary` (`GET /api/games`, `GET /api/games/{gameId}`, the lifecycle responses and
+  the `201` of a create) carries the same two flags **for the authenticated caller**:
+  `isCreator` and `canControl`, computed server-side from the verified principal (both `false`
+  for an anonymous caller, unless the match is open to everyone as above). A list can therefore
+  show Start/Pause/Resume to the creator on any device without one `…/access` call per row. The
+  creator's name is never part of a `GameSummary`; `/api` responses are `no-store`.
 - **Quotas per creator** (`429` `problem+json`, nothing changes). A principal may have at most
   `matches.max_unfinished_per_principal` (16) matches that are not `CONCLUDED`/`ARCHIVED`, at most
   `matches.max_llm_seats_per_principal` (16) `LLM` seats across them, and at most
@@ -319,17 +325,26 @@ Implemented contract (Rust server, `crates/server/src/matches`). Every response 
 - **State read** (`GET …/state`). Without `requester`: the strictly public `SpectatorView`
   `{ gameId, tick, status, reputations[ {factionId, reputation} ], factions[ {factionId, name, tint} ], victory }`
   — no private faction state at all. `victory` is how the match is won and who is on course to
-  win it: `{ condition, enabled, thresholds{}, holdTicks, hardTickLimit, holds[] }`.
-  `condition` is the profile's active condition (`DOMINATION` | `ECONOMIC` | `DIPLOMATIC` |
-  `SURVIVAL` | `WONDER` | `ASCENSION`) and `enabled` whether it is evaluated; `thresholds` carries
-  that condition's own balance values by config key (`systemPct`; `influenceTarget`,
-  `orTopForTicks`, `orTopMinShare`; `allianceMajorityPct`; `tickLimit`; `stages`;
-  `ascensionRequiredTier`); `holdTicks` is how long the condition must be kept (0: it wins when
-  met); `hardTickLimit` the tick at which the top-scored survivor wins regardless (0: none).
-  `holds[]` lists the running hold timers `{ kind, holders[], sinceTick, heldTicks, requiredTicks }`
-  — `kind` is `CONDITION` (the active condition, announced by `VictoryImminent`) or
-  `INFLUENCE_TOP` (the economic lead); `heldTicks` counts `0..=requiredTicks`; the list is empty
-  when nobody is on course. All of it is balance configuration or already-public knowledge. With `?requester=factionId`: that faction's fog-filtered
+  win it: `{ condition, enabled, thresholds{}, holdTicks, hardTickLimit, holds[], alternate? }`.
+  `condition` is the profile's **primary** condition (`DOMINATION` | `ECONOMIC` | `DIPLOMATIC` |
+  `SURVIVAL` | `WONDER` | `ASCENSION`) and `enabled` whether the conditions are evaluated;
+  `thresholds` carries that condition's own balance values by config key (`systemPct`;
+  `influenceTarget`, `orTopForTicks`, `orTopMinShare`; `allianceMajorityPct`; `tickLimit`;
+  `stages`; `ascensionRequiredTier`); `holdTicks` is how long the primary condition must be kept
+  (0: it wins when met); `hardTickLimit` the tick at which the top-scored survivor wins regardless
+  (0: none). `alternate` — present only when the profile names a second condition that also wins
+  (`victory.alternate`, game-design 07 §1) — is `{ condition, thresholds{}, holdTicks }` with the
+  same meaning for that condition (for `ECONOMIC`: the Influence target, and the lead of
+  `orTopMinShare` of the target kept for `orTopForTicks`).
+  `holds[]` lists the running hold timers
+  `{ kind, condition, holders[], sinceTick, heldTicks, requiredTicks }` — `kind` is `CONDITION`
+  (the primary condition), `ALTERNATE` (the alternate condition) or `INFLUENCE_TOP` (the Influence
+  lead of an `ECONOMIC` condition, primary or alternate; its single holder is who currently
+  leads); `condition` names the condition the hold is about; `requiredTicks` is **that hold's
+  own** requirement (the primary's `holdTicks`, the alternate's `holdTicks`, or `orTopForTicks`)
+  and `heldTicks` counts `0..=requiredTicks`. Every hold was announced by a `VictoryImminent`
+  event on the tick it started. A record the profile gives no meaning to is not listed; the list
+  is empty when nobody is on course. All of it is balance configuration or already-public knowledge. With `?requester=factionId`: that faction's fog-filtered
   `WorldView`, built by the authoritative `WorldViewBuilder` with the match's balance profile (so
   it carries the `rules` price list and every field of `agent-io-schema.md`), **only for the
   verified owner of that seat**: no authenticated principal ⇒ `401`; a principal that does not own the seat (including a

@@ -30,6 +30,13 @@
 //! (even adjacent ones), orders not addressed to the observer, treaties between
 //! third parties, wars between third parties, routes.
 //!
+//! Public by rule and listed for everyone: the running victory holds (who is
+//! on course to win, by which condition, since when — what `VictoryImminent`
+//! announced) and, with a profile, the match's victory rules (primary and
+//! alternate condition, thresholds, hold lengths: profile configuration).
+//! A sighted enemy route additionally says whether it is under escort after a
+//! raid — exactly what ordering the raid would tell its raider for nothing.
+//!
 //! The projection is pure and every list is sorted by id, so the same state
 //! always yields the same view.
 
@@ -40,13 +47,13 @@ use stellar_engine::config::BalanceProfile;
 use stellar_engine::resolve::{combat, development, market, routes, shipyard, trade, victory};
 use stellar_engine::state::{
     ActiveSystem, Biome, BuildingStatus, BuildingType, Faction, FactionId, Fleet, FleetId,
-    GameState, Planet, SystemId, TechId, TechStatus, TreatyStatus, TreatyType,
+    GameState, Planet, RouteId, SystemId, TechId, TechStatus, TreatyStatus, TreatyType, marks,
 };
 
 use super::{
     FleetView, InboxMessage, NeighbourView, OfferView, OrderView, PlanetView, RepEntry, RouteView,
     RulesView, SelfView, ShipBuildView, ShipRuleView, SightedRouteView, SystemAdjacency,
-    SystemView, TradeOfferView, TreatyView, VictoryHoldView, WorldView,
+    SystemView, TradeOfferView, TreatyView, VictoryAlternateView, VictoryHoldView, WorldView,
 };
 
 /// A view could not be built.
@@ -253,7 +260,7 @@ impl WorldViewBuilder {
                     volume: r.volume,
                 })
                 .collect(),
-            sighted_routes: sighted_routes(state, adjacency, observer),
+            sighted_routes: sighted_routes(state, adjacency, observer, profile),
             trade_offers: state
                 .trade_offers
                 .values()
@@ -285,10 +292,15 @@ impl WorldViewBuilder {
             victory_holds: state
                 .victory_holds
                 .iter()
-                .map(|(kind, hold)| VictoryHoldView {
-                    kind: kind.clone(),
-                    holders: hold.holders.clone(),
-                    since_tick: hold.since_tick,
+                .map(|(kind, hold)| {
+                    let rule = profile.and_then(|p| victory::hold_rule(p, kind));
+                    VictoryHoldView {
+                        kind: kind.clone(),
+                        holders: hold.holders.clone(),
+                        since_tick: hold.since_tick,
+                        condition: rule.map(|(condition, _)| condition.name().to_owned()),
+                        required_ticks: rule.map(|(_, required)| required),
+                    }
                 })
                 .collect(),
             rules: profile.map(|profile| rules_view(state, me, profile)),
@@ -412,7 +424,18 @@ fn sighted_routes(
     state: &GameState,
     adjacency: &SystemAdjacency,
     observer: &FactionId,
+    profile: Option<&BalanceProfile>,
 ) -> Vec<SightedRouteView> {
+    // A raid ordered on this view resolves on `state.tick`: it finds the
+    // route escorted while the last raid is less than the cooldown ago.
+    let cooldown = profile.map_or(0, |p| i64::from(p.routes.raid_cooldown_ticks));
+    let escorted = |route: &RouteId| {
+        cooldown > 0
+            && state
+                .marks
+                .get(&marks::raid(route))
+                .is_some_and(|last| state.tick.saturating_sub(*last) < cooldown)
+    };
     let enemies = at_war_with(state, observer);
     if enemies.is_empty() {
         return Vec::new();
@@ -446,6 +469,7 @@ fn sighted_routes(
                     at: end.clone(),
                     status: route.status,
                     via_fleet: fleet.id.clone(),
+                    escorted: escorted(&route.id),
                 })
         })
         .collect()
@@ -561,7 +585,21 @@ fn rules_view(state: &GameState, me: &Faction, profile: &BalanceProfile) -> Rule
         market_currency: market::currency_of(profile),
         victory_condition: profile.victory.active.name().to_owned(),
         victory_hold_ticks: victory::required_hold_ticks(profile),
+        victory_thresholds: named(victory::thresholds(profile, profile.victory.active)),
+        victory_alternate: profile.victory.alternate.map(|kind| VictoryAlternateView {
+            condition: kind.name().to_owned(),
+            hold_ticks: victory::alternate_hold_ticks(profile).unwrap_or(0),
+            thresholds: named(victory::thresholds(profile, kind)),
+        }),
+        hard_tick_limit: i64::from(profile.victory.hard_tick_limit.max(0)),
     }
+}
+
+fn named(thresholds: BTreeMap<&'static str, f64>) -> BTreeMap<String, f64> {
+    thresholds
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect()
 }
 
 /// The next rung of the terraform ladder above `biome`, if any.

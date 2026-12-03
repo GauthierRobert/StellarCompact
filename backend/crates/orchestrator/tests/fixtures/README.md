@@ -63,7 +63,7 @@ first batch differs.
 | `galaxy2_scripted` | 160 ticks, tick limit | 160 ticks, tick limit | first divergence tick 0 (batch, state hash) |
 | `galaxy2_scripted_vs_aggressive` | 160, tick limit | **14 ticks, victory** | tick 0; the aggressor researches its doctrine, builds corvettes in its yard and takes the (barely populated) rival home: last faction standing |
 | `galaxy3_scripted` | 200, tick limit | 200, tick limit | tick 0 (batch, state hash) |
-| `frontier3_scripted` | 180, tick limit | **148 ticks, victory** | tick 0; three peaceful seats: nobody dominates, the match is decided by the profile's alternate condition (`victory.alternate`, Influence) |
+| `frontier3_scripted` | 180, tick limit | **118 ticks, victory** | tick 0; three peaceful seats: nobody dominates, the match is decided by the profile's alternate condition (`victory.alternate`, Influence) |
 | `frontier4_mixed` | 180, tick limit | 180, tick limit | tick 0 (batch, events, state hash) |
 | `frontier3_mixed` | 150, tick limit | **92 ticks, victory** | tick 0; the bots expand and fight, so the domination share is reached and then held for `victory.domination.holdTicks` |
 | `duel_aggressive` | 2, victory | **19 ticks, victory** | tick 0; the victim's population now defends its home (`combat.militiaDefensePerPop`): the 12 corvettes wait for reinforcements from the yard before they assault |

@@ -2,7 +2,13 @@ import { ChangeDetectionStrategy, Component, computed, inject } from '@angular/c
 import { RouterLink } from '@angular/router';
 import { AuthService } from '../../services/auth.service';
 import { MatchSessionStore } from '../../stores/match-session.store';
-import { VictoryStore, victoryConditionLabel, victoryRuleText } from '../../stores/victory.store';
+import {
+  VictoryStore,
+  victoryConditionLabel,
+  victoryRuleLabel,
+  victoryWayText,
+  victoryWays,
+} from '../../stores/victory.store';
 import { seatTypeLabel, statusChip } from '../../util/status';
 
 /**
@@ -28,6 +34,15 @@ import { seatTypeLabel, statusChip } from '../../util/status';
             <dt>Seed</dt><dd [title]="'Seed ' + s.gameSeed">{{ s.gameSeed }}</dd>
             <dt>Match id</dt><dd class="id" [title]="s.gameId">{{ s.gameId }}</dd>
           </dl>
+          @if (win(); as w) {
+            @if (w.ways.length > 0) {
+              <ul class="ways" aria-label="How this match is won">
+                @for (way of w.ways; track way.label) {
+                  <li><strong>{{ way.label }}</strong> — {{ way.text }}</li>
+                }
+              </ul>
+            }
+          }
         } @else {
           <span class="sc-skel"></span><span class="sc-skel"></span><span class="sc-skel"></span>
         }
@@ -78,6 +93,19 @@ import { seatTypeLabel, statusChip } from '../../util/status';
       .id {
         font-size: var(--fs-micro);
       }
+      .ways {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        margin: 0;
+        padding: 0;
+        list-style: none;
+        font-size: var(--fs-micro);
+        color: var(--sc-text-dim);
+      }
+      .ways strong {
+        color: #fff;
+      }
     `,
   ],
 })
@@ -87,13 +115,18 @@ export class MatchInfoPanelComponent {
   protected readonly seat = seatTypeLabel;
   private readonly victory = inject(VictoryStore);
   protected readonly chip = computed(() => statusChip(this.session.status()));
-  /** The public victory rule (condition + hard tick limit); null until known. */
+  /** The public victory rule (every way to win + hard tick limit); null until known. */
   protected readonly win = computed(() => {
     const rule = this.victory.rule();
     if (!rule) return null;
+    const ways = victoryWays(rule).map((way) => ({
+      label: victoryConditionLabel(way.condition),
+      text: victoryWayText(way),
+    }));
     return {
-      label: rule.enabled ? victoryConditionLabel(rule.condition) : 'None',
-      text: victoryRuleText(rule),
+      label: victoryRuleLabel(rule),
+      text: ways.map((w) => `${w.label}: ${w.text}`).join(' · ') || 'No victory condition',
+      ways,
       limit: rule.hardTickLimit,
     };
   });

@@ -172,7 +172,7 @@ Payload semantics per kind:
 | `TradeCompleted` | `[proposer, acceptor]` | — (the amounts stay private to the two) | MARKET |
 | `PlanetTerraformed` | `[owner]` | system of the planet | DEVELOPMENT |
 | `FactionEliminated` | `[eliminated]` | — | EVENTS |
-| `VictoryImminent` | `[leader]` (one event per holder of a shared condition) | — | EVENTS |
+| `VictoryImminent` | `[leader]` (one event per holder of a shared condition; one for a new Influence leader) | — | EVENTS |
 | `VictoryAchieved` | `[winner]` | — | EVENTS |
 
 The three exploration/development milestones (`FirstContact`, `TechUnlocked`, `ColonyFounded`)
@@ -185,8 +185,13 @@ reveals a system owned by a different faction (the pure-engine proxy for fog ove
 
 `RouteBlockaded`, `TradeCompleted`, `PlanetTerraformed` and `VictoryImminent` came with the
 mechanics completed in the Rust engine (`docs/game-design/11-rust-port-rule-fixes.md` §6).
-`VictoryImminent` is emitted on the tick a hold on the active victory condition starts; the hold's
-progress is read from `GET /api/games/{id}/state` (`victory.holds`, `rest-api.md`). Clients must
+`VictoryImminent` is emitted on the tick a victory hold starts or changes hands — a hold on the
+primary condition, on the alternate condition (`victory.alternate`), or an **Influence lead**
+(the strict Influence leader with the minimum share, hold kind `INFLUENCE_TOP`), so a prestige
+win never comes unannounced. The event carries only `leader` and `tick`: which condition it is
+about, and the hold's progress, are read from `GET /api/games/{id}/state` (`victory.holds[]` —
+`kind`, `condition`, `heldTicks`, `requiredTicks`; `rest-api.md`). A client that receives the
+event should re-read that block before wording it (a lead on Influence is not a share of the map). Clients must
 render an unknown `type` generically rather than drop it: the set only grows.
 
 ## Notes

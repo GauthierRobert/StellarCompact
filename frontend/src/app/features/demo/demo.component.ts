@@ -14,6 +14,7 @@ import { EventsStore } from '../../stores/events.store';
 import { FactionStore } from '../../stores/faction.store';
 import { OverlayStore } from '../../stores/overlay.store';
 import { SelectionStore } from '../../stores/selection.store';
+import { VictoryStore } from '../../stores/victory.store';
 
 /**
  * `/demo` — the scripted showcase world. It runs entirely in the browser from a
@@ -81,6 +82,7 @@ export class DemoComponent implements OnInit, OnDestroy {
   private readonly events = inject(EventsStore);
   private readonly factions = inject(FactionStore);
   private readonly overlay = inject(OverlayStore);
+  private readonly victory = inject(VictoryStore);
 
   ngOnInit(): void {
     this.clear();
@@ -97,6 +99,7 @@ export class DemoComponent implements OnInit, OnDestroy {
     this.events.reset();
     this.factions.reset();
     this.overlay.reset();
+    this.victory.reset();
     this.selection.clearSelection();
   }
 }

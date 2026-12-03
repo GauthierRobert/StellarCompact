@@ -45,6 +45,10 @@ export interface GameSummary {
   readonly galaxy?: GalaxyGeometry;
   /** Who may take a seat: anyone signed in (`open`) or holders of the join code (`invite`). */
   readonly joinPolicy?: JoinPolicy;
+  /** The signed-in caller created this match (absent from older servers). */
+  readonly isCreator?: boolean;
+  /** The caller may start/pause/resume it: its creator or an operator. */
+  readonly canControl?: boolean;
 }
 
 /** Per-match seat policy, fixed at creation. */

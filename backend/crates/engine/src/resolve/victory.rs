@@ -1,6 +1,6 @@
 //! The events step: elimination and victory evaluation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::config::{BalanceProfile, Victory, VictoryKind};
 use crate::kardashev;
@@ -126,7 +126,8 @@ pub fn evaluate_since(
 /// 3. **Economic, by lead** (when the active or the alternate condition is
 ///    Economic): the strict Influence leader holding at least
 ///    `economic.orTopMinShare` of the target for `economic.orTopForTicks`
-///    consecutive ticks.
+///    consecutive ticks. The tick a lead starts or changes hands emits
+///    [`PublicEvent::VictoryImminent`] for the new leader.
 /// 4. **Hard tick limit**: the top-ranked surviving faction.
 pub fn evaluate_tick(
     state: &mut GameState,
@@ -185,7 +186,7 @@ pub fn evaluate_tick(
         if winners.is_empty()
             && (cfg.active == VictoryKind::Economic || cfg.alternate == Some(VictoryKind::Economic))
         {
-            winners = influence_lead(state, cfg);
+            winners = influence_lead(state, cfg, events);
         }
         if winners.is_empty() {
             winners = hard_timeout(state, profile, cfg);
@@ -227,6 +228,63 @@ fn last_standing(state: &GameState, cfg: &Victory) -> Vec<FactionId> {
 #[must_use]
 pub fn required_hold_ticks(profile: &BalanceProfile) -> i64 {
     required_hold(profile, &profile.victory, profile.victory.active)
+}
+
+/// The hold, in ticks, the profile's alternate condition must be kept for
+/// (`None`: the profile names no alternate).
+#[must_use]
+pub fn alternate_hold_ticks(profile: &BalanceProfile) -> Option<i64> {
+    profile
+        .victory
+        .alternate
+        .map(|kind| required_hold(profile, &profile.victory, kind))
+}
+
+/// The condition a hold record is about and the ticks it must reach to win:
+/// `CONDITION` is the primary condition, `ALTERNATE` the alternate one and
+/// `INFLUENCE_TOP` the economic lead (`economic.orTopForTicks`). `None` for a
+/// key the profile gives no meaning to (an `ALTERNATE` record without an
+/// alternate condition, an unknown key).
+#[must_use]
+pub fn hold_rule(profile: &BalanceProfile, hold_key: &str) -> Option<(VictoryKind, i64)> {
+    let cfg = &profile.victory;
+    match hold_key {
+        VictoryHold::CONDITION => Some((cfg.active, required_hold(profile, cfg, cfg.active))),
+        VictoryHold::ALTERNATE => cfg
+            .alternate
+            .map(|kind| (kind, required_hold(profile, cfg, kind))),
+        VictoryHold::INFLUENCE_TOP => Some((
+            VictoryKind::Economic,
+            i64::from(cfg.economic.or_top_for_ticks.max(0)),
+        )),
+        _ => None,
+    }
+}
+
+/// The thresholds of the condition `kind`, by balance-config key (public
+/// configuration: what a faction must reach to meet the condition).
+#[must_use]
+pub fn thresholds(profile: &BalanceProfile, kind: VictoryKind) -> BTreeMap<&'static str, f64> {
+    let cfg = &profile.victory;
+    match kind {
+        VictoryKind::Domination => [("systemPct", cfg.domination.system_pct)].into(),
+        VictoryKind::Economic => [
+            ("influenceTarget", cfg.economic.influence_target),
+            ("orTopForTicks", f64::from(cfg.economic.or_top_for_ticks)),
+            ("orTopMinShare", cfg.economic.or_top_min_share),
+        ]
+        .into(),
+        VictoryKind::Diplomatic => {
+            [("allianceMajorityPct", cfg.diplomatic.alliance_majority_pct)].into()
+        }
+        VictoryKind::Survival => [("tickLimit", f64::from(cfg.survival.tick_limit))].into(),
+        VictoryKind::Wonder => [("stages", f64::from(cfg.wonder.stages))].into(),
+        VictoryKind::Ascension => [(
+            "ascensionRequiredTier",
+            f64::from(profile.kardashev.ascension_required_tier),
+        )]
+        .into(),
+    }
 }
 
 /// The hold, in ticks, the condition `kind` must be kept for.
@@ -291,8 +349,14 @@ fn held_condition(
 
 /// The economic win by lead: the strict Influence leader, holding at least
 /// `orTopMinShare` of the target, for `orTopForTicks` consecutive ticks.
-/// Maintains the `INFLUENCE_TOP` hold record.
-fn influence_lead(state: &mut GameState, cfg: &Victory) -> Vec<FactionId> {
+/// Maintains the `INFLUENCE_TOP` hold record; a lead that starts (or changes
+/// hands) is announced with [`PublicEvent::VictoryImminent`], once, like any
+/// other hold — a prestige win never comes without a public warning.
+fn influence_lead(
+    state: &mut GameState,
+    cfg: &Victory,
+    events: &mut Vec<PublicEvent>,
+) -> Vec<FactionId> {
     let tick = state.tick;
     let floor = cfg.economic.influence_target * cfg.economic.or_top_min_share;
     let out = out_of_the_game(state, cfg);
@@ -322,6 +386,12 @@ fn influence_lead(state: &mut GameState, cfg: &Victory) -> Vec<FactionId> {
             }
         }
         _ => {
+            if required > 0 {
+                events.push(PublicEvent::VictoryImminent {
+                    leader: leader.clone(),
+                    tick,
+                });
+            }
             state.victory_holds.insert(
                 VictoryHold::INFLUENCE_TOP.to_owned(),
                 VictoryHold {

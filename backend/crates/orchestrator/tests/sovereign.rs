@@ -948,3 +948,287 @@ fn scripted_bots_play_a_full_headless_match_with_only_valid_actions() {
 fn the_match_is_deterministic_per_seed() {
     assert_eq!(run_hand_rolled_match(), run_hand_rolled_match());
 }
+
+// ------------------------------------------------- victory awareness (bots)
+
+use stellar_engine::state::{
+    PhysicalResource, Route, RouteId, RouteKind, RouteStatus, TradeOffer, VictoryHold, marks,
+};
+
+/// The view the runner gives a bot: with the price list of `small-default`.
+fn priced_view(state: &GameState, me: &FactionId) -> WorldView {
+    WorldViewBuilder::build_with_profile(
+        state,
+        &war_adjacency(),
+        me,
+        &[],
+        &BalanceProfile::small_default(),
+    )
+    .unwrap()
+}
+
+fn pact(id: &str, kind: TreatyType, a: FactionId, b: FactionId) -> Treaty {
+    Treaty {
+        id: TreatyId::new(id),
+        treaty_type: kind,
+        parties: vec![a, b],
+        terms: BTreeMap::new(),
+        status: TreatyStatus::Active,
+        signed_tick: 0,
+        expires_tick: 10_000,
+    }
+}
+
+fn with_hold(mut state: GameState, kind: &str, holder: FactionId) -> GameState {
+    state.victory_holds.insert(
+        kind.to_owned(),
+        VictoryHold {
+            holders: vec![holder],
+            since_tick: 0,
+        },
+    );
+    state
+}
+
+fn breaks(response: &AgentResponse) -> Vec<&TreatyId> {
+    response
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::BreakTreaty { treaty_id } => Some(treaty_id),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_view_names_both_ways_to_win_and_the_rule_of_each_hold() {
+    let state = with_hold(
+        with_hold(war_scenario(), VictoryHold::INFLUENCE_TOP, enemy()),
+        VictoryHold::ALTERNATE,
+        enemy(),
+    );
+    let view = priced_view(&state, &alpha());
+    let rules = view.rules.as_ref().unwrap();
+    assert_eq!(rules.victory_condition, "DOMINATION");
+    assert_eq!(rules.victory_hold_ticks, 50);
+    assert_eq!(rules.victory_thresholds["systemPct"], 0.55);
+    let alternate = rules.victory_alternate.as_ref().expect("an alternate");
+    assert_eq!(alternate.condition, "ECONOMIC");
+    assert_eq!(alternate.hold_ticks, 0);
+    assert_eq!(alternate.thresholds["influenceTarget"], 1500.0);
+    assert_eq!(alternate.thresholds["orTopForTicks"], 100.0);
+    assert_eq!(alternate.thresholds["orTopMinShare"], 0.5);
+    // Each hold is judged by its own rule, not the primary condition's.
+    let hold = |kind: &str| view.victory_holds.iter().find(|h| h.kind == kind).unwrap();
+    assert_eq!(
+        hold(VictoryHold::INFLUENCE_TOP).condition.as_deref(),
+        Some("ECONOMIC")
+    );
+    assert_eq!(hold(VictoryHold::INFLUENCE_TOP).required_ticks, Some(100));
+    assert_eq!(hold(VictoryHold::ALTERNATE).required_ticks, Some(0));
+    // The wire names.
+    let json = serde_json::to_value(&view).unwrap();
+    assert_eq!(json["rules"]["victoryAlternate"]["condition"], "ECONOMIC");
+    assert_eq!(json["rules"]["hardTickLimit"], 400);
+    assert_eq!(json["victoryHolds"][1]["requiredTicks"], 100);
+    // A profile without an alternate says nothing about one.
+    let mut single = BalanceProfile::small_default();
+    single.victory.alternate = None;
+    let view =
+        WorldViewBuilder::build_with_profile(&state, &war_adjacency(), &alpha(), &[], &single)
+            .unwrap();
+    let json = serde_json::to_value(&view).unwrap();
+    assert!(json["rules"].get("victoryAlternate").is_none());
+    assert!(
+        view.victory_holds
+            .iter()
+            .find(|h| h.kind == VictoryHold::ALTERNATE)
+            .unwrap()
+            .required_ticks
+            .is_none()
+    );
+}
+
+#[test]
+fn the_aggressor_turns_on_a_faction_that_is_on_course_to_win() {
+    // Three corvettes: armed, but not strong enough to break a pact for sport.
+    let mut base = war_scenario();
+    base.fleets.insert(
+        alpha_fleet(),
+        combat_fleet(alpha_fleet(), alpha(), alpha_home(), "corvette", 3),
+    );
+    let base = base.with_treaty(pact("nap", TreatyType::NonAggression, alpha(), enemy()));
+    let quiet = AggressiveScriptedSovereign::new(alpha()).decide(&priced_view(&base, &alpha()));
+    assert!(breaks(&quiet).is_empty(), "{:?}", quiet.actions);
+    assert!(declare_war(&quiet).is_none());
+
+    // The neighbour takes the Influence lead: the pact goes, and it is
+    // sabotaged on the cadence tick.
+    let led = with_hold(base.clone(), VictoryHold::INFLUENCE_TOP, enemy());
+    let response = AggressiveScriptedSovereign::new(alpha()).decide(&priced_view(&led, &alpha()));
+    assert_eq!(breaks(&response), vec![&TreatyId::new("nap")]);
+    assert!(response.actions.contains(&Action::Espionage {
+        target: enemy(),
+        operation_type: stellar_engine::action::EspionageOperation::Sabotage,
+    }));
+    for action in &response.actions {
+        let verdict = validate(
+            &led,
+            &alpha(),
+            action,
+            &BalanceProfile::small_default(),
+            &LaneNetwork::empty(),
+        );
+        assert!(verdict.is_valid(), "{action:?}: {verdict:?}");
+    }
+    // With the pact gone it declares war on the leader.
+    let mut open = led.clone();
+    open.treaties.clear();
+    let response = AggressiveScriptedSovereign::new(alpha()).decide(&priced_view(&open, &alpha()));
+    assert_eq!(
+        declare_war(&response),
+        Some(&Action::DeclareWar { target: enemy() })
+    );
+    // Its own lead is no threat to itself.
+    let mine = with_hold(base, VictoryHold::INFLUENCE_TOP, alpha());
+    let response = AggressiveScriptedSovereign::new(alpha()).decide(&priced_view(&mine, &alpha()));
+    assert!(breaks(&response).is_empty());
+}
+
+#[test]
+fn a_route_under_escort_is_not_raided() {
+    let route = RouteId::new("route-enemy");
+    let mut state = war_scenario()
+        .with_war(alpha(), enemy(), 0)
+        .unwrap()
+        .with_route(Route {
+            id: route.clone(),
+            owner: enemy(),
+            system_a: enemy_sys(),
+            system_b: enemy_sys(),
+            kind: RouteKind::Commercial,
+            resources: vec![PhysicalResource::Food],
+            volume: 4.0,
+            status: RouteStatus::Blockaded,
+        });
+    state.tick = 20;
+    let raid = Action::Raid {
+        fleet: alpha_fleet(),
+        route_id: route.clone(),
+    };
+    let decide = |state: &GameState| {
+        AggressiveScriptedSovereign::new(alpha()).decide(&priced_view(state, &alpha()))
+    };
+    // Never raided: the raid is ordered, on any tick.
+    let view = priced_view(&state, &alpha());
+    assert!(!view.sighted_routes[0].escorted);
+    assert!(decide(&state).actions.contains(&raid));
+    // Raided three ticks ago (cooldown 12): the view says so, no raid.
+    state.marks.insert(marks::raid(&route), 17);
+    let view = priced_view(&state, &alpha());
+    assert!(view.sighted_routes[0].escorted);
+    assert!(!decide(&state).actions.contains(&raid));
+    // The escort is gone on the tick the engine would let a raid land again.
+    state.tick = 29;
+    assert!(!priced_view(&state, &alpha()).sighted_routes[0].escorted);
+    assert!(decide(&state).actions.contains(&raid));
+    // Without a profile the flag is never set (and never on the wire).
+    state.tick = 20;
+    let plain = aggressive_view(&state);
+    assert!(!plain.sighted_routes[0].escorted);
+    assert!(!serde_json::to_string(&plain).unwrap().contains("escorted"));
+}
+
+fn with_tech(
+    mut faction: stellar_engine::state::Faction,
+    tech: &str,
+) -> stellar_engine::state::Faction {
+    let id = TechId::new(tech);
+    faction.tech_progress.insert(
+        id.clone(),
+        TechProgress {
+            tech_id: id,
+            status: TechStatus::Unlocked,
+            progress: 0,
+        },
+    );
+    faction
+}
+
+fn builds(response: &AgentResponse) -> Vec<BuildingType> {
+    response
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Build { building_type, .. } => Some(*building_type),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_peaceful_bot_contests_an_influence_lead_and_embargoes_the_leader() {
+    let mut state = war_scenario();
+    state.tick = 6; // a trade-cadence tick
+    let alpha_faction = with_tech(
+        with_tech(state.factions[&alpha()].clone(), "marketNetworks"),
+        ScriptedSovereign::PRESTIGE_TECH,
+    );
+    state.factions.insert(alpha(), alpha_faction);
+    let offer = stellar_engine::state::MarketOrderId::new("offer-1");
+    state.trade_offers.insert(
+        offer.clone(),
+        TradeOffer {
+            id: offer.clone(),
+            from: enemy(),
+            to: alpha(),
+            give: bundle(40.0, 0.0, 0.0, 0.0, 0.0),
+            receive: bundle(0.0, 30.0, 0.0, 0.0, 0.0),
+            placed_tick: 5,
+            expires_tick: 60,
+        },
+    );
+    let state = state.with_treaty(pact("nap", TreatyType::NonAggression, alpha(), enemy()));
+    let accept = Action::AcceptTrade {
+        offer_id: offer.clone(),
+    };
+    let decline = Action::DeclineTrade { offer_id: offer };
+
+    // Nobody leads: a fair offer is taken, and no Monument for one system.
+    let response = ScriptedSovereign::new(alpha()).decide(&priced_view(&state, &alpha()));
+    assert!(response.actions.contains(&accept), "{:?}", response.actions);
+    assert!(!builds(&response).contains(&BuildingType::Monument));
+
+    // The neighbour leads on Influence: no trade with it, and a Monument.
+    let led = with_hold(state.clone(), VictoryHold::INFLUENCE_TOP, enemy());
+    let response = ScriptedSovereign::new(alpha()).decide(&priced_view(&led, &alpha()));
+    assert!(
+        response.actions.contains(&decline),
+        "{:?}",
+        response.actions
+    );
+    assert_eq!(builds(&response), vec![BuildingType::Monument]);
+    assert!(!response.actions.iter().any(|a| matches!(
+        a,
+        Action::ProposeTreaty {
+            treaty_type: TreatyType::TradePact,
+            ..
+        }
+    )));
+
+    // Leading itself, it fortifies instead.
+    let mine = with_hold(state, VictoryHold::INFLUENCE_TOP, alpha());
+    let response = ScriptedSovereign::new(alpha()).decide(&priced_view(&mine, &alpha()));
+    assert_eq!(builds(&response), vec![BuildingType::DefensePlatform]);
+    for action in &response.actions {
+        let verdict = validate(
+            &mine,
+            &alpha(),
+            action,
+            &BalanceProfile::small_default(),
+            &LaneNetwork::empty(),
+        );
+        assert!(verdict.is_valid(), "{action:?}: {verdict:?}");
+    }
+}

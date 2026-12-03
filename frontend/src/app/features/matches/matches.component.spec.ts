@@ -110,6 +110,26 @@ describe('MatchesComponent (lobby)', () => {
     expect(el.textContent).toContain('Pause');
   });
 
+  it('takes the word of the server on who may control a match over the local hint', async () => {
+    authed.set(true);
+    // Created in this browser by someone else's account: the server says no.
+    session.createdHere.mockReturnValue(true);
+    rest.fetchGameList.mockResolvedValue([{ ...game('aaaaaaaa-1', 'RUNNING'), isCreator: false, canControl: false }]);
+    let el = await render();
+    expect(el.textContent).not.toContain('Pause');
+    fixture.destroy();
+    // Created elsewhere (another device), or the caller is an operator.
+    session.createdHere.mockReturnValue(false);
+    rest.fetchGameList.mockResolvedValue([{ ...game('aaaaaaaa-1', 'RUNNING'), isCreator: true, canControl: true }]);
+    el = await render();
+    expect(el.textContent).toContain('Pause');
+    fixture.destroy();
+    // Signed out: no controls whatever the payload says.
+    authed.set(false);
+    el = await render();
+    expect(el.textContent).not.toContain('Pause');
+  });
+
   it('marks invite-only matches and offers a seat only before the start', async () => {
     rest.fetchGameList.mockResolvedValue([
       { ...game('aaaaaaaa-1', 'CREATED'), joinPolicy: 'invite' },

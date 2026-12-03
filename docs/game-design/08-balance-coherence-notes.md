@@ -509,6 +509,9 @@ conservation through the audit, and a bot asked twice gives the same answer.
 | `RouteRaided` flooded the large profile's event stream (1,476 in 6 matches) | raid escorts: `routes.raidCooldownTicks` 12 (small), 40 (large) (rule, 11 §6) |
 | Reputation could be farmed with token trades | `trade.reputationFullValue` 30: standing in proportion to the smaller leg (rule, 11 §6) |
 | `gainHonourTreaty` was never awarded (§3.2) | a treaty kept to its expiry gives it to every signatory (rule, 11 §6) |
+| The bots knew one way to win and ignored a rival about to win (10.5 of the previous pass) | the view names both conditions and each hold's own rule (`rules.victoryAlternate`, `victoryHolds[].condition` / `requiredTicks`); the builder embargoes a leader, contests an Influence lead with Monuments and fortifies its own lead; the aggressor makes a leader its rival, breaks its pact with it and sabotages it (bots, `agent-io-schema.md` §7b) |
+| An Influence lead ran its 100 ticks without any public notice | the lead emits `VictoryImminent` when it starts or changes hands (rule, 11 §6) |
+| Raids were ordered on escorted routes (no-ops the raider could not see) | `sightedRoutes[].escorted` in the view; the aggressor raids a blockaded route only when it is not escorted |
 
 ### 10.2 `small-default` — 8 lineups x 5 seeds (40 matches, 4–6 bots)
 
@@ -519,61 +522,69 @@ systems of the map.
 
 | match | ticks | ended by | winner(s) | eliminated | systems held / active | wealth/faction | peak stockpile | rejected/proposed |
 |---|---|---|---|---|---|---|---|---|
-| small-default SASA seed 7 | 129 | domination | A | 2 | S0 A20 S2 A0/22 | 18377 | 11976 | 0/768 |
-| small-default SASA seed 99 | 188 | domination | A | 2 | S0 A15 S4 A0/19 | 18945 | 9000 | 0/1008 |
-| small-default SASA seed 20260517 | 261 | domination | A | 1 | S0 A5 S2 A12/19 | 12254 | 7800 | 0/1546 |
-| small-default SASA seed 31337 | 207 | prestige | S | 1 | S0 A5 S7 A6/18 | 11105 | 4288 | 0/1157 |
-| small-default SASA seed 424242 | 228 | prestige | A | 1 | S0 A12 S5 A7/24 | 14733 | 7789 | 0/1405 |
-| small-default ASAS seed 7 | 245 | prestige | A | 0 | A2 S1 A12 S7/22 | 10339 | 7179 | 0/1227 |
-| small-default ASAS seed 99 | 377 | domination | A | 1 | A4 S0 A11 S4/19 | 13240 | 6600 | 0/2003 |
-| small-default ASAS seed 20260517 | 326 | prestige | A | 1 | A0 S3 A10 S6/19 | 12319 | 6000 | 0/1561 |
-| small-default ASAS seed 31337 | 230 | prestige | S | 1 | A5 S0 A7 S6/18 | 11495 | 4800 | 0/1312 |
-| small-default ASAS seed 424242 | 240 | domination | A | 1 | A0 S1 A16 S7/24 | 15542 | 9581 | 0/1262 |
-| small-default SSSS seed 7 | 210 | prestige | S | 0 | S6 S7 S3 S6/22 | 10325 | 4458 | 0/1029 |
-| small-default SSSS seed 99 | 217 | prestige | S | 0 | S5 S5 S6 S3/19 | 9251 | 4530 | 0/1023 |
-| small-default SSSS seed 20260517 | 211 | prestige | S | 0 | S2 S7 S4 S6/19 | 9763 | 4992 | 0/980 |
-| small-default SSSS seed 31337 | 209 | prestige | S | 0 | S7 S2 S5 S4/18 | 8395 | 4718 | 0/999 |
-| small-default SSSS seed 424242 | 306 | prestige | S | 0 | S2 S8 S7 S7/24 | 11890 | 5744 | 0/1396 |
-| small-default AAAA seed 7 | 136 | domination | A | 0 | A3 A1 A14 A4/22 | 8673 | 8383 | 0/799 |
-| small-default AAAA seed 99 | 217 | domination | A | 1 | A5 A0 A12 A2/19 | 10968 | 7785 | 0/1295 |
+| small-default SASA seed 7 | 129 | domination | A | 2 | S0 A20 S2 A0/22 | 18429 | 11976 | 0/768 |
+| small-default SASA seed 99 | 276 | domination | A | 0 | S3 A13 S1 A2/19 | 10331 | 7800 | 0/1467 |
+| small-default SASA seed 20260517 | 274 | prestige | A | 0 | S2 A7 S2 A8/19 | 9060 | 6000 | 0/1580 |
+| small-default SASA seed 31337 | 229 | prestige | S | 1 | S0 A5 S6 A7/18 | 10701 | 4200 | 0/1232 |
+| small-default SASA seed 424242 | 317 | domination | A | 1 | S0 A19 S2 A3/24 | 17994 | 11400 | 0/1788 |
+| small-default ASAS seed 7 | 174 | domination | A | 0 | A3 S1 A15 S3/22 | 10504 | 8980 | 0/954 |
+| small-default ASAS seed 99 | 377 | domination | A | 1 | A4 S0 A11 S4/19 | 13116 | 6600 | 0/1996 |
+| small-default ASAS seed 20260517 | 230 | prestige | S | 1 | A0 S3 A10 S6/19 | 12219 | 6000 | 0/1178 |
+| small-default ASAS seed 31337 | 273 | prestige | A | 1 | A6 S0 A9 S3/18 | 12039 | 6000 | 0/1576 |
+| small-default ASAS seed 424242 | 250 | prestige | S | 0 | A4 S2 A13 S5/24 | 10429 | 7800 | 0/1316 |
+| small-default SSSS seed 7 | 177 | prestige | S | 0 | S6 S7 S3 S6/22 | 10042 | 4211 | 0/913 |
+| small-default SSSS seed 99 | 217 | prestige | S | 0 | S5 S5 S6 S3/19 | 9244 | 4530 | 0/1031 |
+| small-default SSSS seed 20260517 | 202 | prestige | S | 0 | S2 S7 S4 S6/19 | 9631 | 4884 | 0/960 |
+| small-default SSSS seed 31337 | 209 | prestige | S | 0 | S7 S2 S5 S4/18 | 8387 | 4718 | 0/1007 |
+| small-default SSSS seed 424242 | 163 | prestige | S | 0 | S2 S8 S7 S7/24 | 10888 | 4797 | 0/842 |
+| small-default AAAA seed 7 | 330 | prestige | A | 1 | A0 A10 A3 A9/22 | 15159 | 8970 | 0/1879 |
+| small-default AAAA seed 99 | 292 | prestige | A | 0 | A3 A1 A9 A6/19 | 9063 | 6000 | 0/1692 |
 | small-default AAAA seed 20260517 | 401 | hard limit | A | 0 | A6 A4 A4 A5/19 | 8918 | 4186 | 0/2475 |
-| small-default AAAA seed 31337 | 169 | domination | A | 2 | A0 A0 A11 A7/18 | 16675 | 6600 | 0/1082 |
-| small-default AAAA seed 424242 | 174 | domination | A | 1 | A5 A0 A2 A17/24 | 15260 | 11152 | 0/1036 |
-| small-default SSAA seed 7 | 227 | prestige | A | 1 | S3 S0 A12 A6/22 | 12470 | 7192 | 0/1331 |
-| small-default SSAA seed 99 | 123 | domination | A | 2 | S1 S0 A18 A0/19 | 17486 | 10775 | 0/725 |
-| small-default SSAA seed 20260517 | 213 | prestige | S | 0 | S3 S7 A6 A3/19 | 9228 | 4914 | 0/1175 |
-| small-default SSAA seed 31337 | 131 | domination | A | 2 | S0 S0 A12 A6/18 | 16694 | 7179 | 0/862 |
-| small-default SSAA seed 424242 | 246 | prestige | A | 0 | S2 S9 A1 A12/24 | 10972 | 7200 | 0/1398 |
-| small-default SASAS seed 7 | 131 | domination | A | 2 | S0 A18 S1 A0 S6/25 | 15169 | 10776 | 0/948 |
-| small-default SASAS seed 99 | 132 | domination | SSS | 0 | S3 A4 S5 A1 S6/19 | 6125 | 4117 | 0/924 |
-| small-default SASAS seed 20260517 | 153 | domination | A | 1 | S2 A4 S0 A13 S2/21 | 9411 | 7786 | 0/1181 |
-| small-default SASAS seed 31337 | 215 | prestige | S | 1 | S0 A6 S6 A5 S4/21 | 9594 | 4096 | 0/1474 |
-| small-default SASAS seed 424242 | 197 | prestige | S | 1 | S0 A10 S5 A3 S10/29 | 12969 | 6000 | 0/1434 |
-| small-default AASSA seed 7 | 232 | prestige | A | 0 | A2 A7 S2 S4 A10/25 | 9041 | 6308 | 0/1800 |
-| small-default AASSA seed 99 | 190 | prestige | S | 1 | A1 A0 S9 S2 A7/19 | 8163 | 5397 | 0/1235 |
-| small-default AASSA seed 20260517 | 249 | prestige | S | 0 | A5 A3 S4 S5 A4/21 | 7885 | 4212 | 0/1776 |
-| small-default AASSA seed 31337 | 209 | domination | A | 2 | A4 A0 S0 S5 A12/21 | 13563 | 7200 | 0/1454 |
-| small-default AASSA seed 424242 | 206 | domination | A | 1 | A17 A0 S3 S8 A1/29 | 13417 | 10200 | 0/1396 |
-| small-default SASASA seed 7 | 206 | prestige | S | 1 | S0 A7 S3 A2 S8 A6/26 | 9284 | 4797 | 0/1750 |
-| small-default SASASA seed 99 | 132 | domination | SSS | 0 | S4 A3 S5 A1 S4 A2/19 | 4879 | 3002 | 0/1173 |
-| small-default SASASA seed 20260517 | 218 | prestige | A | 2 | S0 A7 S3 A0 S2 A13/25 | 12560 | 9330 | 0/1935 |
-| small-default SASASA seed 31337 | 401 | hard limit | A | 2 | S0 A0 S5 A9 S4 A7/25 | 11182 | 6000 | 0/3370 |
-| small-default SASASA seed 424242 | 214 | prestige | S | 0 | S2 A7 S3 A9 S6 A5/32 | 9994 | 5400 | 0/1986 |
+| small-default AAAA seed 31337 | 253 | prestige | A | 1 | A2 A0 A6 A10/18 | 12591 | 6000 | 0/1563 |
+| small-default AAAA seed 424242 | 174 | domination | A | 1 | A6 A0 A2 A16/24 | 14934 | 10784 | 0/1082 |
+| small-default SSAA seed 7 | 179 | domination | A | 1 | S3 S0 A17 A2/22 | 13977 | 10584 | 0/1090 |
+| small-default SSAA seed 99 | 123 | domination | A | 2 | S1 S0 A18 A0/19 | 17536 | 10775 | 0/726 |
+| small-default SSAA seed 20260517 | 183 | domination | A | 0 | S3 S3 A1 A12/19 | 9910 | 7200 | 0/1042 |
+| small-default SSAA seed 31337 | 131 | domination | A | 2 | S0 S0 A12 A6/18 | 16694 | 7179 | 0/863 |
+| small-default SSAA seed 424242 | 175 | domination | A | 0 | S2 S3 A2 A17/24 | 11532 | 10180 | 0/1023 |
+| small-default SASAS seed 7 | 131 | domination | A | 2 | S0 A18 S1 A0 S6/25 | 15190 | 10776 | 0/954 |
+| small-default SASAS seed 99 | 132 | domination | SSS | 0 | S3 A4 S5 A1 S6/19 | 6047 | 3770 | 0/932 |
+| small-default SASAS seed 20260517 | 227 | prestige | A | 1 | S2 A7 S0 A10 S2/21 | 9565 | 7179 | 0/1675 |
+| small-default SASAS seed 31337 | 401 | hard limit | A | 1 | S0 A9 S1 A7 S4/21 | 10613 | 6168 | 0/2654 |
+| small-default SASAS seed 424242 | 267 | prestige | S | 1 | S0 A10 S3 A13 S3/29 | 13961 | 7800 | 0/1865 |
+| small-default AASSA seed 7 | 232 | prestige | A | 0 | A3 A6 S2 S3 A10/25 | 7782 | 6308 | 0/1805 |
+| small-default AASSA seed 99 | 325 | prestige | A | 1 | A6 A0 S2 S2 A9/19 | 9405 | 6318 | 0/2063 |
+| small-default AASSA seed 20260517 | 401 | hard limit | S | 0 | A4 A4 S4 S5 A4/21 | 7636 | 3678 | 0/2964 |
+| small-default AASSA seed 31337 | 259 | domination | A | 2 | A4 A0 S0 S5 A12/21 | 13238 | 7200 | 0/1743 |
+| small-default AASSA seed 424242 | 207 | prestige | S | 0 | A13 A2 S4 S8 A2/29 | 10291 | 7800 | 0/1486 |
+| small-default SASASA seed 7 | 401 | hard limit | A | 1 | S0 A7 S3 A2 S3 A11/26 | 9838 | 7800 | 0/3172 |
+| small-default SASASA seed 99 | 132 | domination | SSS | 0 | S3 A4 S5 A1 S3 A3/19 | 4610 | 3002 | 0/1085 |
+| small-default SASASA seed 20260517 | 218 | prestige | A | 2 | S0 A7 S3 A0 S2 A13/25 | 12499 | 9330 | 0/1902 |
+| small-default SASASA seed 31337 | 322 | prestige | A | 2 | S0 A0 S1 A9 S4 A11/25 | 12189 | 7200 | 0/2725 |
+| small-default SASASA seed 424242 | 326 | prestige | A | 0 | S2 A8 S2 A5 S3 A12/32 | 11411 | 8310 | 0/2883 |
 
-- **How matches end:** 38 of 40 (95 %) by a victory condition — 17 by domination, 21 on prestige —
-  and 2 at the hard limit (an all-`A` map split four ways, and a six-seat map where two aggressors
-  hold each other off). Before this pass it was 16 of 40, with 24 at the limit.
-- **Match length:** min 123 / p25 174 / median 211 / p75 232 / max 401. No match ends before tick
-  120: a domination share has to be held for 50 ticks, and a home's militia stops the first
-  corvette rush. The peaceful all-`S` lineups end on prestige between ticks 209 and 306.
-- **Win share by bot kind** (a shared alliance win counts once per winner): `A` 24, `S` 20 (55 % /
-  45 %). All-`S` lineups are won on Influence, all-`A` lineups by domination (one of five runs to the
-  limit); in mixed lineups
-  either kind wins, by either condition.
-- **Economy:** mean final wealth per faction 4,879–18,945; peak single stockpile
+- **How matches end:** 36 of 40 (90 %) by a victory condition — 15 by domination, 21 on prestige —
+  and 4 at the hard limit (stand-offs in which every hold is broken before it runs out). Before
+  the bots knew about holds it was 38 of 40 (17 / 21 / 2); before the alternate condition, 16 of 40.
+- **Match length:** min 123 / p25 175 / median 229 / p75 292 / max 401 (median 211 before the bots
+  contested a leader). No match ends before tick 120: a domination share has to be held for 50
+  ticks, and a home's militia stops the first corvette rush. The peaceful all-`S` lineups end on
+  prestige between ticks 163 and 217 — earlier than before (209–306), because a builder that
+  knows Influence wins raises Monuments.
+- **Win share by bot kind** (a shared alliance win counts once per winner): `A` 27, `S` 17 (61 % /
+  39 %; target: no kind above 65 %). All-`S` lineups are won on Influence. All-`A` lineups no
+  longer end by domination as a rule (1 of 5; 3 on prestige, 1 at the limit): every aggressor
+  turns on whoever holds the share, the hold is broken, and the match goes to the Influence
+  lead. In mixed lineups either kind wins, by either condition; two five- and six-seat matches
+  are shared wins of three allied builders.
+- **Contested endings:** 217 `VictoryImminent` over 40 matches (49 before): a lead is announced
+  each time it starts or changes hands, and it changes hands — 87 treaties are broken (17 before;
+  the bots' one new reason to break a treaty is a pact with a faction on course to win) and 180
+  wars are declared (123).
+- **Economy:** mean final wealth per faction 4,610–18,429; peak single stockpile
   3,002–11,976. It grows through the match and is bounded by storage (no runaway).
-- **Wars** are sustainable and costly: 3,057 battles and 2,395 captures over 40 matches against
-  7,509 hulls ordered; 34 eliminations. A war nobody fights ends in a white peace after 40
+- **Wars** are sustainable and costly: 3,631 battles and 2,803 captures over 40 matches against
+  9,413 hulls ordered; 28 eliminations. A war nobody fights ends in a white peace after 40
   quiet ticks.
 - **Rejections:** 0 of all proposed actions — the bots read the price list and never nag.
 
@@ -581,12 +592,12 @@ systems of the map.
 
 | match | ticks | ended by | winner(s) | eliminated | systems held / active | wealth/faction | peak stockpile | rejected/proposed |
 |---|---|---|---|---|---|---|---|---|
-| large-persistent SASA seed 7 | 2000 | tick budget |  | 0 | S3 A8 S5 A6/22 | 23117 | 49393 | 0/8861 |
-| large-persistent SASA seed 99 | 2000 | tick budget |  | 1 | S0 A2 S6 A11/19 | 30944 | 59076 | 0/8400 |
-| large-persistent SSAA seed 7 | 2000 | tick budget |  | 0 | S3 S7 A11 A1/22 | 28383 | 55423 | 0/8817 |
-| large-persistent SSAA seed 99 | 2000 | tick budget |  | 1 | S0 S2 A5 A12/19 | 31409 | 44986 | 0/8982 |
-| large-persistent SASASA seed 7 | 2000 | tick budget |  | 0 | S4 A5 S6 A6 S4 A1/26 | 21748 | 47320 | 0/14203 |
-| large-persistent SASASA seed 99 | 2000 | tick budget |  | 1 | S1 A9 S4 A3 S2 A0/19 | 18517 | 79802 | 0/13463 |
+| large-persistent SASA seed 7 | 2000 | tick budget |  | 0 | S3 A8 S5 A6/22 | 23116 | 49393 | 0/8798 |
+| large-persistent SASA seed 99 | 2000 | tick budget |  | 1 | S0 A2 S6 A11/19 | 30944 | 59076 | 0/8394 |
+| large-persistent SSAA seed 7 | 2000 | tick budget |  | 0 | S3 S7 A11 A1/22 | 28383 | 55423 | 0/8800 |
+| large-persistent SSAA seed 99 | 2000 | tick budget |  | 1 | S0 S2 A5 A12/19 | 31409 | 44986 | 0/8986 |
+| large-persistent SASASA seed 7 | 2000 | tick budget |  | 0 | S4 A5 S6 A6 S4 A1/26 | 21747 | 47320 | 0/13847 |
+| large-persistent SASASA seed 99 | 2000 | tick budget |  | 1 | S1 A9 S4 A3 S2 A0/19 | 18507 | 79802 | 0/13335 |
 
 None concludes in the window: the profile plays Survival to tick 5,000 by design, with no
 alternate condition. Wealth per faction stays in the tens of thousands (storage 1,500 per system),
@@ -597,69 +608,78 @@ wars are rarer and slower (hulls take 8–30 ticks) and a war nobody fights for 
 
 | Event | small (40 matches) | large (6 x 2,000 ticks) |
 |---|---|---|
-| `AllianceFormed` | 26 | 7 |
-| `BattleResolved` | 3057 | 487 |
-| `ColonyFounded` | 685 | 99 |
-| `FactionEliminated` | 34 | 3 |
-| `FirstContact` | 266 | 46 |
-| `PlanetTerraformed` | 221 | 43 |
-| `RouteBlockaded` | 77 | 24 |
-| `RouteEstablished` | 237 | 39 |
-| `RouteRaided` | 168 | 218 |
-| `SystemCaptured` | 2395 | 394 |
-| `TechUnlocked` | 1254 | 270 |
-| `TradeCompleted` | 128 | 271 |
-| `TreatyBroken` | 17 | 8 |
-| `TreatySigned` | 287 | 62 |
+| `AllianceFormed` | 33 | 7 |
+| `BattleResolved` | 3631 | 487 |
+| `ColonyFounded` | 686 | 99 |
+| `FactionEliminated` | 28 | 3 |
+| `FirstContact` | 270 | 46 |
+| `PlanetTerraformed` | 230 | 43 |
+| `RouteBlockaded` | 159 | 24 |
+| `RouteEstablished` | 243 | 39 |
+| `RouteRaided` | 526 | 234 |
+| `SystemCaptured` | 2803 | 394 |
+| `TechUnlocked` | 1268 | 270 |
+| `TradeCompleted` | 132 | 272 |
+| `TreatyBroken` | 87 | 8 |
+| `TreatySigned` | 382 | 62 |
 | `VictoryAchieved` | 44 | 0 |
-| `VictoryImminent` | 49 | 0 |
-| `WarDeclared` | 123 | 26 |
+| `VictoryImminent` | 217 | 0 |
+| `WarDeclared` | 180 | 26 |
 
 | Action accepted | small | large |
 |---|---|---|
-| `AcceptTrade` | 128 | 271 |
-| `AcceptTreaty` | 265 | 51 |
-| `Attack` | 2956 | 484 |
-| `Blockade` | 94 | 38 |
-| `BreakTreaty` | 17 | 8 |
-| `Build` | 16517 | 2786 |
-| `BuildFleet` | 7509 | 1258 |
-| `Colonize` | 753 | 106 |
-| `DeclareWar` | 130 | 27 |
-| `DeclineTrade` | 310 | 57 |
-| `DeclineTreaty` | 1409 | 2908 |
-| `DemandTribute` | 392 | 643 |
-| `Espionage` | 704 | 922 |
-| `EstablishRoute` | 240 | 41 |
-| `Explore` | 266 | 46 |
-| `Hold` | 15480 | 45736 |
-| `MoveFleet` | 2767 | 683 |
-| `PlaceOrder` | 41 | 32 |
-| `ProposeTrade` | 438 | 328 |
-| `ProposeTreaty` | 1796 | 2974 |
-| `Raid` | 370 | 1633 |
-| `Research` | 1313 | 280 |
-| `SendMessage` | 275 | 48 |
-| `Terraform` | 222 | 46 |
-| `Tribute` | 298 | 1320 |
+| `AcceptTrade` | 132 | 272 |
+| `AcceptTreaty` | 313 | 51 |
+| `Attack` | 3501 | 484 |
+| `Blockade` | 217 | 38 |
+| `BreakTreaty` | 87 | 8 |
+| `Build` | 16535 | 2786 |
+| `BuildFleet` | 9413 | 1258 |
+| `Colonize` | 756 | 106 |
+| `DeclareWar` | 187 | 27 |
+| `DeclineTrade` | 373 | 57 |
+| `DeclineTreaty` | 1473 | 2908 |
+| `DemandTribute` | 433 | 643 |
+| `Espionage` | 955 | 922 |
+| `EstablishRoute` | 247 | 41 |
+| `Explore` | 270 | 46 |
+| `Hold` | 18525 | 46529 |
+| `MoveFleet` | 3058 | 683 |
+| `PlaceOrder` | 65 | 33 |
+| `ProposeTrade` | 506 | 329 |
+| `ProposeTreaty` | 1913 | 2974 |
+| `Raid` | 691 | 271 |
+| `Research` | 1325 | 280 |
+| `SendMessage` | 277 | 48 |
+| `Terraform` | 231 | 46 |
+| `Tribute` | 468 | 1320 |
 
 All 17 event kinds occur. 25 of the 26 action types occur; the exception is `WithdrawTrade`: the
 bots answer every offer on the tick after it is made, so none lingers to be withdrawn (the action
-is covered by the engine tests). `RouteRaided` in the large profile fell from 1,476 to 218: a
-raided route is escorted for `routes.raidCooldownTicks`, so the raids a parked raider keeps
-ordering mostly find nothing to take (the bots cannot see the escort and still order them).
+is covered by the engine tests). Raids ordered in the large profile fell from 1,633 to 271 for
+234 `RouteRaided`: a raided route is escorted for `routes.raidCooldownTicks`, the view now says
+so (`sightedRoutes[].escorted`) and the aggressor leaves an escorted route alone. The raids that
+still take nothing are two raiders striking one route on the same tick, or a roll of zero.
+`VictoryImminent` does not occur in the large profile's window: it plays Survival, which has no
+hold, with no alternate.
 
 ### 10.5 Open balance questions
 
-- Prestige decides more small matches than domination (21 against 17). The Influence rates were
-  re-weighted towards territory for this (`perCapitalSystem` 2, `perTradeVolume` 0.25) so that a
-  conqueror is also a prestige contender; a longer lead (`orTopForTicks`) would shift the balance
-  further towards domination at the cost of longer peaceful matches.
-- The scripted bots do not know about the alternate condition (the view's `rules.victoryCondition`
-  names the primary only) and do not react to a rival's `VictoryImminent` or Influence lead. A bot
-  — or a model — that denies the leader would make endings later and more contested.
-- The two matches that still reach the hard limit are aggressor stand-offs: every side holds too
-  little to dominate and none leads on Influence for 100 ticks running.
+- Prestige still decides more small matches than domination (21 against 15). Leader denial did
+  not even the split: it breaks domination holds more reliably than Influence leads (a share of
+  the map can be retaken by any neighbour, while an Influence lead falls only to someone who
+  out-earns the leader or takes its systems), so the dominations that were denied became prestige
+  wins or stand-offs. Levers, none pulled here: a longer lead (`orTopForTicks`), a higher floor
+  (`orTopMinShare`), or a shorter domination hold.
+- The four matches at the hard limit are stand-offs between aggressors (two of them with builders
+  in between): every hold is broken before it runs out. With denial this is by design more common
+  than before (4 against 2); the hard limit decides them on score.
+- A leader's change of hands is announced every time (217 `VictoryImminent` in 40 matches). A
+  client that shows each as a headline will be noisy in a close finish; the frontend shows the
+  running holds as meters and words the event by what the hold is about.
+- The bots see who leads on Influence but not by how much (stockpiles are private): the builder
+  contests a lead by building, blind to the gap. A public Influence ledger (like reputation)
+  would let it decide whether the race can still be won; that is a fog-rule change, not made here.
 - `combat.warExhaustionPerLoss` is still not accrued (§3.3); white peace is the only way a war
   ends without a Ceasefire or an elimination.
 - The large profile was left on its numbers apart from the new rules (white peace, raid escorts,

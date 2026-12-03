@@ -213,9 +213,9 @@ describe('StandingsPanelComponent — victory', () => {
 
   afterEach(() => TestBed.resetTestingModule());
 
-  it('renders nothing about victory until the rule is known (demo, older server)', () => {
+  it('renders nothing about victory until the rule is known (older server)', () => {
     const { el } = setup();
-    expect(el.querySelector('.win')).toBeNull();
+    expect(el.querySelector('app-victory-ways .ways')).toBeNull();
     expect(el.querySelector('.hold')).toBeNull();
   });
 
@@ -223,26 +223,58 @@ describe('StandingsPanelComponent — victory', () => {
     const { el, victoryStore, detect } = setup();
     victoryStore.apply(victory([]));
     detect();
-    expect(text(el.querySelector('.win .sc-eyebrow'))).toBe('Victory · Domination');
-    expect(text(el.querySelector('.win-text'))).toBe('Control 55% of the active systems, held for 20 ticks');
-    expect(text(el.querySelector('.win-sub'))).toBe('Hard limit: tick 400 — top score wins');
+    expect(text(el.querySelector('.ways .sc-eyebrow'))).toBe('How to win');
+    expect(text(el.querySelector('.way-name'))).toBe('Domination');
+    expect(text(el.querySelector('.way-text'))).toBe('Control 55% of the active systems, held for 20 ticks');
+    expect(text(el.querySelector('.run-none'))).toBe('Nobody is on course yet');
+    expect(text(el.querySelector('.limit'))).toBe('Otherwise the top score wins at tick 400');
     expect(el.querySelector('.hold')).toBeNull();
 
     victoryStore.apply(victory([{ kind: 'CONDITION', holders: ['a'], sinceTick: 4, heldTicks: 5, requiredTicks: 20 }]));
     detect();
     const rows = el.querySelectorAll('li.row');
-    expect(text(rows[0].querySelector('.hold-label .sc-warn'))).toBe('Closing in on victory');
-    expect(text(rows[0].querySelector('.hold-label .sc-num'))).toBe('5 / 20 ticks');
+    expect(text(rows[0].querySelector('.hold-label .sc-warn'))).toBe('Holding Domination');
+    expect(text(rows[0].querySelector('.hold-label .sc-num'))).toBe('15 ticks to win');
     expect((rows[0].querySelector('.hold-meter > span') as HTMLElement).style.width).toBe('25%');
     expect(rows[0].querySelector('.hold-meter')?.getAttribute('aria-label')).toBe(
-      'Victory hold: 5 of 20 ticks, 15 to go',
+      'Holding Domination: 5 of 20 ticks, 15 to go',
     );
     expect(rows[1].querySelector('.hold')).toBeNull();
+    // The same hold, under the way it counts toward.
+    expect(text(el.querySelector('.run .sc-truncate'))).toBe('A');
+    expect(text(el.querySelector('.run .sc-num'))).toBe('5 / 20 ticks');
 
     // The hold is lost: the timer disappears, the rule stays.
     victoryStore.apply(victory([]));
     detect();
     expect(el.querySelector('.hold')).toBeNull();
-    expect(el.querySelector('.win')).not.toBeNull();
+    expect(el.querySelector('.run')).toBeNull();
+    expect(el.querySelector('.ways')).not.toBeNull();
+  });
+
+  it('shows both ways to win and files each hold under its own way', () => {
+    const { el, victoryStore, detect } = setup();
+    victoryStore.apply({
+      ...victory([
+        { kind: 'CONDITION', condition: 'DOMINATION', holders: ['a'], sinceTick: 4, heldTicks: 5, requiredTicks: 20 },
+        { kind: 'INFLUENCE_TOP', condition: 'ECONOMIC', holders: ['b'], sinceTick: 2, heldTicks: 30, requiredTicks: 40 },
+      ]),
+      alternate: {
+        condition: 'ECONOMIC',
+        thresholds: { influenceTarget: 700, orTopForTicks: 40 },
+        holdTicks: 0,
+      },
+    });
+    detect();
+    expect(text(el.querySelector('.ways .sc-eyebrow'))).toBe('2 ways to win');
+    const ways = el.querySelectorAll('.way');
+    expect([...ways].map((w) => text(w.querySelector('.way-name')))).toEqual(['Domination', 'Prestige']);
+    expect(text(ways[1].querySelector('.way-text'))).toBe('Reach 700 Influence, or lead on Influence for 40 ticks');
+    expect(text(ways[0].querySelector('.run .sc-truncate'))).toBe('A');
+    expect(text(ways[1].querySelector('.run .sc-truncate'))).toBe('B');
+    expect(text(ways[1].querySelector('.run .sc-num'))).toBe('30 / 40 ticks');
+    const rows = el.querySelectorAll('li.row');
+    expect(text(rows[1].querySelector('.hold-label .sc-warn'))).toBe('Leading on Influence');
+    expect(text(rows[1].querySelector('.hold-label .sc-num'))).toBe('10 ticks to win');
   });
 });

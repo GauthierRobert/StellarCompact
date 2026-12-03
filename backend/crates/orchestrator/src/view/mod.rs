@@ -28,6 +28,10 @@
 //! `rules` on the view; `buildings` on own systems; `biome`, `hasTerraformer`,
 //! `terraformReady`, `terraformsTo` on own planets; `canCapture` and `strength`
 //! on own fleets.
+//!
+//! Appended with the alternate victory condition: `condition` and
+//! `requiredTicks` on a victory hold; `victoryThresholds`, `victoryAlternate`
+//! and `hardTickLimit` in `rules` (all public profile configuration).
 
 mod adjacency;
 mod builder;
@@ -48,7 +52,7 @@ pub use adjacency::SystemAdjacency;
 pub use builder::{ViewError, WorldViewBuilder};
 pub use extras::{
     OrderView, RouteView, RulesView, ShipBuildView, ShipRuleView, SightedRouteView, TradeOfferView,
-    VictoryHoldView,
+    VictoryAlternateView, VictoryHoldView,
 };
 pub use inbox::{Inbox, InboxLimits};
 

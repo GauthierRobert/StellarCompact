@@ -197,6 +197,7 @@ struct ListQuery {
 /// `GET /api/games?status=&limit=` — newest first.
 async fn list(
     State(state): State<AppState>,
+    MaybePrincipal(principal): MaybePrincipal,
     ApiQuery(query): ApiQuery<ListQuery>,
 ) -> Result<Response, ApiError> {
     let status = match query
@@ -217,7 +218,11 @@ async fn list(
         .clamp(1, MAX_GAMES_LIMIT);
     let games = state
         .matches
-        .list(status, u32::try_from(limit).unwrap_or(1))
+        .list(
+            status,
+            u32::try_from(limit).unwrap_or(1),
+            principal.as_ref().map(|p| p.name.as_str()),
+        )
         .await?;
     Ok(ApiJson(games).into_response())
 }
@@ -225,10 +230,12 @@ async fn list(
 /// `GET /api/games/{gameId}`
 async fn summary(
     State(state): State<AppState>,
+    MaybePrincipal(principal): MaybePrincipal,
     ApiPath(game_id): ApiPath<String>,
 ) -> Result<Response, ApiError> {
     let live = state.matches.entry_by_str(&game_id).await?;
-    Ok(ApiJson(live.published().summary(&live.meta)).into_response())
+    let principal = principal.as_ref().map(|p| p.name.as_str());
+    Ok(ApiJson(state.matches.summary_for(&live, principal)).into_response())
 }
 
 /// `GET /api/games/{gameId}/access` — what the caller may do with the match.

@@ -10,9 +10,9 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use stellar_engine::{
-    config::{BalanceProfile, VictoryKind},
+    config::BalanceProfile,
     resolve::{Scoring, scoring, victory},
-    state::{FactionId, GameState, GameStatus, RouteStatus, SystemId, VictoryHold},
+    state::{FactionId, GameState, GameStatus, RouteStatus, SystemId},
 };
 use stellar_galaxy::GalaxyShape;
 use stellar_orchestrator::Inbox;
@@ -254,6 +254,11 @@ pub struct GameSummaryDto {
     pub galaxy: GalaxyDto,
     /// Who may take a seat (`open` | `invite`).
     pub join_policy: &'static str,
+    /// Whether the authenticated caller created the match (`false` for an anonymous
+    /// caller). Per caller, never cached: it says nothing about anyone else.
+    pub is_creator: bool,
+    /// Whether the caller may start/pause/resume it (the creator or an operator).
+    pub can_control: bool,
 }
 
 /// `201` body of `POST /api/games`: the summary plus, once, the invite secret.
@@ -377,34 +382,53 @@ pub struct SpectatorViewDto {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VictoryDto {
-    /// The active condition (`DOMINATION` | `ECONOMIC` | `DIPLOMATIC` | `SURVIVAL` |
+    /// The primary condition (`DOMINATION` | `ECONOMIC` | `DIPLOMATIC` | `SURVIVAL` |
     /// `WONDER` | `ASCENSION`).
     pub condition: &'static str,
-    /// Whether the condition is evaluated at all.
+    /// Whether the conditions are evaluated at all.
     pub enabled: bool,
-    /// The active condition's own thresholds, by balance-config key.
+    /// The primary condition's own thresholds, by balance-config key.
     pub thresholds: BTreeMap<&'static str, f64>,
-    /// Ticks the condition must be kept before it wins (0: it wins when met).
+    /// Ticks the primary condition must be kept before it wins (0: it wins when met).
     pub hold_ticks: i64,
     /// Tick at which the top-scored survivor wins regardless (0: no limit).
     pub hard_tick_limit: i64,
     /// Running holds, by kind. Empty when nobody is on course to win.
     pub holds: Vec<VictoryHoldDto>,
+    /// The second condition that also wins (`victory.alternate`); absent when the profile
+    /// names none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alternate: Option<VictoryAlternateDto>,
+}
+
+/// The alternate victory condition: a second way to win, with its own thresholds and hold.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VictoryAlternateDto {
+    /// The alternate condition (same names as `VictoryDto.condition`).
+    pub condition: &'static str,
+    /// Its thresholds, by balance-config key.
+    pub thresholds: BTreeMap<&'static str, f64>,
+    /// Ticks it must be kept before it wins (0: it wins when met).
+    pub hold_ticks: i64,
 }
 
 /// One running hold timer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VictoryHoldDto {
-    /// `CONDITION` (the active condition) or `INFLUENCE_TOP` (the economic lead).
+    /// `CONDITION` (the primary condition), `ALTERNATE` (the alternate condition) or
+    /// `INFLUENCE_TOP` (the economic lead).
     pub kind: String,
+    /// The condition the hold is about (`DOMINATION`, `ECONOMIC`, ...).
+    pub condition: &'static str,
     /// The factions holding it, by ascending id.
     pub holders: Vec<String>,
     /// The tick the hold started on.
     pub since_tick: i64,
     /// Ticks held so far, `0..=requiredTicks`.
     pub held_ticks: i64,
-    /// Ticks the hold must reach to win.
+    /// Ticks this hold must reach to win (the hold's own rule, not the primary's).
     pub required_ticks: i64,
 }
 
@@ -413,56 +437,38 @@ impl VictoryDto {
     #[must_use]
     pub fn of(state: &GameState, profile: &BalanceProfile) -> Self {
         let cfg = &profile.victory;
-        let hold_ticks = victory::required_hold_ticks(profile);
-        let thresholds: BTreeMap<&'static str, f64> = match cfg.active {
-            VictoryKind::Domination => [("systemPct", cfg.domination.system_pct)].into(),
-            VictoryKind::Economic => [
-                ("influenceTarget", cfg.economic.influence_target),
-                ("orTopForTicks", f64::from(cfg.economic.or_top_for_ticks)),
-                ("orTopMinShare", cfg.economic.or_top_min_share),
-            ]
-            .into(),
-            VictoryKind::Diplomatic => {
-                [("allianceMajorityPct", cfg.diplomatic.alliance_majority_pct)].into()
-            }
-            VictoryKind::Survival => [("tickLimit", f64::from(cfg.survival.tick_limit))].into(),
-            VictoryKind::Wonder => [("stages", f64::from(cfg.wonder.stages))].into(),
-            VictoryKind::Ascension => [(
-                "ascensionRequiredTier",
-                f64::from(profile.kardashev.ascension_required_tier),
-            )]
-            .into(),
-        };
         // `state.tick` is the tick the next resolution runs on; the hold was last
         // confirmed on the one before it.
         let last_resolved = state.tick.saturating_sub(1);
         let holds = state
             .victory_holds
             .iter()
-            .map(|(kind, hold)| {
-                let required = if kind == VictoryHold::INFLUENCE_TOP {
-                    i64::from(cfg.economic.or_top_for_ticks.max(0))
-                } else {
-                    hold_ticks
-                };
-                VictoryHoldDto {
+            .filter_map(|(kind, hold)| {
+                let (condition, required) = victory::hold_rule(profile, kind)?;
+                Some(VictoryHoldDto {
                     kind: kind.clone(),
+                    condition: condition.name(),
                     holders: hold.holders.iter().map(|f| f.as_str().to_owned()).collect(),
                     since_tick: hold.since_tick,
                     held_ticks: last_resolved
                         .saturating_sub(hold.since_tick)
                         .clamp(0, required),
                     required_ticks: required,
-                }
+                })
             })
             .collect();
         Self {
             condition: cfg.active.name(),
             enabled: cfg.condition_enabled,
-            thresholds,
-            hold_ticks,
+            thresholds: victory::thresholds(profile, cfg.active),
+            hold_ticks: victory::required_hold_ticks(profile),
             hard_tick_limit: i64::from(cfg.hard_tick_limit.max(0)),
             holds,
+            alternate: cfg.alternate.map(|kind| VictoryAlternateDto {
+                condition: kind.name(),
+                thresholds: victory::thresholds(profile, kind),
+                hold_ticks: victory::alternate_hold_ticks(profile).unwrap_or(0),
+            }),
         }
     }
 }
@@ -999,6 +1005,9 @@ impl PublishedMatch {
             galaxy_shape: meta.shape.name(),
             galaxy: GalaxyDto::of(meta.shape),
             join_policy: meta.join_policy.name(),
+            // Filled per caller by `MatchService::summary_for`.
+            is_creator: false,
+            can_control: false,
         }
     }
 
@@ -1038,6 +1047,7 @@ impl PublishedMatch {
 mod tests {
     use super::*;
     use crate::matches::bootstrap;
+    use stellar_engine::state::VictoryHold;
 
     fn profile() -> BalanceProfile {
         BalanceProfile::embedded("small-default").expect("embedded profile")
@@ -1100,5 +1110,99 @@ mod tests {
         // The tick the hold starts on (published as the next tick) has held nothing yet.
         state.tick = 11;
         assert_eq!(VictoryDto::of(&state, &profile).holds[0].held_ticks, 0);
+    }
+
+    #[test]
+    fn the_alternate_condition_and_each_holds_own_rule_are_published() {
+        let profile = profile();
+        assert_eq!(
+            profile.victory.alternate.map(|k| k.name()),
+            Some("ECONOMIC")
+        );
+        let mut state = bootstrap::build(7, 2, &profile, GalaxySize::Small)
+            .expect("builds")
+            .state;
+        let holder = state.factions.keys().next().expect("a faction").clone();
+        for kind in [VictoryHold::CONDITION, VictoryHold::INFLUENCE_TOP] {
+            state.victory_holds.insert(
+                kind.to_owned(),
+                VictoryHold {
+                    holders: vec![holder.clone()],
+                    since_tick: 10,
+                },
+            );
+        }
+        state.tick = 90;
+        let dto = VictoryDto::of(&state, &profile);
+        let alternate = dto.alternate.as_ref().expect("the alternate");
+        assert_eq!(alternate.condition, "ECONOMIC");
+        assert_eq!(alternate.hold_ticks, 0);
+        assert_eq!(alternate.thresholds["influenceTarget"], 1500.0);
+        assert_eq!(alternate.thresholds["orTopForTicks"], 100.0);
+        assert_eq!(alternate.thresholds["orTopMinShare"], 0.5);
+        // The primary keeps its own block.
+        assert_eq!((dto.condition, dto.hold_ticks), ("DOMINATION", 50));
+        assert_eq!(dto.thresholds["systemPct"], 0.55);
+        // Each hold is measured against its own rule: 79 resolved ticks are a finished
+        // domination hold (50) but only 79 of the Influence lead's 100.
+        let hold = |kind: &str| dto.holds.iter().find(|h| h.kind == kind).expect("hold");
+        let primary = hold(VictoryHold::CONDITION);
+        assert_eq!(
+            (
+                primary.condition,
+                primary.held_ticks,
+                primary.required_ticks
+            ),
+            ("DOMINATION", 50, 50)
+        );
+        let lead = hold(VictoryHold::INFLUENCE_TOP);
+        assert_eq!(
+            (lead.condition, lead.held_ticks, lead.required_ticks),
+            ("ECONOMIC", 79, 100)
+        );
+        let json = serde_json::to_value(&dto).expect("serialises");
+        assert_eq!(json["alternate"]["condition"], "ECONOMIC");
+        assert_eq!(json["holds"][1]["requiredTicks"], 100);
+
+        // An alternate with a hold of its own reports that hold, not the primary's.
+        let mut swapped = profile.clone();
+        swapped.victory.active = stellar_engine::config::VictoryKind::Economic;
+        swapped.victory.alternate = Some(stellar_engine::config::VictoryKind::Domination);
+        state.victory_holds.insert(
+            VictoryHold::ALTERNATE.to_owned(),
+            VictoryHold {
+                holders: vec![holder],
+                since_tick: 80,
+            },
+        );
+        let dto = VictoryDto::of(&state, &swapped);
+        assert_eq!(dto.hold_ticks, 0, "the Influence target has no hold");
+        let alternate = dto
+            .holds
+            .iter()
+            .find(|h| h.kind == "ALTERNATE")
+            .expect("hold");
+        assert_eq!(
+            (
+                alternate.condition,
+                alternate.held_ticks,
+                alternate.required_ticks
+            ),
+            ("DOMINATION", 9, 50)
+        );
+        assert_eq!(dto.alternate.expect("alternate").hold_ticks, 50);
+
+        // No alternate: the block is absent and a stale ALTERNATE record is not listed.
+        let mut single = profile;
+        single.victory.alternate = None;
+        let dto = VictoryDto::of(&state, &single);
+        assert!(dto.alternate.is_none());
+        assert!(dto.holds.iter().all(|h| h.kind != "ALTERNATE"));
+        assert!(
+            serde_json::to_value(&dto)
+                .expect("json")
+                .get("alternate")
+                .is_none()
+        );
     }
 }

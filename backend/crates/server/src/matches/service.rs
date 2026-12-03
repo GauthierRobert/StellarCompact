@@ -722,6 +722,16 @@ pub enum Caller {
     Request(Option<String>),
 }
 
+impl Caller {
+    /// The verified principal behind a request, if any (the server itself has none).
+    fn principal(&self) -> Option<&str> {
+        match self {
+            Self::System => None,
+            Self::Request(principal) => principal.as_deref(),
+        }
+    }
+}
+
 impl MatchService {
     /// The entry of a match with its control lock held.
     pub(super) async fn with_control(
@@ -764,7 +774,7 @@ impl MatchService {
             this.create_inner(request)
                 .await
                 .map(|live| CreatedMatchDto {
-                    summary: live.published().summary(&live.meta),
+                    summary: this.summary_for(&live, live.meta.created_by.as_deref()),
                     join_code: live.meta.join_code.clone(),
                 })
         })
@@ -1037,14 +1047,49 @@ impl MatchService {
     /// is open to anyone only in development (`auth.require_login_for_writes = false`) and
     /// never when it is the demo match.
     pub(super) fn may_control(&self, meta: &MatchMeta, principal: Option<&str>) -> bool {
+        self.may_control_match(meta.created_by.as_deref(), meta.demo, principal)
+    }
+
+    /// [`may_control`](Self::may_control) from the two facts it depends on (so a listing
+    /// can answer it from a stored head, without loading the match).
+    fn may_control_match(
+        &self,
+        created_by: Option<&str>,
+        demo: bool,
+        principal: Option<&str>,
+    ) -> bool {
         if principal.is_some_and(|p| self.is_admin(p)) {
             return true;
         }
-        match (&meta.created_by, principal) {
+        match (created_by, principal) {
             (Some(creator), Some(principal)) => creator == principal,
             (Some(_), None) => false,
-            (None, _) => !meta.demo && !self.inner.deps.settings.auth.require_login_for_writes,
+            (None, _) => !demo && !self.inner.deps.settings.auth.require_login_for_writes,
         }
+    }
+
+    /// `summary` with the caller's own `isCreator` / `canControl` filled in.
+    fn personalise(
+        &self,
+        mut summary: GameSummaryDto,
+        created_by: Option<&str>,
+        demo: bool,
+        principal: Option<&str>,
+    ) -> GameSummaryDto {
+        summary.is_creator = principal.is_some() && created_by == principal;
+        summary.can_control = self.may_control_match(created_by, demo, principal);
+        summary
+    }
+
+    /// The `GameSummary` of a live match as `principal` sees it.
+    #[must_use]
+    pub fn summary_for(&self, live: &LiveMatch, principal: Option<&str>) -> GameSummaryDto {
+        self.personalise(
+            live.published().summary(&live.meta),
+            live.meta.created_by.as_deref(),
+            live.meta.demo,
+            principal,
+        )
     }
 
     fn authorize_control(&self, live: &LiveMatch, caller: &Caller) -> Result<(), ApiError> {
@@ -1160,7 +1205,7 @@ impl MatchService {
             .await
             .map_err(store_error)?;
         self.launch(&live, &mut control, slot).await?;
-        Ok(live.published().summary(&live.meta))
+        Ok(self.summary_for(&live, caller.principal()))
     }
 
     async fn pause_inner(&self, id: Uuid, caller: &Caller) -> Result<GameSummaryDto, ApiError> {
@@ -1197,7 +1242,7 @@ impl MatchService {
         live.publish(snapshot);
         self.heartbeat(&live.meta.game_id, tick, GameStatus::Paused);
         tracing::info!(game_id = %live.meta.game_id, tick, "match paused");
-        Ok(live.published().summary(&live.meta))
+        Ok(self.summary_for(&live, caller.principal()))
     }
 
     async fn resume_inner(&self, id: Uuid, caller: &Caller) -> Result<GameSummaryDto, ApiError> {
@@ -1228,7 +1273,7 @@ impl MatchService {
             }
         }
         tracing::info!(game_id = %live.meta.game_id, "match resumed");
-        Ok(live.published().summary(&live.meta))
+        Ok(self.summary_for(&live, caller.principal()))
     }
 
     /// Stops the tick loop of a match, if it has one, and waits for it.
@@ -1381,6 +1426,8 @@ impl MatchService {
                 .and_then(JoinPolicy::from_name)
                 .unwrap_or_default()
                 .name(),
+            is_creator: false,
+            can_control: false,
         }
     }
 
@@ -1392,6 +1439,7 @@ impl MatchService {
         &self,
         status: Option<GameStatus>,
         limit: u32,
+        principal: Option<&str>,
     ) -> Result<Vec<GameSummaryDto>, ApiError> {
         let heads = self
             .inner
@@ -1400,7 +1448,17 @@ impl MatchService {
             .list(status, limit.clamp(1, MAX_GAMES_PAGE))
             .await
             .map_err(store_error)?;
-        Ok(heads.iter().map(Self::summary_of).collect())
+        Ok(heads
+            .iter()
+            .map(|head| {
+                self.personalise(
+                    Self::summary_of(head),
+                    head.params.get("createdBy").and_then(Value::as_str),
+                    head.params.get("demo").and_then(Value::as_bool) == Some(true),
+                    principal,
+                )
+            })
+            .collect())
     }
 
     // ---- boot, upkeep, shutdown ----------------------------------------------------

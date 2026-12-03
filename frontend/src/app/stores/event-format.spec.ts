@@ -33,7 +33,7 @@ describe('event-format', () => {
       ['RouteBlockaded', 'route', 'BLOCKADE', /^Alpha blockaded a trade route of Beta at \S+ \d{3}$/],
       ['TradeCompleted', 'route', 'TRADE', /^Alpha and Beta completed a trade$/],
       ['PlanetTerraformed', 'capture', 'TERRAFORM', /^Alpha terraformed a planet at \S+ \d{3}$/],
-      ['VictoryImminent', 'victory', 'CLOSING IN', /^Alpha is closing in on victory$/],
+      ['VictoryImminent', 'victory', 'ON COURSE', /^Alpha is on course to win$/],
     ];
     for (const [type, category, label, sentence] of cases) {
       const withSystem = type === 'RouteBlockaded' || type === 'PlanetTerraformed';
@@ -44,9 +44,16 @@ describe('event-format', () => {
       // Never the generic fallback, never a raw id.
       expect(eventDetail(e, nameOf)).not.toContain('sys-');
     }
-    expect(eventSentence(ev({ type: 'VictoryImminent', parties: ['A'] }), nameOf)).toBe(
-      'Alpha is closing in on victory',
-    );
+    const imminent = ev({ type: 'VictoryImminent', parties: ['A'] });
+    expect(eventSentence(imminent, nameOf)).toBe('Alpha is on course to win');
+    // With the running hold at hand the sentence says which way, and for how long.
+    expect(
+      eventSentence(imminent, nameOf, () => ({ kind: 'INFLUENCE_TOP', condition: 'ECONOMIC', requiredTicks: 40 })),
+    ).toBe('Alpha took the lead on Influence and wins on prestige if it keeps it for 40 ticks');
+    expect(
+      eventSentence(imminent, nameOf, () => ({ kind: 'CONDITION', condition: 'DOMINATION', requiredTicks: 20 })),
+    ).toBe('Alpha holds enough of the map to win by domination if it keeps it for 20 ticks');
+    expect(eventSentence(imminent, nameOf, () => undefined)).toBe('Alpha is on course to win');
     expect(eventSentence(ev({ type: 'RouteBlockaded', parties: ['A'] }), nameOf)).toBe(
       'Alpha blockaded a trade route',
     );

@@ -574,6 +574,13 @@ fn generate(case: u64) -> World {
 
     for n in 0..g.below(3) {
         let owner = fac(g.below(factions));
+        if n % 2 == 0 {
+            // Raided on the previous tick: under escort (no RNG draw).
+            let id = RouteId::new(format!("route-{n}-of-{owner}"));
+            state
+                .marks
+                .insert(stellar_engine::state::marks::raid(&id), state.tick - 1);
+        }
         state.put_route(Route {
             id: RouteId::new(format!("route-{n}-of-{owner}")),
             owner,
@@ -949,6 +956,9 @@ fn generated_states_never_leak_another_factions_secrets() {
             // -- victory holds are public; the price list needs a profile.
             assert_eq!(view.victory_holds.len(), state.victory_holds.len());
             assert!(view.rules.is_none(), "no profile, no price list");
+            // The escort flag and a hold's rule need a profile as well.
+            assert_absent(&text, "escorted", "raid escort", case, me);
+            assert_absent(&text, "requiredTicks", "hold rule", case, me);
             assert_absent(&text, "3210123", "war", case, me);
 
             // -- inbox: only what was addressed to me.
@@ -980,6 +990,26 @@ fn the_price_list_is_public_configuration_and_the_observers_own_state() {
     let strip = |mut value: Value| {
         let root = value.as_object_mut().unwrap();
         root.remove("rules");
+        // The rule a public hold runs under, and the escort a raider would
+        // find, are profile-derived too.
+        for hold in root
+            .get_mut("victoryHolds")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let hold = hold.as_object_mut().unwrap();
+            hold.remove("condition");
+            hold.remove("requiredTicks");
+        }
+        for route in root
+            .get_mut("sightedRoutes")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            route.as_object_mut().unwrap().remove("escorted");
+        }
         for fleet in root["ownFleets"].as_array_mut().unwrap() {
             let fleet = fleet.as_object_mut().unwrap();
             fleet.remove("canCapture");
@@ -995,6 +1025,7 @@ fn the_price_list_is_public_configuration_and_the_observers_own_state() {
         value
     };
     let mut priced = 0usize;
+    let mut escorts = 0usize;
     for case in 0..120u64 {
         let world = generate(case);
         for me in world.state.factions.keys() {
@@ -1012,7 +1043,26 @@ fn the_price_list_is_public_configuration_and_the_observers_own_state() {
                 serde_json::to_value(&plain).unwrap(),
                 "case {case}: {me}"
             );
+            // The escort flag: only on a route the view already sights, and
+            // exactly the route's own raid mark against the public cooldown.
+            for sighted in &full.sighted_routes {
+                let fresh = world
+                    .state
+                    .marks
+                    .contains_key(&stellar_engine::state::marks::raid(&sighted.id));
+                assert_eq!(sighted.escorted, fresh, "case {case}: {me} escort");
+                escorts += usize::from(sighted.escorted);
+            }
+            for hold in &full.victory_holds {
+                assert_eq!(hold.condition.as_deref(), Some("DOMINATION"));
+                assert_eq!(hold.required_ticks, Some(50));
+            }
             let rules = full.rules.clone().expect("a profile gives a price list");
+            let alternate = rules.victory_alternate.as_ref().expect("an alternate");
+            assert_eq!(alternate.condition, "ECONOMIC");
+            assert_eq!(alternate.thresholds["influenceTarget"], 1500.0);
+            assert_eq!(rules.victory_thresholds["systemPct"], 0.55);
+            assert_eq!(rules.hard_tick_limit, 400);
             assert!(rules.colony_cost.minerals > 0.0);
             priced += 1;
 
@@ -1063,4 +1113,5 @@ fn the_price_list_is_public_configuration_and_the_observers_own_state() {
         }
     }
     assert!(priced > 300, "{priced} priced views");
+    assert!(escorts > 0, "the generator never sighted an escorted route");
 }

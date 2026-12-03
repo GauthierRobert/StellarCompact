@@ -20,6 +20,7 @@ import { EventsStore, eventKey, type PublicEvent } from '../../stores/events.sto
 import { FactionStore } from '../../stores/faction.store';
 import { OverlayStore } from '../../stores/overlay.store';
 import { SelectionStore } from '../../stores/selection.store';
+import { VictoryStore } from '../../stores/victory.store';
 import { systemName } from '../../util/system-names';
 
 /** Rows kept in the expanded log (the store itself is bounded at 500). */
@@ -271,6 +272,7 @@ export class EventBarComponent implements OnDestroy {
   private readonly overlay = inject(OverlayStore);
   private readonly camera = inject(CameraStore);
   private readonly selection = inject(SelectionStore);
+  private readonly victory = inject(VictoryStore);
 
   /**
    * Optional explicit event list, NEWEST FIRST (replay passes the log up to the
@@ -299,6 +301,9 @@ export class EventBarComponent implements OnDestroy {
     // Reading the roster makes names refresh when it loads; rows stay keyed.
     this.factions.factions();
     const nameOf = (id: string): string => this.factions.getById(id)?.name ?? id;
+    // The hold a VictoryImminent announced, while it is still running (reactive:
+    // the sentence sharpens when the public victory block arrives).
+    const imminent = (leader: string, tick: number) => this.victory.holdStartedAt(leader, tick);
     return this.newest()
       .slice(0, EVENT_LOG_MAX)
       .map((e) => ({
@@ -306,7 +311,7 @@ export class EventBarComponent implements OnDestroy {
         e,
         cat: eventCategory(e),
         label: eventTypeLabel(e),
-        text: eventSentence(e, nameOf),
+        text: eventSentence(e, nameOf, imminent),
       }));
   });
   protected readonly tickerRows = computed(() => this.rows().slice(0, EVENT_TICKER_MAX));

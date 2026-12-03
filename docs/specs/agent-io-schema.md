@@ -206,24 +206,41 @@ balance profile (`WorldViewBuilder::build`; the match runner and the tick orches
   neighbours[].surveyed             : boolean                  // the observer has Explored / once settled it (Explore would be rejected)
   shipBuilds[]     : { id, system, shipSpec, remainingTicks }  // own yard queues
   routes[]         : { id, systemA, systemB, status, volume }  // own routes
-  sightedRoutes[]  : { id, owner, at, status, viaFleet }       // an ENEMY's route with an endpoint at/adjacent to an own parked fleet: what Blockade / Raid may name
+  sightedRoutes[]  : { id, owner, at, status, viaFleet, escorted? }  // an ENEMY's route with an endpoint at/adjacent to an own parked fleet: what Blockade / Raid may name; escorted:true (written only when true) while a Raid would take nothing (routes.raidCooldownTicks)
   tradeOffers[]    : { id, from, to, give, receive, expiresTick }  // open offers the observer made or received
   orders[]         : { id, hub, side, resource, quantity, price, expiresTick }  // own resting book orders
   tradeHubs[]      : systemId                                  // hubs the observer may PlaceOrder at
-  victoryHolds[]   : { kind, holders[], sinceTick }            // running victory holds (public, as VictoryImminent is)
+  victoryHolds[]   : { kind, holders[], sinceTick, condition?, requiredTicks? }
+                                                               // running victory holds (public, as VictoryImminent is). kind: CONDITION (primary) |
+                                                               // ALTERNATE (victory.alternate) | INFLUENCE_TOP (the Influence lead); condition = the
+                                                               // condition it is about, requiredTicks = that hold's own length (both need a profile)
   rules            : { colonyCost, terraformStepCost, systemBaseYield, biomeYields{}, storageCap,
                        systemDefensePerPop, ships{spec -> {cost, buildTicks}}, buildings{kind -> cost},
                        research{techId -> cost}, espionage{op -> cost}, shipQueuePerSystem,
                        fleetSlotsFree, routeSetupCostPerVolume, routeMaxVolume, routeSlotsFree,
-                       offerSlotsFree, orderSlotsFree, marketCurrency, victoryCondition, victoryHoldTicks }
+                       offerSlotsFree, orderSlotsFree, marketCurrency, victoryCondition, victoryHoldTicks,
+                       victoryThresholds{key -> number},         // the primary condition's thresholds (systemPct, influenceTarget, ...)
+                       victoryAlternate?: { condition, holdTicks, thresholds{} },  // the second way to win, when the match has one
+                       hardTickLimit? }                           // omitted when 0
 ```
+
+**Both ways to win.** `rules.victoryCondition` / `victoryThresholds` / `victoryHoldTicks` describe
+the primary condition and `rules.victoryAlternate` the alternate one (absent: there is none); the
+threshold keys are those of `GET …/state` `victory.thresholds` (`rest-api.md`). `victoryHolds`
+lists every running hold with the rule it runs under, so an agent can tell how many ticks a rival
+is from winning (`requiredTicks - (tick - sinceTick)`), by which condition. The system prompt's
+rules summary explains both conditions in words (`stellar-agent`, `prompt::catalog`).
 
 Fog rules for these (enforced by `backend/crates/orchestrator/tests/fog.rs`): `rules` is public
 configuration plus the observer's own counters (`colonyCost` is *its* next colony, the `*SlotsFree`
 are its own); `shipBuilds`, `routes`, `orders` are the observer's own; `tradeOffers` only those it
 is a party to; a third party's route is listed only while the observer is at war with its owner and
-has a parked fleet in range, and then only its id, owner, the endpoint in range and status; book
-orders of others are never shown.
+has a parked fleet in range, and then only its id, owner, the endpoint in range, status and
+`escorted`; book orders of others are never shown. `escorted` adds nothing a raider could not get
+for free: a `Raid` on an escorted route is a silent no-op (no `RouteRaided`), so ordering one
+reveals the same bit. The victory fields are profile configuration (`victoryThresholds`,
+`victoryAlternate`, `hardTickLimit`, a hold's `condition` / `requiredTicks`) or the public hold
+record itself.
 
 **New public events:** `RouteBlockaded`, `TradeCompleted`, `PlanetTerraformed`, `VictoryImminent`
 (besides the existing kinds). **New rejection cases:** a `BuildFleet` with a full yard queue, at the
@@ -278,3 +295,22 @@ Deterministic, legible heuristics for tests and empty seats — **no LLM, no I/O
 4. **Hold** — otherwise emit the explicit no-op. The ladder **never** falls through to a redundant Explore.
 
 The bot emits at most one primary action per tick (plus `Hold` when idle), keeping it simple and its output trivially replayable.
+
+*(The ladder above is the legacy script, played when the view has no price list. With `rules` in
+the view both bots play the full rule set; see the type docs of `ScriptedSovereign` and
+`AggressiveScriptedSovereign`.)*
+
+**Victory awareness (both bots, `rules` present).** The bots read both ways to win from `rules`
+and the running holds from `victoryHolds`. A *threat* is the hold with the fewest ticks left that
+the bot has no part in.
+
+- `ScriptedSovereign`: embargoes the threat's holders (declines and withdraws trade offers, sends
+  no aid, proposes or accepts no Trade Pact / Alliance, founds no route into their systems);
+  against an Influence threat researches `monumentalWorks` first and builds Monuments up to one
+  per owned system (one per three otherwise, whenever Influence can win the match); against a
+  territorial hold by a visible neighbour, or while it holds a lead itself, keeps its home guard
+  as if at war; while it holds a lead it also builds a Defence Platform on each of its systems.
+- `AggressiveScriptedSovereign`: makes a holder that owns a revealed neighbour system its rival
+  ahead of any other (declares war, campaigns), breaks a Non-Aggression pact or Ceasefire with a
+  holder once it is armed, and sabotages the lowest-id holder every `SABOTAGE_CADENCE` ticks while
+  it is not fighting it. It never orders a `Raid` on a route the view marks `escorted`.

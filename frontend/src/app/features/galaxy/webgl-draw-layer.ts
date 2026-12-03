@@ -186,7 +186,7 @@ void main() {
     // aGiant: size the blob to ~1.5 spacings so neighbours always merge into
     // continuous haze, at every zoom of the level. 0 = historical fixed blob.
     if (aGiant > 0.0) {
-      quadR = max(quadR, aGiant * uScalePx * 1.5);
+      quadR = max(quadR, aGiant * uScalePx * 1.8);
     }
     spikeT = 0.0;
   }
@@ -237,7 +237,7 @@ void main() {
       // Spacing-sized blob (larger shapes): flat-topped, peakless falloff so the
       // jittered samples sum to a smooth, clumpy density haze with no dots.
       float q = 1.0 - d * d;
-      float h = q * q * (0.05 + vBright * 0.30) * 0.62;
+      float h = q * q * q * (0.04 + vBright * 0.26) * 0.42;
       outColor = vec4(vColor * h, h);
       return;
     }
@@ -545,9 +545,14 @@ void main() {
     float n1 = fbm(world / exp2(b0 + 1.0) * 3.0 + 17.0);
     float detail = mix(n0, n1, bf);
     float knots = smoothstep(0.35, 0.8, detail);
-    col *= mix(1.0, 0.30 + 1.25 * knots, mid);
+    col *= mix(1.0, 0.22 + 1.30 * knots, mid);
+    // Hue-preserving shoulder: bright regions keep their colour (golden core,
+    // blue-white arms) instead of clipping to white.
     float lum = dot(col, vec3(0.30, 0.55, 0.15));
-    col *= mix(1.0, 0.9 / (1.0 + lum * 2.2), mid);
+    col *= mix(1.0, 1.0 / (1.0 + lum * 1.15), mid);
+    // A little extra saturation so the dimmed haze does not read as grey.
+    float l2 = dot(col, vec3(0.30, 0.55, 0.15));
+    col = max(mix(col, l2 + (col - l2) * 1.35, mid), 0.0);
   }
   col *= vis;
 

@@ -155,6 +155,11 @@ pub struct Trade {
     /// Live book orders one faction may have (`>= 1`).
     #[serde(default = "Trade::default_max_open")]
     pub max_open_orders_per_faction: i32,
+    /// Size of a trade's smaller leg (summed physical units) that earns the
+    /// full `reputation_gain_per_trade`; a smaller trade earns in proportion
+    /// (`>= 0`; 0: every trade earns the full gain whatever its size).
+    #[serde(default)]
+    pub reputation_full_value: f64,
 }
 
 canonical_record!(Trade as "Trade" {
@@ -166,6 +171,7 @@ canonical_record!(Trade as "Trade" {
     reputation_penalty_failed_delivery => "reputationPenaltyFailedDelivery",
     order_default_ticks => "orderDefaultTicks",
     max_open_orders_per_faction => "maxOpenOrdersPerFaction",
+    reputation_full_value => "reputationFullValue",
 });
 
 impl Trade {
@@ -221,6 +227,9 @@ impl Trade {
         if self.order_default_ticks <= 0 {
             return Some("trade.orderDefaultTicks must be > 0".to_owned());
         }
+        if !rep_ok(self.reputation_full_value) {
+            return Some("trade.reputationFullValue must be finite and >= 0".to_owned());
+        }
         None
     }
 }
@@ -236,6 +245,7 @@ impl Default for Trade {
             reputation_penalty_failed_delivery: Self::default_penalty(),
             order_default_ticks: Self::default_order_ticks(),
             max_open_orders_per_faction: Self::default_max_open(),
+            reputation_full_value: 0.0,
         }
     }
 }
@@ -267,6 +277,10 @@ pub struct Routes {
     /// cross-faction route also receives (`[0, 1]`).
     #[serde(default = "Routes::default_partner_share")]
     pub partner_share: f64,
+    /// Ticks a route is immune to a further raid after one lands (`>= 0`;
+    /// 0: it can be raided every tick).
+    #[serde(default)]
+    pub raid_cooldown_ticks: i32,
 }
 
 canonical_record!(Routes as "Routes" {
@@ -277,6 +291,7 @@ canonical_record!(Routes as "Routes" {
     setup_cost_per_volume => "setupCostPerVolume",
     upkeep_per_volume => "upkeepPerVolume",
     partner_share => "partnerShare",
+    raid_cooldown_ticks => "raidCooldownTicks",
 });
 
 impl Routes {
@@ -331,6 +346,9 @@ impl Routes {
         if !(0.0..=1.0).contains(&self.partner_share) {
             return Some("routes.partnerShare must be in [0,1]".to_owned());
         }
+        if self.raid_cooldown_ticks < 0 {
+            return Some("routes.raidCooldownTicks must be >= 0".to_owned());
+        }
         None
     }
 }
@@ -345,7 +363,41 @@ impl Default for Routes {
             setup_cost_per_volume: Self::default_setup_cost(),
             upkeep_per_volume: Self::default_upkeep(),
             partner_share: Self::default_partner_share(),
+            raid_cooldown_ticks: 0,
         }
+    }
+}
+
+/// `war` — how a war that nobody fights ends by itself.
+///
+/// A war with no battle and no raid between its two parties for
+/// `white_peace_quiet_ticks` ticks ends in a *white peace*: the war is
+/// removed and the two are bound by a Ceasefire for
+/// `white_peace_ceasefire_ticks` ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct War {
+    /// Quiet ticks after which a war ends by itself (`>= 0`; 0: never).
+    #[serde(default)]
+    pub white_peace_quiet_ticks: i32,
+    /// Duration of the Ceasefire a white peace leaves behind (`>= 0`).
+    #[serde(default)]
+    pub white_peace_ceasefire_ticks: i32,
+}
+
+canonical_record!(War as "War" {
+    white_peace_quiet_ticks => "whitePeaceQuietTicks",
+    white_peace_ceasefire_ticks => "whitePeaceCeasefireTicks",
+});
+
+impl War {
+    pub(super) fn problem(&self) -> Option<String> {
+        if self.white_peace_quiet_ticks < 0 || self.white_peace_ceasefire_ticks < 0 {
+            return Some(
+                "war.whitePeaceQuietTicks and war.whitePeaceCeasefireTicks must be >= 0".to_owned(),
+            );
+        }
+        None
     }
 }
 

@@ -181,13 +181,42 @@ export function ditherRepresentatives(
   }
   const stride = side / REP_GRID;
   const hi = side * (1 - 1e-9);
-  return stars.map((st) => {
-    // Two decorrelated unit values from the stable per-star hash.
+  const n = stars.length;
+  return stars.map((st, i) => {
+    // Decorrelated unit values from the stable per-star hash.
     const u = (Math.imul(st.id ^ 0x9e3779b9, 0x85ebca6b) >>> 0) / 4294967296;
     const v = (Math.imul(st.id ^ 0x7f4a7c15, 0xc2b2ae35) >>> 0) / 4294967296;
+    const w = (Math.imul(st.id ^ 0x2545f491, 0x27d4eb2f) >>> 0) / 4294967296;
     const dx = Math.min(hi, Math.max(0, st.x - bbox.minX + (u - 0.5) * stride));
     const dy = Math.min(hi, Math.max(0, st.y - bbox.minY + (v - 0.5) * stride));
-    return { ...st, x: bbox.minX + dx, y: bbox.minY + dy };
+    // Population styling. The tile lists its sample brightest-first, so every
+    // representative is a near-identical luminous star and the field reads as
+    // uniform white dots. Each drawn point stands for millions of stars here,
+    // so give the field the look of a population: brightness and size fall off
+    // with rank (a few beacons, many faint), and a stable, id-seeded share of
+    // the points takes the warm colours of the unseen dwarf majority.
+    const rank = n > 1 ? i / (n - 1) : 0;
+    const dim = 1 - 0.62 * Math.pow(rank, 0.55);
+    let k = st.k;
+    let b = st.b * dim;
+    if (w < 0.16) {
+      k = 6; // M — red
+      b *= 0.8;
+    } else if (w < 0.36) {
+      k = 5; // K — orange
+      b *= 0.88;
+    } else if (w < 0.52) {
+      k = 4; // G — yellow
+    }
+    return {
+      ...st,
+      x: bbox.minX + dx,
+      y: bbox.minY + dy,
+      k,
+      b,
+      sz: st.sz * (0.72 + 0.5 * dim),
+      g: rank < 0.04 ? st.g : 0,
+    };
   });
 }
 

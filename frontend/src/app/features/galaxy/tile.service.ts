@@ -413,9 +413,13 @@ export function toRenderAggregates(t: AggregateTileDto): RenderAggregate[] {
     const iy = Math.round((im.y - t.bbox.minY) / spacing - 0.5);
     let h = Math.imul((t.level * 73856093) ^ ((t.x * 8 + ix) * 19349663), 0x85ebca6b) >>> 0;
     h = Math.imul(h ^ ((t.y * 8 + iy) * 83492791) ^ (h >>> 15), 0xc2b2ae35) >>> 0;
-    const u = (h & 0xffff) / 65536 - 0.5;
-    const v = (h >>> 16) / 65536 - 0.5;
-    return { x: im.x + u * spacing * 0.8, y: im.y + v * spacing * 0.8, weight: im.weight, spacing };
+    h = Math.imul(h ^ (h >>> 13), 0x5bd1e995) >>> 0;
+    h ^= h >>> 15;
+    let g = Math.imul(h ^ 0x9e3779b9, 0x27d4eb2f) >>> 0;
+    g ^= g >>> 15;
+    const u = (h >>> 0) / 4294967296 - 0.5;
+    const v = (g >>> 0) / 4294967296 - 0.5;
+    return { x: im.x + u * spacing * 0.9, y: im.y + v * spacing * 0.9, weight: im.weight, spacing };
   });
 }
 

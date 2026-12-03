@@ -13,7 +13,7 @@ use super::{
     BalanceProfile, Colonisation, Combat, Construction, Diplomacy, Diplomatic, Domination,
     Economic, Espionage, HomePlacement, Influence, Kardashev, Market, Movement, Population,
     Production, Progression, Reputation, Resources, Routes, ScoreWeights, Season, Shipyard,
-    Survival, Tech, Tick, Trade, Victory, VictoryKind, Wonder,
+    Survival, Tech, Tick, Trade, Victory, VictoryKind, War, Wonder,
 };
 
 /// The shipped `small-default` profile (seconds-scale ticks, open-entry funnel).
@@ -131,6 +131,8 @@ struct RawProfile {
     routes: Option<Routes>,
     #[serde(default)]
     colonisation: Option<Colonisation>,
+    #[serde(default)]
+    war: Option<War>,
 }
 
 #[derive(Deserialize)]
@@ -164,6 +166,8 @@ struct RawVictory {
     score_weights: Option<ScoreWeights>,
     #[serde(default)]
     hard_tick_limit: i32,
+    #[serde(default)]
+    alternate: Option<VictoryKind>,
 }
 
 // ---- per-group range checks, shared by loading and `BalanceProfile::validate` ----
@@ -331,12 +335,14 @@ fn check_mechanics(
     trade: &Trade,
     routes: &Routes,
     colonisation: &Colonisation,
+    war: &War,
 ) -> Checked {
     let problems = [
         shipyard.problem(),
         trade.problem(),
         routes.problem(),
         colonisation.problem(),
+        war.problem(),
     ];
     match problems.into_iter().flatten().next() {
         Some(problem) => Err(BalanceError::Invalid(problem)),
@@ -783,7 +789,12 @@ impl TryFrom<RawProfile> for BalanceProfile {
             wonder,
             score_weights,
             hard_tick_limit: v.hard_tick_limit,
+            alternate: v.alternate,
         };
+        check(
+            victory.alternate != Some(victory.active),
+            "victory.alternate must differ from victory.active",
+        )?;
 
         let tick = req(raw.tick, "tick")?;
         check_tick(tick)?;
@@ -802,8 +813,9 @@ impl TryFrom<RawProfile> for BalanceProfile {
         let trade = raw.trade.unwrap_or_default();
         let routes = raw.routes.unwrap_or_default();
         let colonisation = raw.colonisation.unwrap_or_default();
+        let war = raw.war.unwrap_or_default();
         check_additions(&construction, &combat, &diplomacy.reputation, &espionage)?;
-        check_mechanics(&shipyard, &trade, &routes, &colonisation)?;
+        check_mechanics(&shipyard, &trade, &routes, &colonisation, &war)?;
         // Last, so the range problems above are still the first reported.
         check_tables(&Tables {
             resources: &resources,
@@ -842,6 +854,7 @@ impl TryFrom<RawProfile> for BalanceProfile {
             trade,
             routes,
             colonisation,
+            war,
         })
     }
 }
@@ -964,6 +977,11 @@ impl BalanceProfile {
             &self.trade,
             &self.routes,
             &self.colonisation,
+            &self.war,
+        )?;
+        check(
+            self.victory.alternate != Some(self.victory.active),
+            "victory.alternate must differ from victory.active",
         )?;
         check_tables(&Tables {
             resources: &self.resources,

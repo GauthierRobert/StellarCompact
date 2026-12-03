@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 use common::scenarios::frontier;
 use stellar_engine::config::BalanceProfile;
-use stellar_engine::resolve::{PublicEvent, Resolver, SubmittedAction};
+use stellar_engine::resolve::{PublicEvent, Resolver, SubmittedAction, VictoryEvaluation};
 use stellar_engine::state::{FactionId, GameStatus};
 use stellar_engine::validation::validator::validate;
 use stellar_orchestrator::sovereign::{AggressiveScriptedSovereign, ScriptedSovereign, Sovereign};
@@ -46,6 +46,11 @@ struct Stats {
     final_wealth: f64,
     eliminated: usize,
     peak_fleets: usize,
+    /// How the match ended: `domination`, `last standing`, `hard limit`, or
+    /// `tick budget` when it did not conclude.
+    ended_by: &'static str,
+    /// Systems held by each seat at the end, then `/ total`.
+    holdings: String,
 }
 
 fn seats(n: usize) -> Vec<FactionId> {
@@ -181,6 +186,19 @@ fn simulate(lineup: Lineup, seed: i64, profile: &BalanceProfile, max_ticks: usiz
         }
         if resolved.state.status == GameStatus::Concluded {
             stats.concluded = true;
+            let alive = resolved
+                .state
+                .factions
+                .keys()
+                .filter(|f| !VictoryEvaluation::is_eliminated(&resolved.state, f))
+                .count();
+            stats.ended_by = if alive == 1 {
+                "last standing"
+            } else if tick >= i64::from(profile.victory.hard_tick_limit) {
+                "hard limit"
+            } else {
+                "condition"
+            };
             state = resolved.state;
             break;
         }
@@ -191,6 +209,20 @@ fn simulate(lineup: Lineup, seed: i64, profile: &BalanceProfile, max_ticks: usiz
         .values()
         .filter(|f| state.systems.values().any(|s| s.is_owned_by(&f.id)))
         .collect();
+    if !stats.concluded {
+        stats.ended_by = "tick budget";
+    }
+    stats.holdings = format!(
+        "{}/{}",
+        ids.iter()
+            .map(|id| {
+                let n = state.systems.values().filter(|s| s.is_owned_by(id)).count();
+                format!("{}{n}", kinds[id])
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        state.systems.len()
+    );
     stats.final_wealth = living
         .iter()
         .map(|f| f.stockpiles.energy + f.stockpiles.minerals + f.stockpiles.food)
@@ -227,20 +259,17 @@ impl Sweep {
 
     fn report(&self) {
         println!(
-            "| match | ticks | ended by | winner | eliminated | wealth/faction | peak stockpile | rejected/proposed |"
+            "| match | ticks | ended by | winner | eliminated | systems held | wealth/faction | peak stockpile | rejected/proposed |"
         );
-        println!("|---|---|---|---|---|---|---|---|");
+        println!("|---|---|---|---|---|---|---|---|---|");
         for (label, s) in &self.matches {
             println!(
-                "| {label} | {} | {} | {} | {} | {:.0} | {:.0} | {}/{} |",
+                "| {label} | {} | {} | {} | {} | {} | {:.0} | {:.0} | {}/{} |",
                 s.ticks,
-                if s.concluded {
-                    "victory"
-                } else {
-                    "tick budget"
-                },
+                s.ended_by,
                 s.winners.iter().collect::<String>(),
                 s.eliminated,
+                s.holdings,
                 s.final_wealth,
                 s.peak_stockpile,
                 s.rejected,
@@ -265,6 +294,11 @@ impl Sweep {
             }
         }
         println!("wins by bot kind: {wins:?}");
+        let mut endings: BTreeMap<&str, usize> = BTreeMap::new();
+        for (_, s) in &self.matches {
+            *endings.entry(s.ended_by).or_default() += 1;
+        }
+        println!("endings: {endings:?}");
         println!("events:     {:?}", self.total(|s| &s.events));
         println!("actions:    {:?}", self.total(|s| &s.actions));
         println!("rejections: {:?}", self.total(|s| &s.rejections));

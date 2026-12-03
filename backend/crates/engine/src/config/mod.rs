@@ -32,7 +32,7 @@ use crate::macros::{java_enum, null_as_default};
 
 pub use crate::state::ResourceBundle;
 pub use loader::{BalanceError, LARGE_PERSISTENT_JSON, SMALL_DEFAULT_JSON};
-pub use mechanics::{Colonisation, Routes, Shipyard, Trade};
+pub use mechanics::{Colonisation, Routes, Shipyard, Trade, War};
 
 /// Clamps into `[0, 1]`; NaN is passed through (and rejected by validation).
 fn clamp_unit(v: f64) -> f64 {
@@ -93,6 +93,8 @@ pub struct BalanceProfile {
     pub routes: Routes,
     /// Colony cost, starter population and minimum growth.
     pub colonisation: Colonisation,
+    /// White peace: how a war nobody fights ends.
+    pub war: War,
 }
 
 canonical_record!(BalanceProfile as "BalanceProfile" {
@@ -119,6 +121,7 @@ canonical_record!(BalanceProfile as "BalanceProfile" {
     trade => "trade",
     routes => "routes",
     colonisation => "colonisation",
+    war => "war",
 });
 
 /// Base yields, upkeep and deficit handling.
@@ -879,6 +882,9 @@ pub struct Victory {
     pub score_weights: ScoreWeights,
     /// Hard timeout tick (`>= 0`; `0` disables it).
     pub hard_tick_limit: i32,
+    /// A second condition that also wins the match, evaluated after the
+    /// primary one with its own hold (`None`: only the primary).
+    pub alternate: Option<VictoryKind>,
 }
 
 canonical_record!(Victory as "Victory" {
@@ -892,6 +898,7 @@ canonical_record!(Victory as "Victory" {
     wonder => "wonder",
     score_weights => "scoreWeights",
     hard_tick_limit => "hardTickLimit",
+    alternate => "alternate",
 });
 
 impl Victory {
@@ -917,6 +924,7 @@ impl Victory {
             wonder,
             score_weights,
             hard_tick_limit: 0,
+            alternate: None,
         }
     }
 }

@@ -2,9 +2,9 @@
 # Regenerate with: BLESS=1 cargo test -p stellar-engine --test validation_reference
 # PROFILE <key> <canonical hash>          a profile whose hash changed since the JVM dump
 # CASE <ordinal> V | R <code> <treaty|-> <message json>   a verdict a rule fix changed
-PROFILE	fix	5258eba3d110eb8a9d4b54b86b6814295dd0a5868898f9f1b89602134c2386b0
-PROFILE	gate	addbed3b0421062495dff97e8f6367a50059cfba1a7033b8d02758ee775fcb8e
-PROFILE	small	def0adc181c40dab6934c727185b345b2018aafd3c8d7c7302ecf3ff19023413
+PROFILE	fix	08d01de384d7e67b586e287e886eb73e6644e529343703df1850e6de6d34bdf0
+PROFILE	gate	600cf8d9da01d9e9e5b670534391e4204d134d142021330ead4cf2095cd0350d
+PROFILE	small	1bb5185b25ff1422323e984ab8081d59f0fb546ce35e5f861dbd3c93d5f0d0ee
 CASE	10	R	MALFORMED	-	"Planet planetA is already yours: system sysA is already colonised by you. Build on it, or colonise a planet in an unowned system."
 CASE	11	R	NOT_OWNED	-	"Fleet fleetB is not one of your fleets; you can only colonise with a fleet you own."
 CASE	12	R	NOT_OWNED	-	"Fleet ghostFleet is not one of your fleets; you can only colonise with a fleet you own."

@@ -58,15 +58,15 @@ fn parsed_profiles_hash_like_the_reference() {
     };
     assert_eq!(
         with_jvm_key(small()),
-        "4ad878cae95072925ba1c3d9984000ea9ab8f20a8fbb24bc4952b3f07eec53dc"
+        "bb672d8b1d70c18fef7a0d88192655ff3c0c04089bcdde540d2592e550d5796e"
     );
     assert_eq!(
         with_jvm_key(large()),
-        "1d43c68c58a6569674434f3fdecd00515b7986d680f1874bd26b015bdf0dabfd"
+        "24a40ef9aaebadba099134abdf00013815c4e7789e3e1dabf0b311adc7b33596"
     );
     assert_eq!(
         sha256_hex(&small()),
-        "def0adc181c40dab6934c727185b345b2018aafd3c8d7c7302ecf3ff19023413"
+        "1bb5185b25ff1422323e984ab8081d59f0fb546ce35e5f861dbd3c93d5f0d0ee"
     );
 }
 

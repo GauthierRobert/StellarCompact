@@ -404,7 +404,22 @@ fn event_counts(record: &MatchRecord) -> BTreeMap<&'static str, usize> {
 
 #[test]
 fn aggressor_drives_war_battle_capture_and_a_victory_outcome() {
-    let record = run(&scenarios::duel(DUEL_SEED), duel_bots(), DUEL_TICKS);
+    // The scenario is two home systems and nothing else, so the victim is
+    // on its last system from the first tick. The capture is exercised
+    // without the last-stand militia bonus (`combat.lastStandMilitiaMod`);
+    // with the shipped value the home holds, see the test below.
+    let scenario = scenarios::duel(DUEL_SEED);
+    let mut open_field = Scenario::profile();
+    open_field.combat.last_stand_militia_mod = 1.0;
+    let record = HeadlessMatchRunner::run(
+        scenario.initial.clone(),
+        &mut duel_bots(),
+        &open_field,
+        &scenario.network,
+        &scenario.adjacency,
+        DUEL_TICKS,
+    )
+    .expect("match runs");
     let events = event_counts(&record);
     for kind in [
         "WarDeclared",
@@ -443,6 +458,22 @@ fn aggressor_drives_war_battle_capture_and_a_victory_outcome() {
         })
         .unwrap();
     assert_eq!(war, (&aggressor(), &victim()));
+}
+
+/// With the shipped last-stand bonus a faction's last system is not taken
+/// by the force that takes a colony: the duel of two lone homes is not
+/// settled by conquest within the same budget.
+#[test]
+fn a_last_system_holds_against_the_force_that_takes_a_colony() {
+    assert!(Scenario::profile().combat.last_stand_militia_mod > 1.0);
+    let record = run(&scenarios::duel(DUEL_SEED), duel_bots(), DUEL_TICKS);
+    let events = event_counts(&record);
+    assert!(events.get("WarDeclared").copied().unwrap_or(0) >= 1);
+    assert_eq!(events.get("SystemCaptured"), None, "{events:?}");
+    assert_eq!(
+        record.final_state.systems[&victim_home()].owner,
+        Some(victim())
+    );
 }
 
 #[test]

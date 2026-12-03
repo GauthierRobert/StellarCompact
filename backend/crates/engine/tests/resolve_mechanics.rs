@@ -2061,3 +2061,203 @@ fn the_new_knobs_are_range_checked() {
     assert_eq!(bare.routes.raid_cooldown_ticks, 0);
     assert_eq!(bare.trade.reputation_full_value, 0.0);
 }
+
+// ===== 10. Peace treaties end wars, war exhaustion, the last stand =====
+
+#[test]
+fn every_treaty_that_forbids_hostility_ends_the_war_when_signed() {
+    let p = quiet();
+    for kind in [
+        TreatyType::Ceasefire,
+        TreatyType::NonAggression,
+        TreatyType::Alliance,
+    ] {
+        assert!(kind.forbids_hostility());
+        let mut pending = treaty("pact", kind, b(), a(), 500);
+        pending.status = TreatyStatus::Proposed;
+        let state = two_homes()
+            .with_treaty(pending)
+            .with_war(a(), b(), 1)
+            .unwrap()
+            .with_war(a(), c(), 1)
+            .unwrap();
+        let accept = Action::AcceptTreaty {
+            treaty_id: TreatyId::new("pact"),
+        };
+        let (t1, events) = tick(state, &[by(a(), accept)], &p, &no_lanes());
+        assert!(kinds(&events).contains(&"TreatySigned"), "{kind:?}");
+        assert!(
+            !t1.at_war(&a(), &b()),
+            "{kind:?}: the signatories are at peace"
+        );
+        assert!(t1.at_war(&a(), &c()), "{kind:?}: other wars go on");
+        assert!(
+            !validate(
+                &t1,
+                &a(),
+                &Action::DeclareWar { target: b() },
+                &p,
+                &no_lanes()
+            )
+            .is_valid(),
+            "{kind:?}: and the pact binds"
+        );
+    }
+    // A treaty that does not forbid hostility leaves the war alone.
+    assert!(!TreatyType::TradePact.forbids_hostility());
+    let mut pending = treaty("pact", TreatyType::TradePact, b(), a(), 500);
+    pending.status = TreatyStatus::Proposed;
+    let state = two_homes()
+        .with_treaty(pending)
+        .with_war(a(), b(), 1)
+        .unwrap();
+    let accept = Action::AcceptTreaty {
+        treaty_id: TreatyId::new("pact"),
+    };
+    let (t1, _) = tick(state, &[by(a(), accept)], &p, &no_lanes());
+    assert!(t1.at_war(&a(), &b()));
+}
+
+/// `alpha`'s corvettes at `beta`'s populous colony `far`; `beta` also holds
+/// `rear`, so `far` is not a last stand.
+fn siege(corvettes: i32) -> GameState {
+    world()
+        .with_faction(faction(a(), rich()))
+        .with_faction(faction(b(), rich()))
+        .with_system(system("home", Some(a()), Vec::new()))
+        .with_system(system_with(
+            "far",
+            Some(b()),
+            Biome::Terran,
+            100,
+            Vec::new(),
+        ))
+        .with_system(system("rear", Some(b()), Vec::new()))
+        .with_fleet(fleet(
+            "force",
+            a(),
+            "far",
+            vec![Ship::new("corvette", corvettes)],
+        ))
+        .with_war(a(), b(), 1)
+        .unwrap()
+}
+
+#[test]
+fn a_war_that_has_cost_enough_ships_ends_in_a_white_peace() {
+    let mut p = quiet();
+    p.war.white_peace_quiet_ticks = 0;
+    p.war.white_peace_ceasefire_ticks = 3;
+    p.combat.war_exhaustion_per_loss = 2.0;
+    p.war.exhaustion_peace_threshold = 2;
+    // A hopeless assault: the militia beats it off and the attacker loses hulls.
+    let (t1, events) = tick(
+        siege(4),
+        &[by(a(), assault("force", "far"))],
+        &p,
+        &no_lanes(),
+    );
+    assert!(kinds(&events).contains(&"BattleResolved"));
+    let lost = 4 - i64::from(
+        t1.fleets
+            .get(&FleetId::new("force"))
+            .map_or(0, |f| f.ships[0].count),
+    );
+    assert!(lost >= 1, "the repulsed fleet lost ships");
+    assert_eq!(t1.marks["exhaustion:alpha|beta"], lost);
+    assert!(t1.at_war(&a(), &b()), "peace is made in the diplomacy step");
+    let t1_tick = t1.tick;
+    // lost x 2.0 >= 2: the next diplomacy step ends the war with a ceasefire.
+    let (t2, events) = tick(t1, &[], &p, &no_lanes());
+    assert_eq!(
+        events,
+        vec![PublicEvent::TreatySigned {
+            signatories: vec![a(), b()],
+            tick: t1_tick
+        }]
+    );
+    assert!(!t2.at_war(&a(), &b()));
+    assert!(
+        t2.marks.keys().all(|k| !k.starts_with("exhaustion:")),
+        "the tally of a finished war is dropped"
+    );
+
+    // Off (threshold 0): losses are not even counted.
+    p.war.exhaustion_peace_threshold = 0;
+    let (t1, _) = tick(
+        siege(4),
+        &[by(a(), assault("force", "far"))],
+        &p,
+        &no_lanes(),
+    );
+    assert!(t1.marks.keys().all(|k| !k.starts_with("exhaustion:")));
+    let (t2, _) = tick(t1, &[], &p, &no_lanes());
+    assert!(t2.at_war(&a(), &b()));
+}
+
+#[test]
+fn a_factions_last_system_musters_a_stronger_militia() {
+    use stellar_engine::resolve::combat::militia_strength;
+    let mut p = quiet();
+    p.combat.last_stand_militia_mod = 3.0;
+    let two = siege(1);
+    assert_eq!(militia_strength(&two, &two.systems[&sys("far")], &p), 100);
+    let mut one = siege(1);
+    one.systems.remove(&sys("rear"));
+    assert_eq!(militia_strength(&one, &one.systems[&sys("far")], &p), 300);
+    // A neutral system has no last stand.
+    let mut free = one.clone();
+    free.systems.get_mut(&sys("far")).unwrap().owner = None;
+    assert_eq!(militia_strength(&free, &free.systems[&sys("far")], &p), 100);
+
+    // A force that takes the colony while its owner has another system
+    // bounces off the same colony when it is the last one.
+    let defence = stellar_engine::resolve::combat::militia_defense(100, &p);
+    let strong = (defence * 1.6 / 3.0).ceil() as i32;
+    let order = [by(a(), assault("force", "far"))];
+    let (fell, _) = tick(siege(strong), &order, &p, &no_lanes());
+    assert_eq!(fell.systems[&sys("far")].owner, Some(a()));
+    let mut cornered = siege(strong);
+    cornered.systems.remove(&sys("rear"));
+    let (held, events) = tick(cornered, &order, &p, &no_lanes());
+    assert_eq!(held.systems[&sys("far")].owner, Some(b()));
+    assert!(kinds(&events).contains(&"BattleResolved"));
+}
+
+#[test]
+fn the_balance_residue_keys_are_validated_and_default_to_off() {
+    let load = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut json: serde_json::Value =
+            serde_json::from_str(stellar_engine::config::SMALL_DEFAULT_JSON).unwrap();
+        edit(&mut json);
+        serde_json::from_value::<BalanceProfile>(json)
+            .ok()
+            .and_then(|p| BalanceProfile::from_json(&serde_json::to_string(&p).unwrap()).ok())
+    };
+    assert!(load(&|_| {}).is_some());
+    assert!(load(&|j| j["victory"]["domination"]["seatDiscount"] = (1.0).into()).is_none());
+    assert!(load(&|j| j["victory"]["domination"]["minSystemPct"] = (0.99).into()).is_none());
+    assert!(load(&|j| j["combat"]["lastStandMilitiaMod"] = (0.5).into()).is_none());
+    assert!(load(&|j| j["war"]["exhaustionPeaceThreshold"] = (-1).into()).is_none());
+    let bare = load(&|j| {
+        let domination = j["victory"]["domination"].as_object_mut().unwrap();
+        domination.remove("seatDiscount");
+        domination.remove("minSystemPct");
+        j["combat"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lastStandMilitiaMod");
+        j["war"]
+            .as_object_mut()
+            .unwrap()
+            .remove("exhaustionPeaceThreshold");
+    })
+    .unwrap();
+    assert_eq!(bare.victory.domination.seat_discount, 0.0);
+    assert_eq!(
+        bare.victory.domination.share_for(8),
+        bare.victory.domination.system_pct
+    );
+    assert_eq!(bare.combat.last_stand_militia_mod, 1.0);
+    assert_eq!(bare.war.exhaustion_peace_threshold, 0);
+}

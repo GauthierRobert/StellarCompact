@@ -1012,13 +1012,13 @@ fn the_view_names_both_ways_to_win_and_the_rule_of_each_hold() {
     let rules = view.rules.as_ref().unwrap();
     assert_eq!(rules.victory_condition, "DOMINATION");
     assert_eq!(rules.victory_hold_ticks, 65);
-    assert_eq!(rules.victory_thresholds["systemPct"], 0.55);
+    assert_eq!(rules.victory_thresholds["systemPct"], 0.63);
     let alternate = rules.victory_alternate.as_ref().expect("an alternate");
     assert_eq!(alternate.condition, "ECONOMIC");
     assert_eq!(alternate.hold_ticks, 0);
-    assert_eq!(alternate.thresholds["influenceTarget"], 1500.0);
+    assert_eq!(alternate.thresholds["influenceTarget"], 1000.0);
     assert_eq!(alternate.thresholds["orTopForTicks"], 100.0);
-    assert_eq!(alternate.thresholds["orTopMinShare"], 0.3);
+    assert_eq!(alternate.thresholds["orTopMinShare"], 0.36);
     // Each hold is judged by its own rule, not the primary condition's.
     let hold = |kind: &str| view.victory_holds.iter().find(|h| h.kind == kind).unwrap();
     assert_eq!(

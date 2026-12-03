@@ -25,7 +25,7 @@ export const RAIL_ROWS = 5;
       <section class="sc-panel" aria-labelledby="or-emp">
         <h2 class="sc-head" id="or-emp">
           <span class="sc-swatch" [style.background]="tint()"></span>
-          <span class="sc-truncate" [title]="v.self.name">{{ v.self.name }}</span>
+          <span class="sc-truncate" [title]="selfName()">{{ selfName() }}</span>
           <span class="sc-head-rule"></span>
           <a class="more" routerLink="/empire">Empire →</a>
         </h2>
@@ -253,6 +253,17 @@ export class OwnerRailComponent {
       };
     }),
   );
+
+  /**
+   * The owner's Sovereign under its display name (the public roster's `name`);
+   * the WorldView's own `self.name` is the engine's fixed name — the server never
+   * puts a display name into an agent's view.
+   */
+  protected readonly selfName = computed(() => {
+    this.factions.factions();
+    const self = this.view()?.self;
+    return self ? (this.factions.getById(self.id)?.name ?? self.name) : '';
+  });
 
   protected readonly fleets = computed(() =>
     (this.view()?.ownFleets ?? []).slice(0, RAIL_ROWS).map((f) => ({

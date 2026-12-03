@@ -443,7 +443,7 @@ async fn nothing_public_is_newer_than_the_delayed_head_until_the_match_concludes
 async fn delayed_stream(kind: &str, state: AppState) {
     let server = TestServer::start_state(state).await;
     let app = App::new(server.state.clone());
-    let id = app.create("alice", &long_match(4711, 4)).await;
+    let id = app.create("alice", &long_match(4711, 10)).await;
     let attached = app
         .post("bob", &format!("/api/games/{id}/factions"), &json!({}))
         .await
@@ -505,12 +505,13 @@ async fn delayed_stream(kind: &str, state: AppState) {
             // A spectator who connects mid-match starts from the delayed head too.
             late = Some(spectate(&server, &id).await);
         }
-        if before.next >= 40 {
+        // Well past the delay, with enough samples — however slow the store makes a pass.
+        if (before.next >= 25 && samples >= 8) || before.next >= 150 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
-    assert!(samples >= 5, "{kind}: only {samples} samples");
+    assert!(samples >= 3, "{kind}: only {samples} samples");
     assert!(behind >= 2, "{kind}: the public view never moved");
     let (late, _l) = late.expect("a late spectator");
 

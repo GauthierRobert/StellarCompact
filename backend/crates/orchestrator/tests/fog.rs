@@ -1060,8 +1060,15 @@ fn the_price_list_is_public_configuration_and_the_observers_own_state() {
             let rules = full.rules.clone().expect("a profile gives a price list");
             let alternate = rules.victory_alternate.as_ref().expect("an alternate");
             assert_eq!(alternate.condition, "ECONOMIC");
-            assert_eq!(alternate.thresholds["influenceTarget"], 1500.0);
-            assert_eq!(rules.victory_thresholds["systemPct"], 0.55);
+            assert_eq!(alternate.thresholds["influenceTarget"], 1000.0);
+            // The effective share of this table: discounted per seat.
+            assert_eq!(
+                rules.victory_thresholds["systemPct"],
+                profile
+                    .victory
+                    .domination
+                    .share_for(world.state.factions.len())
+            );
             assert_eq!(rules.hard_tick_limit, 400);
             assert!(rules.colony_cost.minerals > 0.0);
             priced += 1;

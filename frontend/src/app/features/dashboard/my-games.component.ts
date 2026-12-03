@@ -65,7 +65,7 @@ import { shortId as shortIdFmt } from '../../util/format';
                   <span class="card-name" [title]="'Match ' + g.gameId">Match {{ short(g.gameId) }}</span>
                 </div>
                 <span class="sc-row-sub">
-                  Seat {{ g.seatId }} · tick {{ g.tick }} · {{ g.factionCount }} Sovereigns · {{ g.balanceProfile }}
+                  {{ g.name || 'Seat ' + g.seatId }} · tick {{ g.tick }} · {{ g.factionCount }} Sovereigns · {{ g.balanceProfile }}
                 </span>
               </div>
               <div class="sc-row-wrap">

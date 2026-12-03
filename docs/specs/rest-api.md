@@ -515,7 +515,8 @@ A seat owner may name their Sovereign. The name is **presentation metadata**: it
 the seat's configuration (`data-model.md`), never enters the engine state, the action log or any
 state hash, and engine ids stay `faction-N`. Every faction listing carries the resolved `name` —
 the display name, else the default `Sovereign-N` (N = 1-based seat number): `GET …/factions`
-rows, `SpectatorView.factions[].name`, `FactionConfigView.name`, the attach response. Events,
+rows, `SpectatorView.factions[].name`, `FactionConfigView.name`, the attach response and the rows
+of `GET /api/me/games`. Events,
 leaderboards, overlay records and replay frames keep naming factions by id; clients resolve the id
 through the `name` of the faction listing (event copy, overlay legends, standings, replay).
 

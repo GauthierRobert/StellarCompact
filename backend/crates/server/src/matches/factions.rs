@@ -173,6 +173,8 @@ pub struct MyGameDto {
     pub faction_id: String,
     /// The seat within the game.
     pub seat_id: String,
+    /// The name the seat is shown under (its display name, else `Sovereign-N`).
+    pub name: String,
     /// Lifecycle status.
     pub status: &'static str,
     /// The current tick.
@@ -574,10 +576,20 @@ impl MatchService {
                 continue;
             };
             let game_id = game.id.to_string();
+            let name = seat.display_name.unwrap_or_else(|| {
+                // Seat ids are `faction-N`; the default name carries the same number.
+                let number = seat
+                    .seat_id
+                    .strip_prefix("faction-")
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0);
+                names::default_name(number)
+            });
             games.push(MyGameDto {
                 faction_id: handle(&game_id, &seat.seat_id),
                 game_id,
                 seat_id: seat.seat_id,
+                name,
                 status: game.status.name(),
                 tick: delayed_public_tick(game, delay),
                 game_seed: game.seed,

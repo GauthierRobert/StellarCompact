@@ -277,7 +277,7 @@ impl FactionConfigRepository {
             limit.min(MAX_SEATS_PAGE)
         };
         let rows = sqlx::query(
-            "SELECT game_id, seat_id FROM faction_config WHERE owner_principal = $1 \
+            "SELECT game_id, seat_id, display_name FROM faction_config WHERE owner_principal = $1 \
              ORDER BY game_id, seat_id LIMIT $2",
         )
         .bind(principal)
@@ -289,6 +289,7 @@ impl FactionConfigRepository {
                 Ok(SeatRef {
                     game_id: row.try_get("game_id")?,
                     seat_id: row.try_get("seat_id")?,
+                    display_name: row.try_get("display_name")?,
                 })
             })
             .collect()

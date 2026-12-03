@@ -431,6 +431,8 @@ pub struct SeatRef {
     pub game_id: Uuid,
     /// Seat.
     pub seat_id: String,
+    /// The owner's display name of the seat (`None` = its default name).
+    pub display_name: Option<String>,
 }
 
 /// Serialises any value to a JSON tree, preserving floats exactly.

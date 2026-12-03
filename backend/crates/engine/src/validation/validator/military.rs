@@ -8,9 +8,7 @@
 
 use crate::action::{Action, AttackTarget, BlockadeTarget, EspionageOperation};
 use crate::resolve::combat::kinetic_action_in_range;
-use crate::state::{
-    FactionId, Fleet, FleetId, GameState, RouteId, Treaty, TreatyStatus,
-};
+use crate::state::{FactionId, Fleet, FleetId, GameState, RouteId, Treaty, TreatyStatus};
 
 use super::{Ctx, counterparty, describe, reject};
 use crate::validation::{RejectionReason, ValidationResult};

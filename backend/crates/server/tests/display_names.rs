@@ -410,6 +410,23 @@ async fn naming_contract(kind: &str, store: &Arc<dyn MatchStore>, settings: &Set
         .await
         .ok(StatusCode::OK);
     assert_eq!(state_names(&state), names, "{kind}: /state names the same");
+    // The owner's own list of seats names them too.
+    for (user, seat, name) in [
+        ("bob", &bob_seat, "The Vega Concord"),
+        ("alice", &bob_seat, ""),
+    ] {
+        let mine = app.get_as(user, "/api/me/games").await.ok(StatusCode::OK);
+        let row = mine["games"]
+            .as_array()
+            .expect("games")
+            .iter()
+            .find(|g| g["gameId"] == json!(id) && g["seatId"] == json!(seat));
+        match (name, row) {
+            ("", None) => {}
+            (name, Some(row)) if !name.is_empty() => assert_eq!(row["name"], name, "{kind}"),
+            other => panic!("{kind}: {other:?}"),
+        }
+    }
     // Engine ids are untouched.
     assert_eq!(
         app.summary(&id).await["factions"],

@@ -738,6 +738,7 @@ impl MatchStore for MemoryStore {
             .map(|s| SeatRef {
                 game_id: s.game_id,
                 seat_id: s.seat_id.clone(),
+                display_name: s.display_name.clone(),
             })
             .collect();
         seats.sort_by(|a, b| (a.game_id, &a.seat_id).cmp(&(b.game_id, &b.seat_id)));

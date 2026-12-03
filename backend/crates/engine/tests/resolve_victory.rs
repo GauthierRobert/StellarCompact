@@ -1047,3 +1047,141 @@ fn same_snapshot_yields_identical_event_stream() {
         ]
     );
 }
+
+// ===== Seat-discounted Domination =====
+
+/// Domination at 60 %, 10 points less per faction beyond two, floor 30 %.
+fn discounted() -> BalanceProfile {
+    let mut p = profile(&knobs(
+        VictoryKind::Domination,
+        true,
+        false,
+        0.6,
+        1000.0,
+        0.9,
+        1000,
+        3,
+    ));
+    p.victory.domination.seat_discount = 0.1;
+    p.victory.domination.min_system_pct = 0.3;
+    p
+}
+
+fn ten_systems(owners: &[(FactionId, usize)]) -> Vec<ActiveSystem> {
+    let mut systems = Vec::new();
+    for (owner, count) in owners {
+        for _ in 0..*count {
+            systems.push(owned(&format!("s{}", systems.len()), owner.clone()));
+        }
+    }
+    while systems.len() < 10 {
+        systems.push(neutral(&format!("s{}", systems.len())));
+    }
+    systems
+}
+
+fn delta() -> FactionId {
+    FactionId::new("delta")
+}
+
+#[test]
+fn the_domination_share_falls_with_the_table_size_down_to_its_floor() {
+    let d = discounted().victory.domination;
+    let shares: Vec<f64> = (1..=8).map(|n| d.share_for(n)).collect();
+    assert_eq!(shares[0], 0.6, "never above systemPct");
+    assert_eq!(shares[1], 0.6);
+    assert!((shares[2] - 0.5).abs() < 1e-12);
+    assert!((shares[3] - 0.4).abs() < 1e-12);
+    assert_eq!(shares[5], 0.3, "the floor");
+    assert_eq!(shares[7], 0.3);
+    // Off by default: the share is `systemPct` at every table size.
+    let mut flat = d;
+    flat.seat_discount = 0.0;
+    flat.min_system_pct = 0.0;
+    assert!((1..=8).all(|n| flat.share_for(n) == 0.6));
+}
+
+#[test]
+fn a_lone_faction_dominates_a_crowded_table_with_the_discounted_share() {
+    let p = discounted();
+    let four = |alpha_systems: usize| {
+        state(
+            5,
+            vec![
+                faction(alpha(), 0.0),
+                faction(beta(), 0.0),
+                faction(gamma(), 0.0),
+                faction(delta(), 0.0),
+            ],
+            ten_systems(&[(alpha(), alpha_systems), (beta(), 2), (gamma(), 1)]),
+            vec![],
+        )
+    };
+    // Four factions: 40 % of ten systems.
+    assert_eq!(winners(&evaluate(&four(4), &p)), vec![alpha()]);
+    assert_eq!(victories(&evaluate(&four(3), &p)), 0);
+    // The table size is the one the match began with: the same four systems
+    // do not win a duel, which needs the full 60 %.
+    let duel = state(
+        5,
+        vec![faction(alpha(), 0.0), faction(beta(), 0.0)],
+        ten_systems(&[(alpha(), 4), (beta(), 2)]),
+        vec![],
+    );
+    assert_eq!(victories(&evaluate(&duel, &p)), 0);
+}
+
+#[test]
+fn nobody_dominates_while_the_two_largest_blocs_are_level() {
+    let p = discounted();
+    let table = |beta_systems: usize| {
+        state(
+            5,
+            vec![
+                faction(alpha(), 0.0),
+                faction(beta(), 0.0),
+                faction(gamma(), 0.0),
+                faction(delta(), 0.0),
+            ],
+            ten_systems(&[(alpha(), 4), (beta(), beta_systems)]),
+            vec![],
+        )
+    };
+    assert_eq!(
+        victories(&evaluate(&table(4), &p)),
+        0,
+        "both hold the discounted share: neither dominates"
+    );
+    assert_eq!(winners(&evaluate(&table(3), &p)), vec![alpha()]);
+    assert_eq!(winners(&evaluate(&table(5), &p)), vec![beta()]);
+}
+
+#[test]
+fn an_alliance_bloc_needs_the_full_share_whatever_the_table_size() {
+    let p = discounted();
+    let table = |alpha_systems: usize, beta_systems: usize| {
+        state(
+            5,
+            vec![
+                faction(alpha(), 0.0),
+                faction(beta(), 0.0),
+                faction(gamma(), 0.0),
+                faction(delta(), 0.0),
+            ],
+            ten_systems(&[
+                (alpha(), alpha_systems),
+                (beta(), beta_systems),
+                (gamma(), 1),
+            ]),
+            vec![alliance(alpha(), beta())],
+        )
+    };
+    assert_eq!(
+        victories(&evaluate(&table(3, 2), &p)),
+        0,
+        "50 % together: over the discounted 40 %, under the full 60 %"
+    );
+    let mut won = winners(&evaluate(&table(3, 3), &p));
+    won.sort();
+    assert_eq!(won, vec![alpha(), beta()]);
+}

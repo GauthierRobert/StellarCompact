@@ -563,6 +563,50 @@ async fn the_same_seed_and_seats_resolve_identically() {
     assert_ne!(a, other, "another seed is another match");
 }
 
+/// A match created with nothing but a seat count — the default profile, its default size,
+/// the small galaxy, a scripted bot in every seat — is decided by a victory condition, not
+/// by the clock. This is the match the balance simulation measures
+/// (`stellar-orchestrator/tests/balance_sim.rs`, game-design 08 §10), here through the real
+/// service: bootstrap, the four-phase tick with negotiation rounds, the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn default_bot_matches_are_decided_before_the_hard_limit() {
+    let profile = stellar_engine::config::BalanceProfile::small_default();
+    let hard_limit = i64::from(profile.victory.hard_tick_limit);
+    // The duel is the default (and cheapest) match: it must not be a 400-tick stall.
+    for (seats, seed) in [(2, 7), (4, 7)] {
+        let app = App::memory();
+        let body = json!({ "seed": seed, "factionCount": seats, "tickIntervalMs": 1 });
+        let created = app
+            .post("alice", "/api/games", &body)
+            .await
+            .ok(StatusCode::CREATED);
+        assert_eq!(created["balanceProfile"], "small-default");
+        assert_eq!(created["size"], "SMALL");
+        assert_eq!(created["galaxyShape"], "small");
+        let id = created["gameId"].as_str().expect("id").to_owned();
+        start(&app, "alice", &id).await;
+        let summary = concluded(&app, &id).await;
+
+        let ticks = summary["tick"].as_i64().expect("tick");
+        assert!(
+            (100..hard_limit).contains(&ticks),
+            "{seats} seats: concluded at tick {ticks} (hard limit {hard_limit})"
+        );
+        let events = app.all_events(&id, 500).await;
+        let kinds = |kind: &str| events.iter().filter(|e| e["type"] == kind).count();
+        assert!(kinds("VictoryAchieved") >= 1, "{seats} seats: a winner");
+        assert!(
+            kinds("VictoryImminent") >= 1,
+            "{seats} seats: a victory hold started and was announced"
+        );
+        assert!(
+            kinds("ColonyFounded") >= seats,
+            "{seats} seats: they expand"
+        );
+        println!("{seats} seats, seed {seed}: concluded at tick {ticks}");
+    }
+}
+
 /// Stops a server the way a deploy does: cancel, then let the loops commit and exit.
 async fn stop(app: &App) {
     app.state.shutdown.cancel();

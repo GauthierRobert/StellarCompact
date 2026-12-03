@@ -64,7 +64,7 @@ fn validation_fixtures_match_the_reference() {
     );
     assert_eq!(
         sha256_hex(&validation::profile()),
-        "9b8bda49ce7107ea7d8fbfd86f862c28608caaf194b79e202c26a880c833a055"
+        "5258eba3d110eb8a9d4b54b86b6814295dd0a5868898f9f1b89602134c2386b0"
     );
 }
 
@@ -76,15 +76,15 @@ fn resolve_fixtures_match_the_reference() {
     );
     assert_eq!(
         sha256_hex(&resolve::profile()),
-        "a5216f18a07688322914e538943cfe57103376da9132ba7361d5b981f229d2bc"
+        "07026370a1339921c8de6a8c57cabc20b45d63e970fce4ddcdd40a2af6e359f2"
     );
     assert_eq!(
         sha256_hex(&resolve::combat_profile()),
-        "3decbb22d6d47983274021d29f6f01a17f7c2861435146bebd9ad87dd0b384f0"
+        "2b15d988fa0a1bd883d824753341117b12c62b9a02f20271e57c4106d419b9f2"
     );
     assert_eq!(
         sha256_hex(&resolve::diplomacy_profile()),
-        "aeab6db84289b31eb64af060b304a3b82bf2c8d4d018c645c8439b1b8767c343"
+        "83619fc830d634b12cfbe7b4aba117c8df1d544ccf9d289422abfb16d1d225cb"
     );
 }
 

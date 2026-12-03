@@ -519,3 +519,140 @@ impl Default for Colonisation {
         }
     }
 }
+
+/// `bootstrap` — how a match is laid out before tick 0: how much neutral
+/// space each match size deals, what every faction starts with in orbit, and
+/// the bounds of the region the map is cut from.
+///
+/// Read by the match bootstrap only (never by resolution). An absent group
+/// takes the historical layout: 1 / 2 / 3 neutral systems per faction and
+/// one scout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MatchBootstrap {
+    /// Neutral systems dealt per faction, by match size (`small`, `medium`,
+    /// `large`; each `>= 0`, non-decreasing in that order).
+    #[serde(default = "MatchBootstrap::default_neutrals")]
+    pub neutrals_per_faction: BTreeMap<String, i32>,
+    /// The fleets every faction starts with at its home, in order: each is
+    /// ship spec → count (`>= 1`). At least one fleet.
+    #[serde(default = "MatchBootstrap::default_fleets")]
+    pub starter_fleets: Vec<BTreeMap<String, i32>>,
+    /// Stars the region must hold per faction before neutrals are dealt
+    /// (`>= 1`): the home and room for the fairness guard to choose.
+    #[serde(default = "MatchBootstrap::default_region_stars")]
+    pub region_stars_per_faction: i32,
+    /// Further stars the region must hold whatever the faction count (`>= 0`).
+    #[serde(default = "MatchBootstrap::default_region_spare")]
+    pub region_spare_stars: i32,
+    /// Travel time of a bridge between two parts of the region that the lane
+    /// graph does not connect at all (`>= 1`).
+    #[serde(default = "MatchBootstrap::default_bridge_ticks")]
+    pub unreachable_bridge_ticks: i32,
+}
+
+canonical_record!(MatchBootstrap as "MatchBootstrap" {
+    neutrals_per_faction => "neutralsPerFaction",
+    starter_fleets => "starterFleets",
+    region_stars_per_faction => "regionStarsPerFaction",
+    region_spare_stars => "regionSpareStars",
+    unreachable_bridge_ticks => "unreachableBridgeTicks",
+});
+
+impl MatchBootstrap {
+    /// The match-size keys of [`neutrals_per_faction`](Self::neutrals_per_faction),
+    /// smallest first.
+    pub const SIZE_KEYS: [&'static str; 3] = ["small", "medium", "large"];
+    /// Most neutral systems a size may deal per faction: keeps the active
+    /// region in the dozens of systems whatever a profile asks for.
+    pub const MAX_NEUTRALS_PER_FACTION: i32 = 12;
+
+    fn default_neutrals() -> BTreeMap<String, i32> {
+        Self::SIZE_KEYS
+            .iter()
+            .zip([1, 2, 3])
+            .map(|(key, n)| ((*key).to_owned(), n))
+            .collect()
+    }
+
+    fn default_fleets() -> Vec<BTreeMap<String, i32>> {
+        vec![BTreeMap::from([("scout".to_owned(), 1)])]
+    }
+
+    const fn default_region_stars() -> i32 {
+        2
+    }
+
+    const fn default_region_spare() -> i32 {
+        4
+    }
+
+    const fn default_bridge_ticks() -> i32 {
+        32
+    }
+
+    /// Neutral systems dealt per faction for the size key `size`
+    /// (one of [`SIZE_KEYS`](Self::SIZE_KEYS)); 0 for an unknown key.
+    #[must_use]
+    pub fn neutrals_for(&self, size: &str) -> usize {
+        self.neutrals_per_faction
+            .get(size)
+            .and_then(|n| usize::try_from(*n).ok())
+            .unwrap_or(0)
+    }
+
+    pub(super) fn problem(&self) -> Option<String> {
+        let mut previous = 0;
+        for key in Self::SIZE_KEYS {
+            let Some(n) = self.neutrals_per_faction.get(key).copied() else {
+                return Some(format!("bootstrap.neutralsPerFaction is missing '{key}'"));
+            };
+            if !(previous..=Self::MAX_NEUTRALS_PER_FACTION).contains(&n) {
+                return Some(format!(
+                    "bootstrap.neutralsPerFaction must be non-decreasing from small to large, \
+                     within 0..={}",
+                    Self::MAX_NEUTRALS_PER_FACTION
+                ));
+            }
+            previous = n;
+        }
+        if self.neutrals_per_faction.len() != Self::SIZE_KEYS.len() {
+            return Some(
+                "bootstrap.neutralsPerFaction has an unknown key (expected small, medium, large)"
+                    .to_owned(),
+            );
+        }
+        if self.starter_fleets.is_empty() {
+            return Some("bootstrap.starterFleets must name at least one fleet".to_owned());
+        }
+        for fleet in &self.starter_fleets {
+            if fleet.is_empty() || fleet.values().any(|count| *count < 1) {
+                return Some(
+                    "bootstrap.starterFleets: every fleet needs at least one ship, counts >= 1"
+                        .to_owned(),
+                );
+            }
+        }
+        if self.region_stars_per_faction < 1 || self.region_spare_stars < 0 {
+            return Some(
+                "bootstrap.regionStarsPerFaction must be >= 1 and regionSpareStars >= 0".to_owned(),
+            );
+        }
+        if self.unreachable_bridge_ticks < 1 {
+            return Some("bootstrap.unreachableBridgeTicks must be >= 1".to_owned());
+        }
+        None
+    }
+}
+
+impl Default for MatchBootstrap {
+    fn default() -> Self {
+        Self {
+            neutrals_per_faction: Self::default_neutrals(),
+            starter_fleets: Self::default_fleets(),
+            region_stars_per_faction: Self::default_region_stars(),
+            region_spare_stars: Self::default_region_spare(),
+            unreachable_bridge_ticks: Self::default_bridge_ticks(),
+        }
+    }
+}

@@ -1055,7 +1055,7 @@ fn the_price_list_is_public_configuration_and_the_observers_own_state() {
             }
             for hold in &full.victory_holds {
                 assert_eq!(hold.condition.as_deref(), Some("DOMINATION"));
-                assert_eq!(hold.required_ticks, Some(50));
+                assert_eq!(hold.required_ticks, Some(65));
             }
             let rules = full.rules.clone().expect("a profile gives a price list");
             let alternate = rules.victory_alternate.as_ref().expect("an alternate");

@@ -1139,12 +1139,12 @@ mod tests {
         assert_eq!(alternate.hold_ticks, 0);
         assert_eq!(alternate.thresholds["influenceTarget"], 1500.0);
         assert_eq!(alternate.thresholds["orTopForTicks"], 100.0);
-        assert_eq!(alternate.thresholds["orTopMinShare"], 0.5);
+        assert_eq!(alternate.thresholds["orTopMinShare"], 0.3);
         // The primary keeps its own block.
-        assert_eq!((dto.condition, dto.hold_ticks), ("DOMINATION", 50));
+        assert_eq!((dto.condition, dto.hold_ticks), ("DOMINATION", 65));
         assert_eq!(dto.thresholds["systemPct"], 0.55);
         // Each hold is measured against its own rule: 79 resolved ticks are a finished
-        // domination hold (50) but only 79 of the Influence lead's 100.
+        // domination hold (65) but only 79 of the Influence lead's 100.
         let hold = |kind: &str| dto.holds.iter().find(|h| h.kind == kind).expect("hold");
         let primary = hold(VictoryHold::CONDITION);
         assert_eq!(
@@ -1153,7 +1153,7 @@ mod tests {
                 primary.held_ticks,
                 primary.required_ticks
             ),
-            ("DOMINATION", 50, 50)
+            ("DOMINATION", 65, 65)
         );
         let lead = hold(VictoryHold::INFLUENCE_TOP);
         assert_eq!(
@@ -1188,9 +1188,9 @@ mod tests {
                 alternate.held_ticks,
                 alternate.required_ticks
             ),
-            ("DOMINATION", 9, 50)
+            ("DOMINATION", 9, 65)
         );
-        assert_eq!(dto.alternate.expect("alternate").hold_ticks, 50);
+        assert_eq!(dto.alternate.expect("alternate").hold_ticks, 65);
 
         // No alternate: the block is absent and a stale ALTERNATE record is not listed.
         let mut single = profile;

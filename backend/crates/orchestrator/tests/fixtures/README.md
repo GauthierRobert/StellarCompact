@@ -63,14 +63,19 @@ first batch differs.
 | `galaxy2_scripted` | 160 ticks, tick limit | 160 ticks, tick limit | first divergence tick 0 (batch, state hash) |
 | `galaxy2_scripted_vs_aggressive` | 160, tick limit | **14 ticks, victory** | tick 0; the aggressor researches its doctrine, builds corvettes in its yard and takes the (barely populated) rival home: last faction standing |
 | `galaxy3_scripted` | 200, tick limit | 200, tick limit | tick 0 (batch, state hash) |
-| `frontier3_scripted` | 180, tick limit | **118 ticks, victory** | tick 0; three peaceful seats: nobody dominates, the match is decided by the profile's alternate condition (`victory.alternate`, Influence) |
-| `frontier4_mixed` | 180, tick limit | 180, tick limit | tick 0 (batch, events, state hash) |
-| `frontier3_mixed` | 150, tick limit | **92 ticks, victory** | tick 0; the bots expand and fight, so the domination share is reached and then held for `victory.domination.holdTicks` |
+| `frontier3_scripted` | 180, tick limit | **114 ticks, victory** | tick 0; three peaceful seats: nobody dominates, the match is decided by the profile's alternate condition (`victory.alternate`, Influence) |
+| `frontier4_mixed` | 180, tick limit | **174 ticks, victory** | tick 0; a victory condition is met six ticks before the budget |
+| `frontier3_mixed` | 150, tick limit | **107 ticks, victory** | tick 0; the bots expand and fight, so the domination share is reached and then held for `victory.domination.holdTicks` |
 | `duel_aggressive` | 2, victory | **19 ticks, victory** | tick 0; the victim's population now defends its home (`combat.militiaDefensePerPop`): the 12 corvettes wait for reinforcements from the yard before they assault |
 
 The recorded scenarios start every faction with 5,000 of each resource (the JVM test fixture), far
-above the profile's `progression.starterStockpile`; matches from the real starting position are
-measured by `tests/balance_sim.rs` (game-design 08, "Measured balance").
+above the profile's `progression.starterStockpile`, on maps built by the JVM test builders
+(`tests/common/scenarios.rs`), not by the server. Matches as the server creates them — the real
+bootstrap (`stellar_orchestrator::bootstrap`), the real starting position — are measured by
+`tests/balance_sim.rs` (game-design 08, "Measured balance"). Every recording names the
+shipped `small-default` profile, so a balance pass that changes its numbers can move the sidecars
+(the last one moved the three `frontier*` ones: `victory.domination.holdTicks` 50 → 65,
+`victory.economic.orTopMinShare` 0.5 → 0.3, and the bots saving for a colony they are parked at).
 
 The bots now read the price list the runner and the tick orchestrator put in their view
 (`WorldViewBuilder::build_with_profile`) and play the full rule set: paid colonies, hulls built over

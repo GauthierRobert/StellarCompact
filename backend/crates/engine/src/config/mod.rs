@@ -32,7 +32,7 @@ use crate::macros::{java_enum, null_as_default};
 
 pub use crate::state::ResourceBundle;
 pub use loader::{BalanceError, LARGE_PERSISTENT_JSON, SMALL_DEFAULT_JSON};
-pub use mechanics::{Colonisation, Routes, Shipyard, Trade, War};
+pub use mechanics::{Colonisation, MatchBootstrap, Routes, Shipyard, Trade, War};
 
 /// Clamps into `[0, 1]`; NaN is passed through (and rejected by validation).
 fn clamp_unit(v: f64) -> f64 {
@@ -95,6 +95,8 @@ pub struct BalanceProfile {
     pub colonisation: Colonisation,
     /// White peace: how a war nobody fights ends.
     pub war: War,
+    /// Match layout before tick 0: neutral space per size, starter fleets.
+    pub bootstrap: MatchBootstrap,
 }
 
 canonical_record!(BalanceProfile as "BalanceProfile" {
@@ -122,6 +124,7 @@ canonical_record!(BalanceProfile as "BalanceProfile" {
     routes => "routes",
     colonisation => "colonisation",
     war => "war",
+    bootstrap => "bootstrap",
 });
 
 /// Base yields, upkeep and deficit handling.

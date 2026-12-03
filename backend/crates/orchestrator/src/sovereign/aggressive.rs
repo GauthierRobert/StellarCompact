@@ -341,6 +341,9 @@ impl AggressiveScriptedSovereign {
         if let Some((colonise, _)) = choose_colonise(view, None) {
             if budget.spend(rules.colony_cost) {
                 actions.push(colonise);
+            } else {
+                // Parked at a world it cannot pay for yet: save for it.
+                budget.reserve(rules.colony_cost);
             }
         } else if let Some((expedition, _)) = set_out_with(view, None, Self::SUPPLY_FLOOR, at_war) {
             // At peace it grows with whatever is idle; at war its warfleets
@@ -502,7 +505,12 @@ impl AggressiveScriptedSovereign {
             }
         }
         // Commerce raiding: blockade a working route, raid a blockaded one.
+        // Not under a pact signed with the enemy while the war still runs: the
+        // validator holds the bot to it (`TREATY_FORBIDS`).
         for sighted in &view.sighted_routes {
+            if self.has_binding_peace(view, &sighted.owner) {
+                continue;
+            }
             match sighted.status {
                 RouteStatus::Active => actions.push(Action::Blockade {
                     fleet: sighted.via_fleet.clone(),

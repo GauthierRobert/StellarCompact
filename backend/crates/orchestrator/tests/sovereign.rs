@@ -1011,14 +1011,14 @@ fn the_view_names_both_ways_to_win_and_the_rule_of_each_hold() {
     let view = priced_view(&state, &alpha());
     let rules = view.rules.as_ref().unwrap();
     assert_eq!(rules.victory_condition, "DOMINATION");
-    assert_eq!(rules.victory_hold_ticks, 50);
+    assert_eq!(rules.victory_hold_ticks, 65);
     assert_eq!(rules.victory_thresholds["systemPct"], 0.55);
     let alternate = rules.victory_alternate.as_ref().expect("an alternate");
     assert_eq!(alternate.condition, "ECONOMIC");
     assert_eq!(alternate.hold_ticks, 0);
     assert_eq!(alternate.thresholds["influenceTarget"], 1500.0);
     assert_eq!(alternate.thresholds["orTopForTicks"], 100.0);
-    assert_eq!(alternate.thresholds["orTopMinShare"], 0.5);
+    assert_eq!(alternate.thresholds["orTopMinShare"], 0.3);
     // Each hold is judged by its own rule, not the primary condition's.
     let hold = |kind: &str| view.victory_holds.iter().find(|h| h.kind == kind).unwrap();
     assert_eq!(
@@ -1230,5 +1230,95 @@ fn the_peaceful_bot_contests_an_influence_lead_and_embargoes_the_leader() {
             &LaneNetwork::empty(),
         );
         assert!(verdict.is_valid(), "{action:?}: {verdict:?}");
+    }
+}
+
+// ------------------------------------------- found on the server's real maps
+
+/// The builder parked at a world it cannot pay for yet saves for the colony
+/// instead of spending the same Minerals on a Mine every time it has 50 of
+/// them: on the server's map (a scout, the profile's starter stockpile and a
+/// 60-Mineral colony) that kept some factions on one system for a whole match.
+#[test]
+fn a_bot_parked_at_a_world_it_cannot_pay_for_yet_saves_for_the_colony() {
+    let shipped = BalanceProfile::small_default();
+    let cost = shipped.colonisation.cost;
+    let view_of = |minerals: f64| {
+        let mut state = idle_fleet_parked_at_colonisable_neutral();
+        let faction = state.factions.get_mut(&alpha()).unwrap();
+        faction.stockpiles = ResourceBundle::new(200.0, minerals, 200.0, 0.0, 0.0);
+        WorldViewBuilder::build_with_profile(
+            &state,
+            &fully_connected(&state),
+            &alpha(),
+            &[],
+            &shipped,
+        )
+        .unwrap()
+    };
+    let colonises = |response: &AgentResponse| {
+        response
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Colonize { .. }))
+    };
+
+    // Enough for a Mine (the build floor is 50), not for the colony.
+    let short = cost.minerals - 5.0;
+    assert!(short >= ScriptedSovereign::DEFAULT_MIN_MINERALS_TO_BUILD);
+    for mut bot in [
+        Box::new(builder_bot()) as Box<dyn Sovereign>,
+        Box::new(AggressiveScriptedSovereign::new(alpha())),
+    ] {
+        let waiting = bot.decide(&view_of(short));
+        assert!(!colonises(&waiting), "{:?}", waiting.actions);
+        assert!(
+            builds(&waiting).is_empty(),
+            "the colony's Minerals are not spent on {:?}",
+            waiting.actions
+        );
+        // Covered: the colony is founded.
+        let paid = bot.decide(&view_of(cost.minerals));
+        assert!(colonises(&paid), "{:?}", paid.actions);
+    }
+}
+
+/// A pact signed with an enemy while the war still runs binds the raider:
+/// the aggressor leaves that enemy's routes alone (the validator would refuse
+/// the strike with `TREATY_FORBIDS`, tick after tick).
+#[test]
+fn a_route_of_an_enemy_under_a_pact_is_neither_blockaded_nor_raided() {
+    for status in [RouteStatus::Active, RouteStatus::Blockaded] {
+        let state = war_scenario()
+            .with_war(alpha(), enemy(), 0)
+            .unwrap()
+            .with_route(Route {
+                id: RouteId::new("route-enemy"),
+                owner: enemy(),
+                system_a: enemy_sys(),
+                system_b: enemy_sys(),
+                kind: RouteKind::Commercial,
+                resources: vec![PhysicalResource::Food],
+                volume: 4.0,
+                status,
+            });
+        let strikes = |state: &GameState| {
+            let view = priced_view(state, &alpha());
+            assert_eq!(view.sighted_routes.len(), 1);
+            AggressiveScriptedSovereign::new(alpha())
+                .decide(&view)
+                .actions
+                .into_iter()
+                .filter(|a| matches!(a, Action::Raid { .. } | Action::Blockade { .. }))
+                .count()
+        };
+        assert_eq!(strikes(&state), 1, "{status:?}: at war, no pact");
+        let bound = state.with_treaty(pact(
+            "pact-in-wartime",
+            TreatyType::NonAggression,
+            alpha(),
+            enemy(),
+        ));
+        assert_eq!(strikes(&bound), 0, "{status:?}: bound by the pact");
     }
 }

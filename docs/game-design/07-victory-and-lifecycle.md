@@ -43,8 +43,8 @@ faction is left in a match that began with several, it wins at once.
 
 **Hard tick limit.** At `victory.hardTickLimit` the top-scored surviving faction wins.
 
-Shipped values: `small-default` plays Domination at 55 % of the active systems held for 50 ticks,
-with Economic as the alternate (1,500 Influence, or the strict lead with at least 750 for 100
+Shipped values: `small-default` plays Domination at 55 % of the active systems held for 65 ticks,
+with Economic as the alternate (1,500 Influence, or the strict lead with at least 450 for 100
 ticks), hard limit 400; `large-persistent` plays Survival to tick 5,000 with no alternate (hard
 limit 8,000; Domination there would need 65 % for 60 ticks). Measured match lengths and how each
 match ended: 08, "Measured balance".

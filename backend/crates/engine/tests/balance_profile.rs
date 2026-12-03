@@ -3,8 +3,8 @@
 //! the problem.
 
 use stellar_engine::config::{
-    BalanceError, BalanceProfile, LARGE_PERSISTENT_JSON, Progression, ResourceBundle,
-    SMALL_DEFAULT_JSON,
+    BalanceError, BalanceProfile, LARGE_PERSISTENT_JSON, MatchBootstrap, Progression,
+    ResourceBundle, SMALL_DEFAULT_JSON,
 };
 use stellar_engine::hash::sha256_hex;
 use stellar_engine::testkit;
@@ -58,15 +58,15 @@ fn parsed_profiles_hash_like_the_reference() {
     };
     assert_eq!(
         with_jvm_key(small()),
-        "70e838aea0f4e96a7b74396cbd3639c894293ae9454a1f32275c6868d2ea437f"
+        "4ad878cae95072925ba1c3d9984000ea9ab8f20a8fbb24bc4952b3f07eec53dc"
     );
     assert_eq!(
         with_jvm_key(large()),
-        "d7447366c00219bccea5efb022ddb47d1c545923d201806f1c385f25d1d15038"
+        "1d43c68c58a6569674434f3fdecd00515b7986d680f1874bd26b015bdf0dabfd"
     );
     assert_eq!(
         sha256_hex(&small()),
-        "8aa6b3b2c009fc087000f645e4478a5256be35bbc1768a7a9f9f942871a8206b"
+        "def0adc181c40dab6934c727185b345b2018aafd3c8d7c7302ecf3ff19023413"
     );
 }
 
@@ -552,4 +552,79 @@ fn validate_checks_table_keys_too() {
         panic!("an unknown biome key must not validate");
     };
     assert!(message.contains("swamp"), "{message}");
+}
+
+/// `bootstrap`: the match layout is range-checked, and a profile written
+/// before the group existed lays a match out as the server always did.
+#[test]
+fn the_bootstrap_group_is_range_checked_and_defaults_to_the_historical_layout() {
+    let load = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut json: serde_json::Value = serde_json::from_str(SMALL_DEFAULT_JSON).unwrap();
+        edit(&mut json);
+        serde_json::from_value::<BalanceProfile>(json)
+    };
+    assert!(load(&|_| {}).is_ok());
+    let refused = |edit: &dyn Fn(&mut serde_json::Value)| match load(edit) {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("expected the profile to be refused"),
+    };
+    let per_faction = "neutralsPerFaction";
+    assert!(refused(&|j| j["bootstrap"][per_faction]["small"] = (-1).into()).contains(per_faction));
+    assert!(refused(&|j| j["bootstrap"][per_faction]["large"] = 99.into()).contains(per_faction));
+    // Sizes are ordered: a bigger size never deals less.
+    assert!(refused(&|j| j["bootstrap"][per_faction]["medium"] = 0.into()).contains(per_faction));
+    assert!(
+        refused(&|j| {
+            j["bootstrap"][per_faction]
+                .as_object_mut()
+                .unwrap()
+                .remove("medium");
+        })
+        .contains("medium")
+    );
+    assert!(refused(&|j| j["bootstrap"][per_faction]["huge"] = 9.into()).contains("unknown key"));
+    assert!(
+        refused(&|j| j["bootstrap"]["starterFleets"] = serde_json::json!([]))
+            .contains("starterFleets")
+    );
+    assert!(
+        refused(&|j| j["bootstrap"]["starterFleets"] = serde_json::json!([{ "scout": 0 }]))
+            .contains("starterFleets")
+    );
+    assert!(
+        refused(&|j| j["bootstrap"]["starterFleets"] = serde_json::json!([{ "dreadnought": 1 }]))
+            .contains("dreadnought")
+    );
+    assert!(refused(&|j| j["bootstrap"]["regionStarsPerFaction"] = 0.into()).contains("region"));
+    assert!(refused(&|j| j["bootstrap"]["regionSpareStars"] = (-1).into()).contains("region"));
+    assert!(
+        refused(&|j| j["bootstrap"]["unreachableBridgeTicks"] = 0.into())
+            .contains("unreachableBridgeTicks")
+    );
+
+    let bare = load(&|j| {
+        j.as_object_mut().unwrap().remove("bootstrap");
+    })
+    .unwrap();
+    assert_eq!(bare.bootstrap, MatchBootstrap::default());
+    assert_eq!(
+        MatchBootstrap::SIZE_KEYS.map(|size| bare.bootstrap.neutrals_for(size)),
+        [1, 2, 3]
+    );
+    assert_eq!(bare.bootstrap.neutrals_for("huge"), 0);
+    assert_eq!(
+        bare.bootstrap.starter_fleets,
+        vec![std::collections::BTreeMap::from([("scout".to_owned(), 1)])]
+    );
+
+    // The shipped profiles spell the group out, and name ships a yard can price.
+    for profile in [small(), large()] {
+        for fleet in &profile.bootstrap.starter_fleets {
+            for spec in fleet.keys() {
+                assert!(profile.shipyard.costs.contains_key(spec), "{spec}");
+            }
+        }
+    }
+    assert!(SMALL_DEFAULT_JSON.contains("\"bootstrap\""));
+    assert!(LARGE_PERSISTENT_JSON.contains("\"bootstrap\""));
 }

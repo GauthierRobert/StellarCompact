@@ -269,7 +269,8 @@ Implemented contract (Rust server, `crates/server/src/matches`). Every response 
   `400`; omitted ⇒ drawn from the operating system's random source at the API edge, never
   wall-clock), `factionCount` (default 2, **clamped** to `[2,8]`), `balanceProfile` (default
   `small-default`; unknown ⇒ `404`), `size` (`SMALL`|`MEDIUM`|`LARGE`, default by profile; unknown ⇒
-  `400`), `tickIntervalMs` (wall-clock cadence of this match, clamped to
+  `400`; how much neutral space the match starts with — the neutral systems dealt per faction at
+  each size are the profile's `bootstrap.neutralsPerFaction`, `docs/specs/balance-config.md`), `tickIntervalMs` (wall-clock cadence of this match, clamped to
   `matches.min_tick_interval..max_tick_interval`, default `tick.interval`; orchestration timing,
   never an engine input), `victoryCondition` (informational: victory rules live in the balance
   profile, rule 6). The match starts in `CREATED`, `tick` 0.

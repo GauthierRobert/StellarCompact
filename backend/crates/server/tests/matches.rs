@@ -169,7 +169,11 @@ async fn games_carry_their_galaxy_shape(app: App) {
         .await
         .ok(StatusCode::OK);
     let systems = overlay["systems"].as_array().expect("systems");
-    assert_eq!(systems.len(), 4 + 12);
+    // Four homes and what `small-default` deals four factions at LARGE.
+    let per_faction = stellar_engine::config::BalanceProfile::small_default()
+        .bootstrap
+        .neutrals_for("large");
+    assert_eq!(systems.len(), 4 + 4 * per_faction);
 
     // Same inputs, same opening; a different shape is a different match.
     let again = app.create("alice", &body).await;
@@ -734,7 +738,7 @@ async fn spectator_state_is_strictly_public(app: App) {
     assert_eq!(victory["condition"], "DOMINATION");
     assert_eq!(victory["enabled"], true);
     assert_eq!(victory["thresholds"]["systemPct"], 0.55);
-    assert_eq!(victory["holdTicks"], 50);
+    assert_eq!(victory["holdTicks"], 65);
     assert_eq!(victory["hardTickLimit"], 400);
     assert!(victory["holds"].is_array());
 
@@ -835,7 +839,7 @@ async fn world_view_only_for_the_verified_seat_owner(app: App) {
     // Built with the match's balance profile: the price list and the profile-derived fields.
     let rules = &own["rules"];
     assert_eq!(rules["victoryCondition"], "DOMINATION");
-    assert_eq!(rules["victoryHoldTicks"], 50);
+    assert_eq!(rules["victoryHoldTicks"], 65);
     assert!(rules["ships"].as_object().is_some_and(|s| !s.is_empty()));
     assert!(rules["colonyCost"].is_object());
     assert!(own["ownSystems"][0]["ownedPlanets"][0]["biome"].is_string());

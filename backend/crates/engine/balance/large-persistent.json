@@ -312,5 +312,12 @@
   "war": {
     "whitePeaceQuietTicks": 400,
     "whitePeaceCeasefireTicks": 200
+  },
+  "bootstrap": {
+    "neutralsPerFaction": { "small": 1, "medium": 2, "large": 3 },
+    "starterFleets": [{ "scout": 1 }],
+    "regionStarsPerFaction": 2,
+    "regionSpareStars": 4,
+    "unreachableBridgeTicks": 32
   }
 }

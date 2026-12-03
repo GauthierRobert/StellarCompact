@@ -365,10 +365,17 @@ impl ScriptedSovereign {
         budget: &mut Budget,
     ) -> Option<(Action, Phase, Option<SystemId>)> {
         if let Some((action, system)) = choose_colonise(view, target) {
-            // Parked at a world it cannot pay for yet: wait there.
-            return budget
-                .pay(view, |rules| Some(rules.colony_cost))
-                .then_some((action, Phase::Colonise, Some(system)));
+            // Parked at a world it cannot pay for yet: wait there, and save
+            // for it — the colony comes before anything else the stockpile
+            // could buy this tick (a Mine at 30 Minerals would otherwise keep
+            // a 60-Mineral colony out of reach for good).
+            if budget.pay(view, |rules| Some(rules.colony_cost)) {
+                return Some((action, Phase::Colonise, Some(system)));
+            }
+            if let Some(rules) = view.rules.as_ref() {
+                budget.reserve(rules.colony_cost);
+            }
+            return None;
         }
         if let Some((action, system)) = self.choose_set_out(view, target) {
             return Some((action, Phase::Scout, Some(system)));
@@ -956,6 +963,21 @@ impl Budget {
         } else {
             false
         }
+    }
+
+    /// Keeps `cost` out of reach of this tick's later orders without spending
+    /// it: what is saved for an order the stockpile cannot cover yet. Each
+    /// stockpile is floored at zero, so an order that needs none of a reserved
+    /// resource still goes through.
+    pub(super) fn reserve(&mut self, cost: ResourceBundle) {
+        let left = self.left.minus(cost);
+        self.left = ResourceBundle::new(
+            left.energy.max(0.0),
+            left.minerals.max(0.0),
+            left.food.max(0.0),
+            left.tech.max(0.0),
+            left.influence.max(0.0),
+        );
     }
 
     /// Pays what `price` quotes from the view's price list. Without a price

@@ -147,11 +147,15 @@ balanceProfile:
 
 > **Superseded for `small-default` by the measured pass (game-design 08 §10).** Economic is now that
 > profile's *alternate* condition (`victory.alternate`), with `influenceTarget = 1500`,
-> `orTopForTicks = 100`, `orTopMinShare = 0.5`, and Influence weighted towards territory
+> `orTopForTicks = 100`, `orTopMinShare = 0.3`, and Influence weighted towards territory
 > (`perCapitalSystem = 2`, `perTradeVolume = 0.25`): a 10-system faction accrues about 25 / tick
 > (ceiling `25 / 0.02 = 1250`), so the target itself needs territory *and* a prestige economy, and
-> most Influence wins come from the lead (750 held as strict leader for 100 ticks). The numbers
-> below are the record of the earlier passes.
+> most Influence wins come from the lead (450 held as strict leader for 100 ticks). The floor is
+> sized to the map the server deals (`bootstrap.neutralsPerFaction`, below): an even split leaves a
+> faction four systems, whose Influence levels off near 700 (8 / tick from territory, the rest from
+> Monuments, treaties and trade), so the earlier floor of 750 (`orTopMinShare = 0.5`) sat just above
+> what a faction could reach and such matches ran to the hard limit. The numbers below are the
+> record of the earlier passes.
 The 3-agent sim observed all factions converging to Influence ≈ 49 against an `economic.influenceTarget` of 1000 — a ~20× gap, because a do-nothing 1-capital faction's Influence asymptotes at `perCapitalSystem / decayRate` (small-default: `1.0 / 0.02 = 50`). That is **by design**: ECONOMIC is the *prestige/specialist* win, not the idle baseline. The fix is to make the target the explicit **ceiling of a documented expansion+monument+trade build**, verified against the `A/d` identity (a steady per-tick accrual `A` against decay `d` converges to `A/d`).
 
 - **small-default** retuned to `influenceTarget = 700` (was 1000), `orTopForTicks` unchanged (40). Documented path that reaches it: a committed prestige faction holding ~5 owned systems (`5 × 1.0 = 5`), 2 active Monuments (`2 × 3.0 = 6`), ~6 units of owned active-route trade volume (`6 × 0.5 = 3`) and ~2 active treaties (`2 × 0.5 = 1`) accrues `A ≈ 15/tick`, ceiling `15 / 0.02 = 750 ≥ 700`. So a single-capital faction cannot reach it (its ceiling is 50), but an expansion-plus-monuments-plus-trade specialist clears it with headroom. Note `active = DOMINATION` on small-default, so 700 is the informational/alternative line, not the primary win — but it is now internally coherent (a number a competent agent can actually walk).
@@ -254,6 +258,12 @@ routes:                                     # EstablishRoute
   setupCostPerVolume, upkeepPerVolume: ResourceBundle
   partnerShare: [0,1]                       # what the partner at a foreign end also receives
   raidCooldownTicks: >= 0                   # a raided route cannot be raided again for this long; default 0
+bootstrap:                                  # match layout before tick 0 (read by the match bootstrap only, never by resolution)
+  neutralsPerFaction: { small, medium, large }   # neutral systems dealt per faction at each match size (`size` of POST /api/games); each 0..=12, non-decreasing; default 1 / 2 / 3
+  starterFleets: [ { <ship spec>: count >= 1 } ] # the fleets every faction starts with at its home, in order (ids fleet-N, fleet-N-2, ...); at least one; default [ { scout: 1 } ]
+  regionStarsPerFaction: >= 1               # stars the generated region must hold per faction before neutrals: the home and room for the fairness guard; default 2
+  regionSpareStars: >= 0                    # further stars it must hold whatever the seat count; default 4
+  unreachableBridgeTicks: >= 1              # travel time of a bridge between two parts of the region the lane graph does not connect at all; default 32
 war:                                        # white peace
   whitePeaceQuietTicks: >= 0                # a war with no battle or raid between its parties this long ends; default 0 = never
   whitePeaceCeasefireTicks: >= 0            # the Ceasefire a white peace leaves behind; default 0 = none
@@ -273,6 +283,22 @@ kardashev.ascensionHoldTicks                # the condition must be kept this lo
 victory.economic.orTopForTicks, victory.economic.orTopMinShare   # the Influence-lead variant
 victory.alternate: <VictoryKind>            # a second condition that also wins (must differ from victory.active); default none
 ```
+
+**Match bootstrap (`bootstrap`).** The opening state and lane network of a match are a pure
+function of `(seed, galaxy shape, factionCount, profile, size)`
+(`stellar_orchestrator::bootstrap`, used unchanged by the server's match service and by the
+balance simulation). Every gameplay number of that layout is in the profile: the homes come from
+`homePlacement`, the stockpile from `progression.starterStockpile`, and the neutral space, the
+starting fleets and the region bounds from `bootstrap`. The match size a request may name
+(`SMALL` | `MEDIUM` | `LARGE`; default by `progression.sizeClass`) only selects a key of
+`neutralsPerFaction`. Neutral systems are dealt round-robin — each faction in turn takes the
+lowest-id planeted star adjacent to its territory — so a map has `factionCount x (1 +
+neutralsPerFaction[size])` active systems. Shipped: `small-default` deals 3 / 5 / 7 (a default
+duel has 8 active systems, a default 8-seat match 32), `large-persistent` 1 / 2 / 3; both start
+every faction with one scout. Not in the profile, because they are not gameplay numbers: the
+bounds of the region search (cell rings 2..=12 around the anchor) and the anchor draw of a bigger
+galaxy shape (24 candidates within 0.6 of the radius) — generation constants like the galaxy's
+own, documented in `docs/architecture/02-galaxy-scale.md`.
 
 The loader range-checks each (`backend/crates/engine/src/config/`); a broken range is a load error.
 The numbers the shipped profiles use, and what they were tuned against, are in game-design 08,

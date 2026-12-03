@@ -199,8 +199,8 @@
     "alternate": "ECONOMIC",
     "conditionEnabled": true,
     "eliminationEnabled": true,
-    "domination": { "systemPct": 0.55, "holdTicks": 50 },
-    "economic": { "influenceTarget": 1500.0, "orTopForTicks": 100, "orTopMinShare": 0.5 },
+    "domination": { "systemPct": 0.55, "holdTicks": 65 },
+    "economic": { "influenceTarget": 1500.0, "orTopForTicks": 100, "orTopMinShare": 0.3 },
     "diplomatic": { "allianceMajorityPct": 0.6, "holdTicks": 15 },
     "survival": { "tickLimit": 300 },
     "wonder": { "stages": 3, "holdTicks": 30 },
@@ -313,5 +313,12 @@
   "war": {
     "whitePeaceQuietTicks": 40,
     "whitePeaceCeasefireTicks": 30
+  },
+  "bootstrap": {
+    "neutralsPerFaction": { "small": 3, "medium": 5, "large": 7 },
+    "starterFleets": [{ "scout": 1 }],
+    "regionStarsPerFaction": 2,
+    "regionSpareStars": 4,
+    "unreachableBridgeTicks": 32
   }
 }

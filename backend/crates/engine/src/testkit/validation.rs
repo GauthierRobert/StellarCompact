@@ -385,6 +385,7 @@ pub fn profile_from(
         routes: Routes::default(),
         colonisation: Colonisation::inert(),
         war: crate::config::War::default(),
+        bootstrap: crate::config::MatchBootstrap::default(),
     }
 }
 

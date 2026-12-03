@@ -10,9 +10,9 @@ use crate::state::{Biome, BuildingType, FleetStance, TreatyType};
 
 use super::{
     BalanceProfile, Colonisation, Combat, Construction, Diplomacy, Diplomatic, Domination,
-    Economic, Espionage, HomePlacement, Influence, Kardashev, Market, Movement, Population,
-    Production, Progression, Reputation, Resources, Routes, ScoreWeights, Season, Shipyard,
-    Survival, Tech, Tick, Trade, Victory, VictoryKind, War, Wonder,
+    Economic, Espionage, HomePlacement, Influence, Kardashev, Market, MatchBootstrap, Movement,
+    Population, Production, Progression, Reputation, Resources, Routes, ScoreWeights, Season,
+    Shipyard, Survival, Tech, Tick, Trade, Victory, VictoryKind, War, Wonder,
 };
 
 /// The shipped `small-default` profile (seconds-scale ticks, open-entry funnel).
@@ -124,6 +124,8 @@ struct RawProfile {
     colonisation: Option<Colonisation>,
     #[serde(default)]
     war: Option<War>,
+    #[serde(default)]
+    bootstrap: Option<MatchBootstrap>,
 }
 
 #[derive(Deserialize)]
@@ -327,6 +329,7 @@ fn check_mechanics(
     routes: &Routes,
     colonisation: &Colonisation,
     war: &War,
+    bootstrap: &MatchBootstrap,
 ) -> Checked {
     let problems = [
         shipyard.problem(),
@@ -334,6 +337,7 @@ fn check_mechanics(
         routes.problem(),
         colonisation.problem(),
         war.problem(),
+        bootstrap.problem(),
     ];
     match problems.into_iter().flatten().next() {
         Some(problem) => Err(BalanceError::Invalid(problem)),
@@ -552,6 +556,7 @@ struct Tables<'a> {
     kardashev: &'a Kardashev,
     home_placement: &'a HomePlacement,
     shipyard: &'a Shipyard,
+    bootstrap: &'a MatchBootstrap,
 }
 
 fn check_tables(t: &Tables<'_>) -> Checked {
@@ -714,6 +719,9 @@ fn check_tables(t: &Tables<'_>) -> Checked {
         is_ship,
         a_ship,
     )?;
+    for fleet in &t.bootstrap.starter_fleets {
+        known_keys("bootstrap.starterFleets", fleet.keys(), is_ship, a_ship)?;
+    }
     let home_biome = &t.home_placement.home_biome;
     require(is_blank(home_biome) || is_biome(home_biome), || {
         format!("homePlacement.homeBiome names unknown biome '{home_biome}'")
@@ -805,8 +813,9 @@ impl TryFrom<RawProfile> for BalanceProfile {
         let routes = raw.routes.unwrap_or_default();
         let colonisation = raw.colonisation.unwrap_or_default();
         let war = raw.war.unwrap_or_default();
+        let bootstrap = raw.bootstrap.unwrap_or_default();
         check_additions(&construction, &combat, &diplomacy.reputation, &espionage)?;
-        check_mechanics(&shipyard, &trade, &routes, &colonisation, &war)?;
+        check_mechanics(&shipyard, &trade, &routes, &colonisation, &war, &bootstrap)?;
         // Last, so the range problems above are still the first reported.
         check_tables(&Tables {
             resources: &resources,
@@ -819,6 +828,7 @@ impl TryFrom<RawProfile> for BalanceProfile {
             kardashev: &kardashev,
             home_placement: &home_placement,
             shipyard: &shipyard,
+            bootstrap: &bootstrap,
         })?;
 
         Ok(Self {
@@ -846,6 +856,7 @@ impl TryFrom<RawProfile> for BalanceProfile {
             routes,
             colonisation,
             war,
+            bootstrap,
         })
     }
 }
@@ -966,6 +977,7 @@ impl BalanceProfile {
             &self.routes,
             &self.colonisation,
             &self.war,
+            &self.bootstrap,
         )?;
         check(
             self.victory.alternate != Some(self.victory.active),
@@ -982,6 +994,7 @@ impl BalanceProfile {
             kardashev: &self.kardashev,
             home_placement: &self.home_placement,
             shipyard: &self.shipyard,
+            bootstrap: &self.bootstrap,
         })
     }
 }

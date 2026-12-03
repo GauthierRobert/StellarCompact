@@ -13,6 +13,7 @@ sovereign  trait Sovereign · ScriptedSovereign (+PlanMemory) · AggressiveScrip
 tick       TickOrchestrator::run_tick · TickContext/TickProperties/TickResult · Seat · ScriptedSeat · LlmSeat
 matches    HeadlessMatchRunner · MatchRecord · MatchReplay            (sync, pure)
 promotion  PromotionService · SystemAddress                           (sync, pure)
+bootstrap  build / build_in · GalaxySize · MatchScene · Bootstrap     (sync, pure)
 ```
 Only `tick` is async. Everything else is synchronous and pure — keep it that way.
 
@@ -68,6 +69,9 @@ let result = orchestrator.run_tick(&seats, TickContext::new(state, profile, netw
 - `HeadlessMatchRunner::run(initial, &mut bots, &profile, &network, &adjacency, max_ticks) -> MatchRecord` — per tick: view → decide → validate → resolve → record `(batch, sha256, events)`; stops on `GameStatus::Concluded` (`Outcome::Victory`) or the budget. A concluded state is **not** advanced past its final tick.
 - `HeadlessMatchRunner::replay` / `MatchReplay::build` re-resolve the action log and compare every hash; `ReplayError::Diverged { tick, .. }` names the first bad tick. `MatchReplay::seek(tick)` clamps.
 - A record replays only with the same initial state, profile and lane network (lane insertion order included).
+
+## Match bootstrap
+`bootstrap::build_in(seed, shape, faction_count, &profile, size) -> Bootstrap { state, scene }` lays a match out: homes through the fairness guard (`homePlacement`), neutral systems grown around them, starter fleets, the active-region lane network. It is what the server's match service calls (`stellar-server` only re-exports it) **and** what `tests/balance_sim.rs` plays on — keep it the single construction path, pure and deterministic (the scene is recomputed from the same inputs on load, never persisted). Every gameplay number comes from the profile (`bootstrap.*`: neutrals per faction per size, starter fleets, region slack, bridge travel time); don't add a literal. Changing its output for existing inputs changes every new match: say so, and re-run the heavy balance sweep.
 
 ## Promotion
 `PromotionService::promote(seed, &SystemId, &owner)` materialises a star's roster from `stellar_galaxy::system::generate`; `demote` drops the row. Always by explicit id (`SystemAddress`: `sys-<unsigned star id>`), never a catalog scan; promote → demote → promote is identical.

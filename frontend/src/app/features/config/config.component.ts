@@ -22,6 +22,7 @@ import {
   type FactionRow,
   type GameSummary,
   type LlmStatus,
+  type MatchAccess,
 } from '../../services/match-rest-client.service';
 import { MeRestClientService } from '../../services/me-rest-client.service';
 import { shortId } from '../../util/format';
@@ -105,6 +106,32 @@ export function toRequest(b: Brief): CreateFactionRequest {
   };
 }
 
+/** Server cap on a join code (rest-api.md); real codes are 16 characters. */
+export const MAX_JOIN_CODE_CHARS = 64;
+
+/**
+ * Why a save was refused, in the user's terms. `claiming` = this was a
+ * first-time seat claim (not a re-brief of a seat already owned).
+ */
+export function saveError(status: number | undefined, claiming: boolean, invite: boolean): string | null {
+  switch (status) {
+    case 409:
+      return claiming
+        ? 'This match has already started, so its seats can no longer be claimed.'
+        : 'The match has started, so this brief is locked until the match concludes.';
+    case 403:
+      return invite
+        ? 'That join code is not valid for this match. Check it with the match creator and try again.'
+        : 'No seat is free in this match.';
+    case 401:
+      return 'Your session expired. Sign in again to save.';
+    case 429:
+      return 'Too many requests, or a seat limit was reached. Wait a moment and try again.';
+    default:
+      return null;
+  }
+}
+
 /** Which seat the server will hand a new owner: a free LLM seat, else any free seat. */
 export function predictSeat(roster: readonly FactionRow[]): FactionRow | null {
   const free = roster.filter((r) => !r.configured && r.status !== 'ELIMINATED');
@@ -117,8 +144,10 @@ export function predictSeat(roster: readonly FactionRow[]): FactionRow | null {
  * without a match shows a picker (never a free-text game id).
  *
  * Saving is optimistic: the form flips to "saved" at once and rolls back with
- * the server's message if the write is refused. A brief is locked while the
- * match is RUNNING (the server answers 409) — the screen says so up front.
+ * the server's message if the write is refused. Seats are claimed, and briefs
+ * edited, only BEFORE the match first starts: from then until it concludes the
+ * server answers 409, and the screen says so up front (`GET …/access`). An
+ * invite-only match asks everyone but its creator for the join code.
  */
 @Component({
   selector: 'app-config',
@@ -187,12 +216,18 @@ export function predictSeat(roster: readonly FactionRow[]): FactionRow | null {
         }
         @if (locked()) {
           <div class="sc-notice sc-notice--warn" role="status">
-            <span><strong>Locked while the match is running.</strong> A brief cannot change mid-match — pause the match to edit it.</span>
-            <button type="button" class="sc-btn sc-btn--sm" [disabled]="busy()" (click)="pause()">Pause match</button>
+            <span><strong>Locked since the match started.</strong> A brief is fixed from the first start until the match
+              concludes, so no one can re-steer a Sovereign mid-match — pausing does not unlock it.</span>
           </div>
         }
         @if (finished()) {
           <div class="sc-notice" role="status"><span>This match has concluded; its briefs are read-only.</span></div>
+        }
+        @if (closed()) {
+          <div class="sc-notice sc-notice--warn" role="status">
+            <span><strong>Seats are closed.</strong> This match has already started; a seat can only be claimed before the first start.</span>
+            <a class="sc-btn sc-btn--sm" [routerLink]="['/spectate', gameId()]">Watch match</a>
+          </div>
         }
         @if (noSeat()) {
           <div class="sc-notice sc-notice--warn" role="status"><span>Every seat in this match already has an owner.</span></div>
@@ -275,6 +310,23 @@ export function predictSeat(roster: readonly FactionRow[]): FactionRow | null {
               </p>
             </fieldset>
 
+            @if (needsCode()) {
+              <fieldset class="sc-panel sc-panel--solid block" [disabled]="readOnly()">
+                <legend class="sc-h3">Join code</legend>
+                <label class="sc-field">
+                  <span class="sc-label">Code from the match creator</span>
+                  <input class="sc-input sc-num code-input" autocomplete="off" autocapitalize="characters" spellcheck="false"
+                    [attr.maxlength]="maxJoinCode" [value]="joinCode()" (input)="setJoinCode($any($event.target).value)"
+                    [attr.aria-invalid]="codeError() ? 'true' : null" aria-describedby="code-help" placeholder="XXXXXXXXXXXXXXXX" />
+                  @if (codeError(); as e) {
+                    <span id="code-help" class="sc-error" role="alert">{{ e }}</span>
+                  } @else {
+                    <span id="code-help" class="sc-hint">This match is invite only: its creator shares a join code with the people who may claim a seat.</span>
+                  }
+                </label>
+              </fieldset>
+            }
+
             @if (error(); as e) {
               <div class="sc-notice sc-notice--error" role="alert"><span>{{ e }}</span></div>
             }
@@ -304,7 +356,15 @@ export function predictSeat(roster: readonly FactionRow[]): FactionRow | null {
                     <dt>Status</dt><dd>{{ chip(g.status).label }}</dd>
                     <dt>Tick</dt><dd>{{ g.tick }}</dd>
                     <dt>Profile</dt><dd>{{ g.balanceProfile }}</dd>
+                    <dt>Seats</dt><dd>{{ policyLabel() }}</dd>
                   </dl>
+                  @if (access()?.joinCode; as code) {
+                    <div class="sc-field">
+                      <span class="sc-label" id="side-code">Join code</span>
+                      <output class="sc-num side-code" aria-labelledby="side-code">{{ code }}</output>
+                      <span class="sc-hint">Only you can see this. Share it with the people who may claim a seat before you start the match.</span>
+                    </div>
+                  }
                 } @else if (!loadError()) {
                   <span class="sc-skel"></span><span class="sc-skel"></span>
                 }
@@ -448,6 +508,16 @@ export function predictSeat(roster: readonly FactionRow[]): FactionRow | null {
       .picker {
         gap: var(--sp-3);
       }
+      .code-input {
+        letter-spacing: 2px;
+        text-transform: uppercase;
+      }
+      .side-code {
+        font-weight: 600;
+        letter-spacing: 2px;
+        overflow-wrap: anywhere;
+        user-select: all;
+      }
       .pick {
         display: flex;
         flex-wrap: wrap;
@@ -490,6 +560,7 @@ export class ConfigComponent implements OnDestroy {
   protected readonly maxPersona = MAX_PERSONA_CHARS;
   protected readonly maxEntry = MAX_ENTRY_CHARS;
   protected readonly maxEntries = MAX_LIST_ENTRIES;
+  protected readonly maxJoinCode = MAX_JOIN_CODE_CHARS;
   protected readonly lists = [
     { key: 'goals', title: 'Goals', single: 'goal', help: 'What it should work toward, in priority order.', placeholder: 'Control the richest mineral systems in reach' },
     { key: 'constraints', title: 'Hard constraints', single: 'constraint', help: 'Lines it must never cross, whatever the opportunity.', placeholder: 'Never break a signed treaty' },
@@ -510,6 +581,9 @@ export class ConfigComponent implements OnDestroy {
   readonly game = signal<GameSummary | null>(null);
   readonly roster = signal<readonly FactionRow[]>([]);
   readonly seatId = signal<string | null>(null);
+  /** What the server lets the caller do here (null until known). */
+  readonly access = signal<MatchAccess | null>(null);
+  readonly joinCode = signal('');
   readonly llm = signal<LlmStatus | null>(null);
   readonly loadError = signal<string | null>(null);
   readonly brief = signal<Brief>(EMPTY_BRIEF);
@@ -517,10 +591,9 @@ export class ConfigComponent implements OnDestroy {
   private readonly committed = signal<Brief>(EMPTY_BRIEF);
   readonly saving = signal(false);
   readonly saved = signal(false);
-  readonly busy = signal(false);
   readonly error = signal<string | null>(null);
   private readonly touched = signal(false);
-  /** The server refused a write with 409 (authoritative lock). */
+  /** The server refused a write with 409 (authoritative: the match has started). */
   private readonly serverLocked = signal(false);
 
   readonly errors = computed(() => validateBrief(this.brief()));
@@ -529,15 +602,47 @@ export class ConfigComponent implements OnDestroy {
     () => !this.seatId() || JSON.stringify(this.brief()) !== JSON.stringify(this.committed()),
   );
   readonly finished = computed(() => ['CONCLUDED', 'ARCHIVED'].includes(this.game()?.status ?? ''));
-  /** Re-configuring an owned seat is refused while RUNNING. */
-  readonly locked = computed(
-    () => this.seatId() !== null && (this.game()?.status === 'RUNNING' || this.serverLocked()),
-  );
+  /**
+   * Has the match started (and not concluded)? The server's `/access` answer
+   * when known; else inferred from the status (RUNNING/PAUSED imply a start) or
+   * a 409 it already gave us.
+   */
+  private readonly started = computed(() => {
+    if (this.finished()) return false;
+    const status = this.game()?.status ?? '';
+    return (
+      (this.access()?.directivesLocked ?? false) ||
+      status === 'RUNNING' ||
+      status === 'PAUSED' ||
+      this.serverLocked()
+    );
+  });
+  /** An owned seat's brief is frozen from the first start until the match concludes. */
+  readonly locked = computed(() => this.seatId() !== null && this.started());
+  /** Without a seat, a started match can no longer be joined. */
+  readonly closed = computed(() => this.seatId() === null && this.started());
   readonly predicted = computed(() => predictSeat(this.roster()));
   readonly noSeat = computed(
-    () => !this.seatId() && this.roster().length > 0 && this.predicted() === null && !this.finished(),
+    () =>
+      !this.seatId() && !this.closed() && this.roster().length > 0 && this.predicted() === null && !this.finished(),
   );
-  readonly readOnly = computed(() => this.locked() || this.finished() || this.noSeat() || !!this.loadError());
+  readonly readOnly = computed(
+    () => this.locked() || this.closed() || this.finished() || this.noSeat() || !!this.loadError(),
+  );
+  /** `invite` unless the server (or the summary) says the match is open. */
+  private readonly invite = computed(
+    () => (this.access()?.joinPolicy ?? this.game()?.joinPolicy ?? 'open') === 'invite',
+  );
+  /** A first-time claim of an invite-only match needs the code — except for its creator. */
+  readonly needsCode = computed(
+    () => this.invite() && this.seatId() === null && !(this.access()?.isCreator ?? false) && !this.closed() && !this.finished(),
+  );
+  protected readonly codeError = computed(() =>
+    this.touched() && this.needsCode() && this.joinCode().trim() === ''
+      ? 'Enter the join code you were given.'
+      : null,
+  );
+  protected readonly policyLabel = computed(() => (this.invite() ? 'Invite only' : 'Open to anyone signed in'));
   protected readonly seatName = computed(
     () => this.roster().find((r) => r.factionId === this.seatId())?.name ?? this.seatId() ?? '',
   );
@@ -585,16 +690,20 @@ export class ConfigComponent implements OnDestroy {
     this.error.set(null);
     this.serverLocked.set(false);
     this.seatId.set(null);
+    this.access.set(null);
+    this.joinCode.set('');
     this.brief.set(EMPTY_BRIEF);
     this.committed.set(EMPTY_BRIEF);
     void this.rest.fetchLlmStatus().then((s) => epoch === this.epoch && this.llm.set(s)).catch(() => undefined);
     try {
-      const [list, roster, mine] = await Promise.all([
+      const [list, roster, mine, access] = await Promise.all([
         this.rest.fetchGameList(),
         this.rest.fetchFactions(gameId),
         this.me.fetchMyGames().catch(() => null),
+        this.rest.fetchAccess(gameId).catch(() => null),
       ]);
       if (epoch !== this.epoch) return;
+      this.access.set(access);
       const game = list.find((g) => g.gameId === gameId) ?? null;
       if (!game) {
         this.loadError.set('This match does not exist (it may have been archived).');
@@ -634,12 +743,20 @@ export class ConfigComponent implements OnDestroy {
     if (!id || this.loadError()) return;
     const epoch = this.epoch;
     try {
-      const [list, roster] = await Promise.all([this.rest.fetchGameList(), this.rest.fetchFactions(id)]);
+      const [list, roster, access] = await Promise.all([
+        this.rest.fetchGameList(),
+        this.rest.fetchFactions(id),
+        this.rest.fetchAccess(id).catch(() => null),
+      ]);
       if (epoch !== this.epoch) return;
       const game = list.find((g) => g.gameId === id);
       if (game) this.game.set(game);
       this.roster.set(roster);
-      if (game && game.status !== 'RUNNING') this.serverLocked.set(false);
+      if (access) {
+        this.access.set(access);
+        // The server's word replaces an earlier 409 (e.g. once the match concluded).
+        this.serverLocked.set(false);
+      }
     } catch {
       // keep the last known state; the next poll retries
     }
@@ -664,11 +781,18 @@ export class ConfigComponent implements OnDestroy {
     this.brief.set(this.committed());
     this.error.set(null);
   }
+  setJoinCode(value: string): void {
+    this.joinCode.set(value.slice(0, MAX_JOIN_CODE_CHARS));
+    this.error.set(null);
+  }
 
   async save(e?: Event): Promise<void> {
     e?.preventDefault();
     this.touched.set(true);
     if (this.readOnly() || this.saving() || Object.keys(this.errors()).length > 0) return;
+    const needsCode = this.needsCode();
+    const code = this.joinCode().trim().toUpperCase();
+    if (needsCode && code === '') return;
     const gameId = this.gameId();
     const next = this.brief();
     const before = this.committed();
@@ -679,8 +803,9 @@ export class ConfigComponent implements OnDestroy {
     this.saving.set(true);
     this.error.set(null);
     try {
-      const res = await this.svc.attach(gameId, toRequest(next));
+      const res = await this.svc.attach(gameId, toRequest(next), needsCode ? code : undefined);
       this.seatId.set(res.seatId);
+      this.joinCode.set('');
       void this.me.fetchMyGames().catch(() => undefined);
       void this.refreshPublic();
     } catch (err) {
@@ -688,32 +813,13 @@ export class ConfigComponent implements OnDestroy {
       this.seatId.set(seatBefore);
       this.saved.set(false);
       const status = (err as { status?: number })?.status;
-      if (status === 409) {
-        this.serverLocked.set(true);
-        this.error.set('The match is running, so the brief is locked. Pause the match to change it.');
-      } else if (status === 403) {
-        this.error.set('No seat is free in this match.');
-      } else if (status === 401) {
-        this.error.set('Your session expired. Sign in again to save.');
-      } else {
-        this.error.set(problemMessage(err, 'The brief could not be saved. Check your connection and try again.'));
-      }
+      if (status === 409) this.serverLocked.set(true);
+      this.error.set(
+        saveError(status, seatBefore === null, needsCode) ??
+          problemMessage(err, 'The brief could not be saved. Check your connection and try again.'),
+      );
     } finally {
       this.saving.set(false);
-    }
-  }
-
-  /** Owners may pause their match to unlock the brief. */
-  async pause(): Promise<void> {
-    this.busy.set(true);
-    try {
-      this.game.set(await this.rest.pauseGame(this.gameId()));
-      this.serverLocked.set(false);
-      this.error.set(null);
-    } catch (err) {
-      this.error.set(`Could not pause the match: ${problemMessage(err)}`);
-    } finally {
-      this.busy.set(false);
     }
   }
 }

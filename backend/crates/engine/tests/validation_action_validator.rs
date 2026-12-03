@@ -360,6 +360,7 @@ fn move_fleet_well_formed_path_valid() {
     )));
 }
 
+/// Same verdict as for a rival's (see `validation_no_existence_oracle.rs`).
 #[test]
 fn move_unknown_fleet_rejected() {
     assert_rejected(
@@ -368,7 +369,7 @@ fn move_unknown_fleet_rejected() {
             vec![sys_neutral()],
             sys_neutral(),
         )),
-        RejectionReason::TargetUnknown,
+        RejectionReason::NotOwned,
     );
 }
 
@@ -559,11 +560,12 @@ fn accept_existing_offer_valid() {
     assert_valid(&validate(accept_trade(offer_1())));
 }
 
+/// Same verdict as for a rival's (see `validation_no_existence_oracle.rs`).
 #[test]
 fn accept_unknown_offer_rejected() {
     assert_rejected(
         &validate(accept_trade(MarketOrderId::new("ghost"))),
-        RejectionReason::TargetUnknown,
+        RejectionReason::NotOwned,
     );
 }
 
@@ -709,11 +711,12 @@ fn accept_own_proposal_rejected_not_owned() {
     );
 }
 
+/// Same verdict as for a rival's (see `validation_no_existence_oracle.rs`).
 #[test]
 fn accept_unknown_treaty_rejected() {
     assert_rejected(
         &validate(accept_treaty(TreatyId::new("ghost"))),
-        RejectionReason::TargetUnknown,
+        RejectionReason::NotOwned,
     );
 }
 
@@ -946,11 +949,12 @@ fn attack_enemy_fleet_not_at_war_rejected() {
     );
 }
 
+/// Same verdict as for a rival's (see `validation_no_existence_oracle.rs`).
 #[test]
 fn attack_unknown_fleet_rejected() {
     assert_rejected(
         &validate(attack_system(FleetId::new("ghost"), sys_b())),
-        RejectionReason::TargetUnknown,
+        RejectionReason::NotOwned,
     );
 }
 
@@ -1095,11 +1099,12 @@ fn raid_enemy_route_not_at_war_rejected() {
     );
 }
 
+/// Same verdict as for a rival's (see `validation_no_existence_oracle.rs`).
 #[test]
 fn raid_unknown_fleet_rejected() {
     assert_rejected(
         &validate(raid(FleetId::new("ghost"), route_b())),
-        RejectionReason::TargetUnknown,
+        RejectionReason::NotOwned,
     );
 }
 

@@ -87,6 +87,18 @@ The diplomatic-state actions resolve **first** (resolution-order step 1, before 
 For each action the engine answers `Valid` or `Rejected{reason}`. Rejection reasons are human-readable and fed back on the single re-prompt, e.g.:
 - `INSUFFICIENT_RESOURCES`, `NOT_OWNED`, `NOT_ADJACENT`, `ALREADY_REVEALED`, `NO_PATH`, `TREATY_FORBIDS` (with treaty id), `TECH_PREREQ_MISSING`, `NO_FREE_SLOT`, `NOT_AT_WAR`, `TARGET_UNKNOWN`, `OFFER_EXPIRED`.
 
+**A rejection is never an existence oracle.** An agent only ever learns ids of hidden state (rival fleets, offers and treaty proposals between two other factions) by guessing them, and the re-prompt returns the validator's answer — so that answer must not tell "exists, but is not yours" apart from "does not exist". The validator therefore has **one not-owned-or-unknown outcome** per kind of reference, with one message, and it settles ownership/visibility *before* it says anything about the target:
+
+| Reference | Not the actor's **or** nonexistent | 
+|---|---|
+| the acting fleet of `MoveFleet`, `Colonize.viaFleet`, `Attack`, `Blockade`, `Raid` | `NOT_OWNED` — "Fleet X is not one of your fleets; …" (checked before the target system/planet/route is examined) |
+| `AcceptTrade` / `DeclineTrade` offer | `NOT_OWNED` — "No trade offer X is addressed to you to accept/decline." |
+| `WithdrawTrade` offer | `NOT_OWNED` — "No trade offer X was proposed by you." |
+| `AcceptTreaty` / `DeclineTreaty` / `BreakTreaty` treaty | `NOT_OWNED` — "You are not a party to any treaty X." |
+| `Attack` on a **fleet** | `TARGET_UNKNOWN` — "No fleet X is within reach of fleet Y …" for a fleet that does not exist **and** for a rival fleet that is not at, or one lane hop from, the attacking fleet. The target's owner, a treaty with it or the missing war (`TREATY_FORBIDS`, `NOT_AT_WAR`) are only reported once the target is in reach; the actor's own fleet is always `SELF_TARGET`. (Without a lane graph there is no notion of reach and every existing fleet counts as in reach.) |
+
+`TARGET_UNKNOWN` remains the answer for references to **public** things that do not exist (systems, planets, routes, factions, techs, ship specs): the active-system overlay, the route events and the roster are public, so their existence is no secret. Regression: `backend/crates/engine/tests/validation_no_existence_oracle.rs`.
+
 **Re-prompt reflection is sanitized (X-01 finding X01-1).** A rejection message is built from typed ids/enums, but a few validator messages interpolate an agent-supplied free-string verbatim (e.g. `BuildFleet.shipSpec`, a self-supplied `SystemId`), bounded only by the parser's 32 KiB string cap. Before any engine message enters the single re-prompt, the `stellar-agent` re-prompt builder (`validate::feedback`) **strips CR/LF and other control characters and caps the message length (≤200 chars)**, so reflected agent text can never restructure the prompt (newline-led "instruction" injection). The blast radius was always same-agent-only (never another faction, never hidden state); this removes it. The stable `[code]` prefix is always machine-controlled.
 
 ### 4a. Validation invariants (from E1-04 security review — some checks gated on later cards)

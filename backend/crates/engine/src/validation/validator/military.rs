@@ -44,27 +44,10 @@ fn treaty_forbids(treaty: &Treaty, what: &str) -> ValidationResult {
     )
 }
 
-/// The actor's own fleet `id`. `role` ("Attacking", ...) and `verb`
-/// ("attack with", ...) word the two rejections.
-fn own_fleet<'a>(
-    ctx: &Ctx<'a>,
-    id: &FleetId,
-    role: &str,
-    verb: &str,
-) -> Result<&'a Fleet, ValidationResult> {
-    let Some(fleet) = ctx.state.fleets.get(id) else {
-        return Err(reject(
-            RejectionReason::TargetUnknown,
-            format!("{role} fleet {id} does not exist."),
-        ));
-    };
-    if fleet.owner != *ctx.actor {
-        return Err(reject(
-            RejectionReason::NotOwned,
-            format!("Fleet {id} is not yours to {verb}."),
-        ));
-    }
-    Ok(fleet)
+/// The actor's own fleet `id`, or the single not-owned-or-unknown rejection
+/// worded with `verb` ("attack with", ...).
+fn own_fleet<'a>(ctx: &Ctx<'a>, id: &FleetId, verb: &str) -> Result<&'a Fleet, ValidationResult> {
+    super::own_fleet(ctx, id).ok_or_else(|| super::not_your_fleet(id, verb))
 }
 
 pub(super) fn declare_war(ctx: &Ctx<'_>, target: &FactionId) -> ValidationResult {
@@ -89,7 +72,7 @@ pub(super) fn declare_war(ctx: &Ctx<'_>, target: &FactionId) -> ValidationResult
 }
 
 pub(super) fn attack(ctx: &Ctx<'_>, fleet: &FleetId, target: &AttackTarget) -> ValidationResult {
-    if let Err(rejected) = own_fleet(ctx, fleet, "Attacking", "attack with") {
+    if let Err(rejected) = own_fleet(ctx, fleet, "attack with") {
         return rejected;
     }
     let target_owner = match target {
@@ -102,12 +85,33 @@ pub(super) fn attack(ctx: &Ctx<'_>, fleet: &FleetId, target: &AttackTarget) -> V
                 );
             }
         },
+        // A rival fleet is hidden state: one that does not exist and one that is
+        // out of the attacking fleet's reach get the same answer, and nothing
+        // about the target (its owner, the treaty or war with it) is revealed
+        // before the fleet is in range. The actor's own fleets are no secret.
         AttackTarget::Fleet { fleet: target } => match ctx.state.fleets.get(target) {
-            Some(found) => Some(&found.owner),
-            None => {
+            Some(found)
+                if found.owner == *ctx.actor
+                    || kinetic_action_in_range(
+                        ctx.state,
+                        ctx.network,
+                        &Action::Attack {
+                            fleet: fleet.clone(),
+                            target: AttackTarget::Fleet {
+                                fleet: target.clone(),
+                            },
+                        },
+                    ) =>
+            {
+                Some(&found.owner)
+            }
+            _ => {
                 return reject(
                     RejectionReason::TargetUnknown,
-                    format!("Attack target fleet {target} is unknown."),
+                    format!(
+                        "No fleet {target} is within reach of fleet {fleet}: a fleet can only \
+                         be attacked where your fleet is parked or one lane hop from it."
+                    ),
                 );
             }
         },
@@ -148,7 +152,7 @@ pub(super) fn blockade(
     fleet: &FleetId,
     target: &BlockadeTarget,
 ) -> ValidationResult {
-    if let Err(rejected) = own_fleet(ctx, fleet, "Blockading", "blockade with") {
+    if let Err(rejected) = own_fleet(ctx, fleet, "blockade with") {
         return rejected;
     }
     let target_owner = match target {
@@ -223,7 +227,7 @@ fn in_range(ctx: &Ctx<'_>, fleet: &FleetId, action: &Action) -> Result<(), Valid
 
 /// A route always has an owner, so a raid always needs a war.
 pub(super) fn raid(ctx: &Ctx<'_>, fleet: &FleetId, route_id: &RouteId) -> ValidationResult {
-    if let Err(rejected) = own_fleet(ctx, fleet, "Raiding", "raid with") {
+    if let Err(rejected) = own_fleet(ctx, fleet, "raid with") {
         return rejected;
     }
     let Some(route) = ctx.state.routes.get(route_id) else {

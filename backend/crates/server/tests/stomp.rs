@@ -255,8 +255,7 @@ async fn a_bad_connect_token_ends_the_session_and_is_never_downgraded_to_anonymo
         .insert("Sec-WebSocket-Protocol", "v12.stomp".parse().unwrap());
     let error = tokio_tungstenite::connect_async(request)
         .await
-        .err()
-        .expect("upgrade refused");
+        .expect_err("upgrade refused");
     assert_eq!(handshake_status(&error), Some(401));
 }
 

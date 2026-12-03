@@ -41,6 +41,22 @@ describe('FactionConfigService', () => {
 
   // ---- attach ----
 
+  it('attach() carries the join code of an invite-only match in the body, trimmed', async () => {
+    const draft = { personaPreset: 'merchant', goals: [], hardConstraints: [], modelTier: 'SMALL' as const };
+    const withCode = svc.attach('game-1', draft, '  ABCDEFGH23456777 ');
+    const first = http.expectOne('/api/games/game-1/factions');
+    expect(first.request.body).toEqual({ ...draft, joinCode: 'ABCDEFGH23456777' });
+    expect(first.request.urlWithParams).not.toContain('ABCDEFGH23456777');
+    first.flush({ factionId: 'game-1:faction-1', gameId: 'game-1', seatId: 'faction-1' });
+    await withCode;
+
+    const without = svc.attach('game-1', draft, '   ');
+    const second = http.expectOne('/api/games/game-1/factions');
+    expect(second.request.body).toEqual(draft);
+    second.flush({ factionId: 'game-1:faction-1', gameId: 'game-1', seatId: 'faction-1' });
+    await without;
+  });
+
   it('attach() POSTs to /api/games/{gameId}/factions with owner header', async () => {
     const promise = svc.attach('game-1', {
       personaPreset: 'expansionist',

@@ -6,11 +6,12 @@
  *   BASE_URL=http://localhost:4200 node e2e/smoke.mjs
  *   VIEWPORT=390x844 SHOTS=/tmp/shots node e2e/smoke.mjs   # also save screenshots
  *
- * Flow: lobby -> sign in -> create match -> brief a Sovereign (claim a seat) ->
- * start -> spectate live as the owner (ticks + public events arrive, owner
+ * Flow: lobby -> sign in -> create an invite-only match (join code shown) ->
+ * brief a Sovereign (claim a seat) -> a guest claims a seat with the join code
+ * and is offered no match controls -> start -> spectate live as the owner (ticks + public events arrive, owner
  * WorldView renders) -> empire pages -> anonymous spectator (public data only)
- * -> replay -> demo -> 404. Exits non-zero on the first failed expectation or
- * on any uncaught page error.
+ * -> replay -> demo -> 404. Exits non-zero on the first failed expectation, on
+ * any uncaught page error, or on any Content-Security-Policy violation.
  */
 import { mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -38,13 +39,25 @@ const browser = await chromium.launch({
   args: ['--use-gl=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'],
 });
 const pageErrors = [];
+/** Every CSP violation any page reports (the server sends the policy). */
+const cspViolations = [];
+let sawCsp = false;
 async function newPage() {
   const ctx = await browser.newContext({
     viewport: { width: W, height: H },
     hasTouch: W < 768,
     reducedMotion: 'reduce',
   });
+  await ctx.exposeBinding('__scCsp', (_src, v) => cspViolations.push(v));
+  await ctx.addInitScript(() => {
+    document.addEventListener('securitypolicyviolation', (e) => {
+      window.__scCsp(`${e.violatedDirective} blocked ${e.blockedURI || 'inline'} (${e.sourceFile ?? ''}:${e.lineNumber ?? ''})`);
+    });
+  });
   const page = await ctx.newPage();
+  page.on('response', (r) => {
+    if (r.request().resourceType() === 'document' && r.headers()['content-security-policy']) sawCsp = true;
+  });
   page.on('pageerror', (e) => pageErrors.push(e.message));
   page.on('console', (m) => {
     if (m.type() === 'error' && !/Failed to load resource/.test(m.text())) pageErrors.push(m.text());
@@ -103,7 +116,17 @@ try {
   await dialog.locator('.sc-error').first().waitFor({ timeout: 5000 });
   expect(await dialog.locator('button[type=submit]').isDisabled(), 'invalid seed is rejected client-side');
   await dialog.locator('input[inputmode=numeric]').fill('');
+  expect(
+    (await dialog.getByRole('radio', { name: 'Invite only' }).getAttribute('aria-checked')) === 'true',
+    'a new match is invite only by default',
+  );
   await dialog.locator('button[type=submit]').click();
+  // Invite only: the join code is shown once before the match opens.
+  await dialog.getByText('Match created').waitFor();
+  const joinCode = (await dialog.locator('.code').textContent()).trim();
+  expect(/^[A-Z2-7]{16}$/.test(joinCode), 'the creator is shown the join code');
+  await shot(page, 'create-match-join-code');
+  await dialog.getByRole('button', { name: 'Open match' }).click();
   await page.waitForURL(/\/spectate\/[0-9a-f-]{36}/);
   const gameId = new URL(page.url()).pathname.split('/').pop();
   log(`created match ${gameId}`);
@@ -121,8 +144,36 @@ try {
   await page.locator('form button[type=submit]').click();
   await page.locator('.sc-notice--good').first().waitFor({ timeout: 8000 });
   expect(true, 'brief saved and seat claimed');
+  expect((await page.locator('.code-input').count()) === 0, 'the creator is never asked for the join code');
   await noHScroll(page, 'config');
   await shot(page, 'config-saved');
+
+  // 4b. A guest needs the join code to claim a seat, and gets no match controls.
+  const guest = await newPage();
+  await go(guest, '/login');
+  await guest.fill('#username-input', `${USER}-guest`);
+  await guest.keyboard.press('Enter');
+  await guest.waitForURL((u) => !u.pathname.startsWith('/login'));
+  await go(guest, `/config/${gameId}`);
+  await guest.locator('.code-input').waitFor();
+  await guest.locator('.code-input').fill('AAAAAAAAAAAAAAAA');
+  await guest.locator('form button[type=submit]').click();
+  await guest.getByText('That join code is not valid').waitFor({ timeout: 8000 });
+  expect(true, 'a wrong join code is refused with a clear message');
+  await shot(guest, 'config-guest-bad-code');
+  await guest.locator('.code-input').fill(joinCode);
+  await guest.locator('form button[type=submit]').click();
+  await guest.locator('.sc-notice--good').first().waitFor({ timeout: 8000 });
+  expect(true, 'the join code lets a guest claim a seat');
+  await go(guest, `/spectate/${gameId}`);
+  await guest.waitForSelector('app-match-strip');
+  await guest.waitForTimeout(1200);
+  expect(
+    (await guest.getByRole('button', { name: 'Start', exact: true }).count()) === 0,
+    'a seat owner who is not the creator is offered no match controls',
+  );
+  await shot(guest, 'spectate-guest');
+  await guest.context().close();
 
   // 5. My Sovereigns lists the seat.
   await go(page, '/me');
@@ -210,7 +261,8 @@ try {
   // 8. The brief is locked while the match runs.
   await go(page, `/config/${gameId}`);
   await page.locator('.sc-notice').first().waitFor();
-  expect(await page.locator('form button[type=submit]').isDisabled(), 'brief is locked while the match is running');
+  await page.getByText('Locked since the match started.').waitFor();
+  expect(await page.locator('form button[type=submit]').isDisabled(), 'brief is locked once the match has started');
   await shot(page, 'config-locked');
 
   // 9. Anonymous spectator: public data only.
@@ -271,6 +323,12 @@ try {
   await shot(page, 'not-found');
 
   expect(pageErrors.length === 0, `no page errors (${pageErrors.slice(0, 3).join(' | ')})`);
+  if (sawCsp || process.env.REQUIRE_CSP === '1') {
+    expect(sawCsp, 'the server sends a Content-Security-Policy with the app');
+  } else {
+    log('note: no Content-Security-Policy header seen (dev server?) - violation check is vacuous');
+  }
+  expect(cspViolations.length === 0, `no CSP violations (${cspViolations.slice(0, 3).join(' | ')})`);
   log('PASS');
 } catch (err) {
   console.error(`[smoke ${TAG}] FAIL after "${lastOk}": ${err.message.split('\n')[0]}`);

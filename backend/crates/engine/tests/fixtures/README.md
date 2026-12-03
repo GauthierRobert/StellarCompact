@@ -36,7 +36,7 @@ into a sidecar:
 
 | Sidecar | Overrides | Contents |
 |---|---|---|
-| `validator_reference.rust_golden.tsv` | individual verdicts of `validator_reference.tsv` | only the cases whose verdict changed: 790 of 18,095. The other 17,305 are still checked against the JVM, byte for byte |
+| `validator_reference.rust_golden.tsv` | individual verdicts of `validator_reference.tsv` | only the cases whose verdict changed: 6,405 of 18,095. The other 11,690 are still checked against the JVM, byte for byte |
 | `resolver_replay_reference.rust_golden.txt` | `resolver_replay_reference.txt` | per-tick hashes and events of the golden replay scenario (seed and flipped-seed runs) |
 | `resolver_differential_<name>.rust_golden.jsonl` | the outputs of `resolver_differential_<name>.jsonl` | per-tick state hash, events and per-step digests from the first diverging tick on. The recorded batches are still the input |
 
@@ -53,7 +53,7 @@ JVM recording otherwise, and a sidecar entry that merely repeats the JVM value f
   numbers went through a balance pass, so those pins are Rust-golden. The differential fixtures embed
   the *old* profile text; the tests migrate the `gas` → `gasGiant` key when loading it and every
   group the text lacks takes its documented default (the files themselves are untouched).
-- 17,305 of 18,095 validator verdicts.
+- 11,690 of 18,095 validator verdicts.
 - The resolver: nothing after the initial state. With the mechanics of
   `docs/game-design/11-rust-port-rule-fixes.md` §6 the very first tick differs (population growth has
   a floor, ships are built in the yard instead of appearing, routes pay, holds are timed), and once
@@ -68,7 +68,17 @@ JVM recording otherwise, and a sidecar entry that merely repeats the JVM value f
 | `large` | 0 of 200 | tick 0: espionage, interdiction, development, economy, events, hash | espionage must be affordable and loot is a capped transfer; a blockade needs a route in range and announces itself; hulls are built; growth floor |
 | `skirmish` | 0 of 200 | tick 0: development, economy, events, hash | `Colonize` needs the fleet there and the colony cost; hulls are built; growth floor |
 | `famine` | 0 of 200 | tick 0: development, economy, WONDER/ASCENSION sub-steps, hash | seeded attrition rounding; the hold timers; the state-bounding sweeps |
-| validator | 17,305 of 18,095 | — | by action: `ProposeTrade` 218, `BuildFleet` 193, `Colonize` 133, `Research` 81, `DemandTribute` 36, `Tribute` 36, `EstablishRoute` 36, `MoveFleet` 12, `DeclareWar` 9, `Build` 7, `Terraform` 6, `WithdrawTrade` 6, `AcceptTreaty` 4, `Explore` 3, `ProposeTreaty` 3, `AcceptTrade` 2, `DeclineTrade` 2, kinetic range 3 |
+| validator | 11,690 of 18,095 | — | 5,616 by the no-existence-oracle rule (below); the other 790 by action: `ProposeTrade` 218, `BuildFleet` 193, `Colonize` 133, `Research` 81, `DemandTribute` 36, `Tribute` 36, `EstablishRoute` 36, `MoveFleet` 12, `DeclareWar` 9, `Build` 7, `Terraform` 6, `WithdrawTrade` 6, `AcceptTreaty` 4, `Explore` 3, `ProposeTreaty` 3, `AcceptTrade` 2, `DeclineTrade` 2, kinetic range 3 |
+
+**No existence oracle (5,616 verdicts, 5,615 of them new overrides).** A rejection must not tell a
+rival's hidden object from a missing one (`docs/specs/agent-io-schema.md` §4), so the JVM's pair of
+answers — `TARGET_UNKNOWN` "does not exist" / `NOT_OWNED` "is not yours" — became one `NOT_OWNED`
+verdict with one message. The matrix names a rival's or a ghost fleet in a great many cases, hence
+the count: acting fleet of `MoveFleet` 3,332, `Colonize` 616, `Attack` 601, `Blockade` 510, `Raid`
+174; treaty references 144; offers answered 136 and withdrawn 67; and 36 `Attack`s on a fleet out of
+the attacker's reach, now `TARGET_UNKNOWN` whatever the diplomacy (one of them was already an
+override). Only the reason code and/or message moved in these cases — none became valid, none
+stopped being rejected. Regression: `tests/validation_no_existence_oracle.rs`.
 
 The verdicts that moved with the completed mechanics: `ProposeTrade` (an offer may not carry
 Influence, must be a real exchange and must not duplicate an open one), `EstablishRoute` (a lane, an

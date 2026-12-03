@@ -51,7 +51,7 @@ use crate::action::Action;
 use crate::compat::double_to_string;
 use crate::config::BalanceProfile;
 use crate::map::LaneNetwork;
-use crate::state::{Faction, FactionId, GameState, ResourceBundle};
+use crate::state::{Faction, FactionId, Fleet, FleetId, GameState, ResourceBundle};
 
 use super::{RejectionReason, ValidationResult};
 
@@ -203,6 +203,27 @@ enum TreatyVerb {
 
 fn reject(code: RejectionReason, message: String) -> ValidationResult {
     ValidationResult::reject(code, message)
+}
+
+/// The fleet `id` if — and only if — it is the actor's own.
+///
+/// A fleet is hidden state: no rule may tell "that fleet belongs to a rival" apart
+/// from "there is no such fleet", so every rule that takes one of the actor's
+/// fleets goes through this and answers a miss with [`not_your_fleet`].
+fn own_fleet<'a>(ctx: &Ctx<'a>, id: &FleetId) -> Option<&'a Fleet> {
+    ctx.state
+        .fleets
+        .get(id)
+        .filter(|fleet| fleet.owner == *ctx.actor)
+}
+
+/// The single not-owned-or-unknown rejection for a fleet the actor named as its
+/// own (`verb`: "move", "attack with", ...).
+fn not_your_fleet(id: &FleetId, verb: &str) -> ValidationResult {
+    reject(
+        RejectionReason::NotOwned,
+        format!("Fleet {id} is not one of your fleets; you can only {verb} a fleet you own."),
+    )
 }
 
 /// The shared opening of every faction-addressed action: not yourself, and the

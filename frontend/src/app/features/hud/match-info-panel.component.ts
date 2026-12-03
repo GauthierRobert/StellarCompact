@@ -102,9 +102,8 @@ export class MatchInfoPanelComponent {
     return (
       !this.session.isReplay() &&
       !this.session.isOwner() &&
-      st !== '' &&
-      st !== 'CONCLUDED' &&
-      st !== 'ARCHIVED'
+      // A seat can only be claimed before the match first starts.
+      (st === 'CREATED' || st === 'LOBBY')
     );
   });
 }

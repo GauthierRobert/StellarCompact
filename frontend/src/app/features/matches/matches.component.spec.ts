@@ -93,15 +93,47 @@ describe('MatchesComponent (lobby)', () => {
     expect(el.textContent).toContain('Match aaaaaaaa');
   });
 
-  it('offers match controls only to a seat owner or the creator', async () => {
+  it('offers match controls only to the creator, never to a mere seat owner', async () => {
     rest.fetchGameList.mockResolvedValue([game('aaaaaaaa-1', 'RUNNING')]);
     let el = await render();
     expect(el.textContent).not.toContain('Pause');
     fixture.destroy();
+    // Signed in and owning a seat is not enough: the server answers 403.
     authed.set(true);
+    myGames.set([{ gameId: 'aaaaaaaa-1', seatId: 'faction-1' } as MyGameView]);
+    el = await render();
+    expect(el.textContent).not.toContain('Pause');
+    expect(el.textContent).toContain('Your seat');
+    fixture.destroy();
     session.createdHere.mockReturnValue(true);
     el = await render();
     expect(el.textContent).toContain('Pause');
+  });
+
+  it('marks invite-only matches and offers a seat only before the start', async () => {
+    rest.fetchGameList.mockResolvedValue([
+      { ...game('aaaaaaaa-1', 'CREATED'), joinPolicy: 'invite' },
+      { ...game('bbbbbbbb-2', 'RUNNING', 9), joinPolicy: 'open' },
+    ]);
+    const el = await render();
+    const rows = Array.from(el.querySelectorAll('li')).filter((li) => li.textContent?.includes('Match '));
+    expect(rows[0].textContent).toContain('Invite only');
+    expect(rows[0].textContent).toContain('Claim a seat');
+    expect(rows[1].textContent).not.toContain('Invite only');
+    expect(rows[1].textContent).not.toContain('Claim a seat');
+  });
+
+  it('says who may control a match when the server refuses', async () => {
+    authed.set(true);
+    session.createdHere.mockReturnValue(true);
+    rest.fetchGameList.mockResolvedValue([game('aaaaaaaa-1', 'RUNNING')]);
+    rest.pauseGame.mockRejectedValue({ status: 403 });
+    const el = await render();
+    const pause = Array.from(el.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Pause');
+    pause!.click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    expect(el.textContent).toContain('Only the creator of match aaaaaaaa can pause it.');
   });
 });
 

@@ -114,12 +114,17 @@ pub(super) fn directed_offer(
     offer_id: &MarketOrderId,
     verb: &str,
 ) -> ValidationResult {
+    // An offer between two other factions is private: it gets the same answer as
+    // an id that names nothing, so its existence cannot be probed.
+    let not_addressed = || {
+        reject(
+            RejectionReason::NotOwned,
+            format!("No trade offer {offer_id} is addressed to you to {verb}."),
+        )
+    };
     if let Some(offer) = ctx.state.trade_offers.get(offer_id) {
         if offer.to != *ctx.actor {
-            return reject(
-                RejectionReason::NotOwned,
-                format!("Trade offer {offer_id} is not addressed to you to {verb}."),
-            );
+            return not_addressed();
         }
         if offer.is_expired(ctx.state.tick) {
             return expired(ctx, offer_id, offer.expires_tick);
@@ -135,18 +140,14 @@ pub(super) fn directed_offer(
         }
         return ValidationResult::Valid;
     }
-    let Some(offer) = ctx.state.market_orders.get(offer_id) else {
-        return reject(
-            RejectionReason::TargetUnknown,
-            format!("Trade offer {offer_id} does not exist."),
-        );
+    let Some(offer) = ctx
+        .state
+        .market_orders
+        .get(offer_id)
+        .filter(|offer| offer.addressee.as_ref() == Some(ctx.actor))
+    else {
+        return not_addressed();
     };
-    if offer.addressee.as_ref() != Some(ctx.actor) {
-        return reject(
-            RejectionReason::NotOwned,
-            format!("Trade offer {offer_id} is not addressed to you to {verb}."),
-        );
-    }
     if let Some(closed) = closed_offer(ctx, offer_id, offer) {
         return closed;
     }
@@ -280,30 +281,30 @@ pub(super) fn place_order(
 }
 
 pub(super) fn withdraw_offer(ctx: &Ctx<'_>, offer_id: &MarketOrderId) -> ValidationResult {
+    // Same single answer for "someone else's" and "no such offer".
+    let not_yours = || {
+        reject(
+            RejectionReason::NotOwned,
+            format!("No trade offer {offer_id} was proposed by you."),
+        )
+    };
     if let Some(offer) = ctx.state.trade_offers.get(offer_id) {
         if offer.from != *ctx.actor {
-            return reject(
-                RejectionReason::NotOwned,
-                format!("Trade offer {offer_id} was not proposed by you."),
-            );
+            return not_yours();
         }
         if offer.is_expired(ctx.state.tick) {
             return expired(ctx, offer_id, offer.expires_tick);
         }
         return ValidationResult::Valid;
     }
-    let Some(offer) = ctx.state.market_orders.get(offer_id) else {
-        return reject(
-            RejectionReason::TargetUnknown,
-            format!("Trade offer {offer_id} does not exist."),
-        );
+    let Some(offer) = ctx
+        .state
+        .market_orders
+        .get(offer_id)
+        .filter(|offer| offer.faction == *ctx.actor)
+    else {
+        return not_yours();
     };
-    if offer.faction != *ctx.actor {
-        return reject(
-            RejectionReason::NotOwned,
-            format!("Trade offer {offer_id} was not proposed by you."),
-        );
-    }
     if let Some(closed) = closed_offer(ctx, offer_id, offer) {
         return closed;
     }
@@ -398,18 +399,19 @@ pub(super) fn treaty_reference(
         TreatyVerb::Decline => ("decline", TreatyStatus::Proposed),
         TreatyVerb::Break => ("break", TreatyStatus::Active),
     };
-    let Some(treaty) = ctx.state.treaties.get(treaty_id) else {
-        return reject(
-            RejectionReason::TargetUnknown,
-            format!("Treaty {treaty_id} does not exist."),
-        );
-    };
-    if !treaty.parties.contains(ctx.actor) {
+    // A treaty (or a pending proposal) between other factions gets the same
+    // answer as an id that names nothing.
+    let Some(treaty) = ctx
+        .state
+        .treaties
+        .get(treaty_id)
+        .filter(|treaty| treaty.parties.contains(ctx.actor))
+    else {
         return reject(
             RejectionReason::NotOwned,
-            format!("You are not a party to treaty {treaty_id}."),
+            format!("You are not a party to any treaty {treaty_id}."),
         );
-    }
+    };
     if treaty.status != required {
         return reject(
             RejectionReason::Malformed,

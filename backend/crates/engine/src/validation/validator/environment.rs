@@ -8,7 +8,7 @@ use crate::state::{
 };
 
 use super::tech::{locked_behind, missing_prerequisites, prerequisites_met};
-use super::{Ctx, describe, reject};
+use super::{Ctx, describe, not_your_fleet, own_fleet, reject};
 use crate::resolve::development::terraform_ready;
 use crate::resolve::routes::{capacity, endpoints_serviceable, owned_count, route_id, setup_cost};
 use crate::resolve::shipyard::{fleets_of, has_parked_fleet, queued_at};
@@ -94,18 +94,11 @@ pub(super) fn colonize(ctx: &Ctx<'_>, planet: &PlanetId, via_fleet: &FleetId) ->
             format!("Cannot colonise unknown planet {planet}."),
         );
     };
-    let Some(fleet) = ctx.state.fleets.get(via_fleet) else {
-        return reject(
-            RejectionReason::TargetUnknown,
-            format!("Colony fleet {via_fleet} does not exist."),
-        );
+    // One outcome whether the fleet is a rival's or does not exist: a fleet id is
+    // hidden state, and telling the two apart would let an agent probe for it.
+    let Some(fleet) = own_fleet(ctx, via_fleet) else {
+        return not_your_fleet(via_fleet, "colonise with");
     };
-    if fleet.owner != *ctx.actor {
-        return reject(
-            RejectionReason::NotOwned,
-            format!("Fleet {via_fleet} is not yours to colonise with."),
-        );
-    }
     if host.owner.as_ref().is_some_and(|owner| owner != ctx.actor) {
         return reject(
             RejectionReason::NotOwned,
@@ -395,18 +388,9 @@ pub(super) fn move_fleet(
     path: &[SystemId],
     destination: &SystemId,
 ) -> ValidationResult {
-    let Some(fleet) = ctx.state.fleets.get(fleet_id) else {
-        return reject(
-            RejectionReason::TargetUnknown,
-            format!("Fleet {fleet_id} does not exist."),
-        );
+    let Some(fleet) = own_fleet(ctx, fleet_id) else {
+        return not_your_fleet(fleet_id, "move");
     };
-    if fleet.owner != *ctx.actor {
-        return reject(
-            RejectionReason::NotOwned,
-            format!("Fleet {fleet_id} is not under your control."),
-        );
-    }
     if !ctx.state.systems.contains_key(destination) {
         return reject(
             RejectionReason::TargetUnknown,

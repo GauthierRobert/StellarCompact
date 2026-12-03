@@ -695,8 +695,10 @@ describe('StompClientService', () => {
 });
 
 describe('StompClientService handshake credentials', () => {
+  afterEach(() => TestBed.resetTestingModule());
+
   it('sends the token in the STOMP CONNECT frame and never in the URL', () => {
-    const { service, http } = setup();
+    const { service, http } = buildService();
     service.connect({ gameId: 'game-1', accessToken: 'header.payload.signature' });
 
     const config = lastMockClient!.config;
@@ -705,16 +707,20 @@ describe('StompClientService handshake credentials', () => {
     expect(config.brokerURL).not.toContain('access_token');
     expect(config.brokerURL).not.toContain('header.payload.signature');
     expect(config.brokerURL).not.toContain('principal');
-    http.match(() => true).forEach((r) => !r.cancelled && r.flush({ events: [], nextFromTick: -1 }));
+    http.match(() => true).forEach((r) => {
+      if (!r.cancelled) r.flush({ events: [], nextFromTick: -1 });
+    });
   });
 
   it('an anonymous spectator sends no credential at all', () => {
-    const { service, http } = setup();
+    const { service, http } = buildService();
     service.connect({ gameId: 'game-1' });
 
     expect(lastMockClient!.config.connectHeaders).toEqual({});
     expect(lastMockClient!.config.brokerURL).not.toContain('access_token');
-    http.match(() => true).forEach((r) => !r.cancelled && r.flush({ events: [], nextFromTick: -1 }));
+    http.match(() => true).forEach((r) => {
+      if (!r.cancelled) r.flush({ events: [], nextFromTick: -1 });
+    });
   });
 });
 

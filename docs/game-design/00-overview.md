@@ -55,6 +55,6 @@ The *rules* are identical across sizes; only tick interval, map extent, faction 
 
 ## 6. Reading guide for implementers
 
-- The closed action set in **03** is the contract between agent and engine; implement it as a sealed type hierarchy.
+- The closed action set in **03** is the contract between agent and engine; it is implemented as a closed enum (`Action` in `stellar-engine`).
 - The determinism rules in `.claude/skills/game-engine-determinism` are mandatory for the resolver.
 - Numbers in these docs (costs, yields, timings) are **starting values for balancing**, not sacred. They live in a config file, never hardcoded, so they can be tuned without code changes.

@@ -331,7 +331,7 @@ Implemented contract (E9-02 — deterministic replay; game-design 07 §5; archit
   systems/fleets/stockpiles/tech ever leave the server.
 - **Determinism (principle 1).** Replay re-resolves through the pure resolver from `(seed, action
   log)`; no wall-clock, no unseeded RNG enters the engine. The engine stays pure; the REST/recording
-  seam is Spring-side. Frames carry `Cache-Control: no-store` (uniform with other game-state reads).
+  seam lives in the server crate (`stellar-server`, `matches::replay`). Frames carry `Cache-Control: no-store` (uniform with other game-state reads).
 
 ## Sovereign (agent) configuration
 

@@ -33,13 +33,16 @@ import {
   tileSide,
   tileUrl,
   tilesForBbox,
+  toRenderStar,
   type AggregateTileDto,
   type StarListTileDto,
   type TileAddress,
 } from './tile.service';
 import {
+  DITHER_MIN_SPAN_CELLS,
   MANAGER_CACHE_CAPACITY,
   TileManager,
+  ditherRepresentatives,
   tileBbox,
   viewKey,
   viewTransition,
@@ -513,6 +516,52 @@ describe('TileManager at galaxy scale', () => {
     await Promise.all(pending);
     expect(mgr.cacheSize).toBeLessThanOrEqual(MANAGER_CACHE_CAPACITY);
     expect(svc.cacheSize).toBeLessThanOrEqual(TILE_CACHE_CAPACITY);
+  });
+});
+
+describe('representative-star dithering (coarse aggregate tiles only)', () => {
+  const seed = 0x5eedn;
+  const render = (level: number, x: number, y: number) => {
+    const bbox = tileBbox({ level, x, y }, colossal.rMax);
+    const reps = summariseAggregate(seed, colossal, bbox).representatives.map((r) =>
+      toRenderStar({ localId: r.id, x: r.x, y: r.y, spectral: r.spectral, brightness: r.brightness, size: r.size }),
+    );
+    return { bbox, reps };
+  };
+
+  it('leaves the levels next to the star lists exactly where the catalog puts them', () => {
+    for (const level of [13, 12, 11]) {
+      const n = 2 ** level;
+      const { bbox, reps } = render(level, Math.floor(n * 0.56), Math.floor(n * 0.5));
+      expect((bbox.maxX - bbox.minX) / 50).toBeLessThanOrEqual(DITHER_MIN_SPAN_CELLS);
+      expect(reps.length).toBeGreaterThan(0);
+      expect(ditherRepresentatives(reps, bbox)).toBe(reps);
+    }
+  });
+
+  it('breaks the sampling lattice of coarse tiles, deterministically and inside the tile', () => {
+    const { bbox, reps } = render(3, 4, 4);
+    expect(reps.length).toBeGreaterThan(50);
+    const stride = (bbox.maxX - bbox.minX) / 16;
+    // Undithered, every star sits within one cell of a lattice point.
+    const offLattice = (v: number, min: number) => ((v - min) % stride) / stride;
+    expect(reps.every((s) => offLattice(s.x, bbox.minX) < 0.002)).toBe(true);
+    const out = ditherRepresentatives(reps, bbox);
+    expect(out).toEqual(ditherRepresentatives(reps, bbox));
+    expect(out.length).toBe(reps.length);
+    let spread = 0;
+    out.forEach((s, i) => {
+      expect(s.id).toBe(reps[i].id);
+      expect(s.starId).toBe(reps[i].starId);
+      expect(s.x).toBeGreaterThanOrEqual(bbox.minX);
+      expect(s.x).toBeLessThan(bbox.maxX);
+      expect(s.y).toBeGreaterThanOrEqual(bbox.minY);
+      expect(s.y).toBeLessThan(bbox.maxY);
+      expect(Math.abs(s.x - reps[i].x)).toBeLessThanOrEqual(stride / 2 + 1e-6);
+      expect(Math.abs(s.y - reps[i].y)).toBeLessThanOrEqual(stride / 2 + 1e-6);
+      if (offLattice(s.x, bbox.minX) > 0.05 && offLattice(s.x, bbox.minX) < 0.95) spread++;
+    });
+    expect(spread / out.length).toBeGreaterThan(0.7);
   });
 });
 

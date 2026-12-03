@@ -137,24 +137,58 @@ Tests: `backend/crates/orchestrator/tests/tick.rs`, `sovereign.rs`, `long_match.
   - `AggressiveScriptedSovereign` builds, colonises what its fleets stand on, researches the
     corvette doctrine, declares war **once**, moves a fleet into strike range and attacks.
 
+- **With the price list in the view (`rules`, built by `WorldViewBuilder::build_with_profile`) the
+  bots play the full rule set** and budget each tick so nothing they order is rejected: paid
+  colonies, producers placed by biome yield, Research Labs, Market Hub, Terraformer and terraform
+  steps, hulls from the yard (home guard; a war fleet for the aggressor, which attacks only what it
+  can outgun and capture), routes, trade offers and book orders, Trade Pacts, Alliances in wartime
+  with aid (`Tribute`) to allies, Ceasefires, one `Explore` per foreign faction met, blockades and
+  raids on sighted enemy routes. Without `rules` they keep the behaviour above.
+
 ## 5. Left as designed (and why)
 
-These were examined and deliberately not changed — they are design or balance decisions, not bugs.
+These were examined and deliberately not changed — they are design decisions, not bugs.
 
 | Behaviour | Why it was left |
 |---|---|
-| `BuildFleet`, `ProposeTrade`/`AcceptTrade`/`DeclineTrade`/`WithdrawTrade` and the `Terraform` action validate but have no resolution effect; `EstablishRoute` only announces | Unimplemented mechanics, not defects: there is no ship cost or build time in the balance profile to implement `BuildFleet` against. **Consequence: fleets cannot be replaced**, so wars burn out once the starting fleets are gone |
-| Victory hold-timers in the profile (`wonder.holdTicks`, `economic.orTopForTicks`, `kardashev.ascensionHoldTicks`) are not read | The conditions fire on the first qualifying tick. Implementing the timers changes when matches end; needs a design decision |
-| Domination can fire very early (a 60 % share of a small active map is a handful of systems) | Balance, as discussed in 08 §9.1 |
-| Under a non-Survival victory condition, a sole survivor does not win until the hard tick limit | 07 §1 lists "all rivals eliminated" under Survival only |
-| An open-ended treaty has no expiry, so its break penalty scales with an effectively infinite remaining duration | Formula from 04; needs a cap chosen by a designer |
-| Blockades and sabotage are permanent | No lifting rule is specified |
-| A new colony starts at population 0 and `floor((pop + 1) × growth)` keeps it there; colonising is free | Economy tuning |
-| Deficit attrition rounds up, so a one-ship fleet dies on the first deficit tick | Tuning of `deficitAttritionRate` |
 | `FirstContact` is per system, not per faction pair | Event semantics, harmless |
 | A terraformer has no `buildTimes` entry (`terraformerStep` is used) | By design (E1-08) |
+| `gainHonourTreaty` is validated but never awarded | 08 §3.2: needs a designer's rule for *when* a treaty counts as honoured |
+| `DemandTribute` only announces itself; paying is the target's free choice (`Tribute`) | A demand is diplomacy, not a rule |
+| A route's `kind` is recorded but all kinds pay the same | No per-kind rule is specified |
 
-## 6. Effect on the recorded fixtures
+Everything else this table used to list (ship building, trading, routes, terraforming, hold
+timers, the sole survivor, the break-penalty cap, lifting blockades and sabotage, colony cost and
+growth, attrition rounding) is now implemented — §6.
+
+## 6. Mechanics completed in Rust
+
+Every number below is a balance-profile key (`docs/specs/balance-config.md`, "Completed
+mechanics"). Tests: `backend/crates/engine/tests/resolve_mechanics.rs` (rule by rule),
+`resolve_fuzz.rs` (conservation, strict validation and replay under random orders),
+`backend/crates/orchestrator/tests/balance_sim.rs` (whole matches).
+
+| Mechanic | Rule |
+|---|---|
+| **BuildFleet** | Only at an owned system with an *active* Shipyard. The hull's cost (`shipyard.costs`) is paid when it is queued; it takes `shipyard.buildTimes` ticks; a system's yard holds `shipyard.maxQueuePerSystem` hulls. A finished hull joins the owner's lowest-id fleet parked there or founds a new one; at `shipyard.maxFleetsPerFaction` fleets it waits in dock until a fleet is parked there. A sabotaged yard pauses; a captured system scraps its queue (no refund). |
+| **Directed trade** | `ProposeTrade` records an offer (no Influence, a real exchange, no duplicate of an open one, at most `trade.maxOpenOffersPerFaction`); nothing is reserved. `AcceptTrade` settles both legs atomically through the ledger, or neither: a proposer who can no longer deliver voids the offer and loses `trade.reputationPenaltyFailedDelivery`; an acceptor who cannot pay leaves it open. A completed trade gives both sides `trade.reputationGainPerTrade` (up to `trade.reputationGainCap`) and emits `TradeCompleted`. `DeclineTrade` / `WithdrawTrade` close it; it expires after `expiresIn` (default `trade.offerDefaultTicks`, at most `trade.offerMaxTicks`). |
+| **Market order book** | `PlaceOrder` (new action) rests an anonymous limit order on the book of a Market Hub system the actor may trade at (its own, or a trade partner's). Each tick every `(hub, resource)` book is crossed by price-time priority; a match clears at the price of the order that rested first, for as much as the orders, the seller's goods and the buyer's funds allow, settled in `market.currency`. Orders rest `trade.orderDefaultTicks` unless given, `trade.maxOpenOrdersPerFaction` at most; `WithdrawTrade` cancels one. |
+| **EstablishRoute** | Between two lane-joined systems; the actor owns one end and the other is its own or a trade partner's (Trade Pact / Alliance). Costs `routes.setupCostPerVolume x volume` (volume at most `routes.maxVolume`); slots are `routes.baseRoutesPerFaction + routes.routesPerMarketHub x active hubs`. A working route yields `routes.yieldPerVolume x volume` per tick split over the resources it hauls, charges `routes.upkeepPerVolume`, and pays the partner at a foreign end `routes.partnerShare` of the yield. A route is suspended while its far end is neither the owner's nor a partner's and dropped when the owner holds neither end. |
+| **Blockade / Raid** | A blockade needs a hostile fleet in range of an endpoint, emits `RouteBlockaded`, stops the route's yield and **lifts by itself** on the first tick no hostile fleet sustains it. A raid takes that tick's cargo. |
+| **Terraform** | Needs `terraformingI`, a finished Terraformer on the planet that is not mid-step, and a rung left on `construction.terraformChain`. Each order pays `construction.terraformStepCost` for **one** step of `construction.buildTimes.terraformerStep` ticks; completion moves the biome one rung up and emits `PlanetTerraformed`. An idle Terraformer does nothing. |
+| **Victory holds** | The active condition must be *kept* for its hold (`domination.holdTicks`, `diplomatic.holdTicks`, `wonder.holdTicks`, `kardashev.ascensionHoldTicks`); starting a hold emits `VictoryImminent`, losing the condition or a change of holders resets it. The economic lead needs `economic.orTopMinShare` of the target for `economic.orTopForTicks`. **A sole survivor wins at once** under every condition. See 07. |
+| **Colonies** | `Colonize` needs the fleet in the system and `colonisation.cost x (1 + costGrowthPerSystem x (owned systems - 1))`. The colony starts with `colonisation.starterPopulation` and every planet of a fed system grows by at least `colonisation.minGrowthPerTick` until its cap. Every owned system yields `colonisation.systemBaseYield` whatever is built there; Energy, Minerals and Food *production* stops at `colonisation.storagePerSystem x owned systems` (trade, tribute and plunder are never capped). |
+| **Capture** | Winning an assault takes the system only if the fleet's attack power reaches `combat.captureMinAttackPower` (scouts and freighters cannot conquer). An owned system's population defends it: `population x combat.militiaDefensePerPop x combat.terrainDefenseMod` is added to its defence. |
+| **Treaties** | The break penalty is `penaltyBreakTreaty x enforcement weight x min(ticks remaining, diplomacy.reputation.breakPenaltyMaxTicks)`, so an open-ended treaty is no longer infinitely costly. Accepting a `CEASEFIRE` **ends the war** between its parties. |
+| **Sabotage** | A sabotaged building is back in service after `espionage.sabotageRepairTicks` ticks (0: never). |
+| **Attrition** | A stack loses `floor(count x deficitAttritionRate)` ships per deficit tick, and the fractional remainder is a seeded roll (gameSeed, tick, fleet) — a one-ship fleet no longer dies on the first deficit tick. |
+| **Elimination** | A faction with no system is eliminated when it has just lost its last one (its fleets are disbanded) or when it has no fleet left either: a nomad faction that never settled plays on while it has ships. |
+
+New `PublicEvent` kinds: `RouteBlockaded`, `TradeCompleted`, `PlanetTerraformed`,
+`VictoryImminent`. New action: `PlaceOrder`. New `GameState` fields are `#[serde(default)]`: a state
+recorded before them loads unchanged.
+
+## 7. Effect on the recorded fixtures
 
 The Java-recorded fixtures are kept as **inputs**; where the fixed engine produces different
 outputs, the expected outputs now live in Rust-golden sidecars. See

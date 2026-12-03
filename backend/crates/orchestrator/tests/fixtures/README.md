@@ -43,7 +43,7 @@ The header comment of each sidecar records how far the JVM recording is still re
 
 | Test | Input | Expected | Status |
 |---|---|---|---|
-| `views_match_the_jvm_on_every_recorded_state` | every recorded pre-tick state (1,032 ticks, 2,700+ views) | the JVM's view JSON | **JVM-exact**, once the fields appended since (`atWarWith`, `self.techResearching`, `laneNeighbours`, `hasActiveShipyard`, `buildings`, and on own planets `biome` / `hasTerraformer`) are set aside. The other appended sections (`shipBuilds`, `routes`, `tradeOffers`, `rules`, ...) are written only when non-empty, and are empty for every recorded state built without a profile |
+| `views_match_the_jvm_on_every_recorded_state` | every recorded pre-tick state (1,032 ticks, 2,700+ views) | the JVM's view JSON | **JVM-exact**, once the fields appended since (`atWarWith`, `self.techResearching`, `laneNeighbours`, `hasActiveShipyard`, `buildings`, on own planets `biome` / `hasTerraformer`, and `surveyed` on neighbours) are set aside. The other appended sections (`shipBuilds`, `routes`, `tradeOffers`, `rules`, ...) are written only when non-empty, and are empty for every recorded state built without a profile |
 | `recorded_states_hash_to_the_jvm_witnesses` | every recorded state | the JVM's state hashes | **JVM-exact** (state model, canonical form, hashing) |
 | `rust_built_scenarios_equal_the_jvm_built_ones` (`tests/matches.rs`) | the Rust scenario builders | the recorded initial states, lanes and adjacency | **JVM-exact** (galaxy generation, promotion) |
 | `headless_matches_reproduce_the_golden_matches_end_to_end` | the header of each recording | the sidecar | Rust-golden |

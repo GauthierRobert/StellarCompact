@@ -12,6 +12,23 @@ A match is configured with **one** primary victory condition. All are reachable 
 | **Survival / Last Standing** | you are the last faction with a capital after the tick limit, or all rivals are vassalised/eliminated | endurance + opportunism |
 | **Wonder** | you complete a galaxy Wonder (a very expensive multi-stage Monument project) and hold it for N ticks | long-game prestige + defence |
 
+**Holding, not touching.** A condition wins only once it has been *kept* for its hold time
+(`victory.domination.holdTicks`, `victory.diplomatic.holdTicks`, `victory.wonder.holdTicks`,
+`kardashev.ascensionHoldTicks`; the Influence target and Survival have none). The tick a hold starts
+the engine emits `VictoryImminent` (who, which condition, how many ticks are left) — the rest of the
+galaxy's cue to deny the leader. Losing the condition, or a change in who holds it, resets the
+clock. The economic "top Influence" variant needs the strict leader to hold at least
+`victory.economic.orTopMinShare` of the target for `victory.economic.orTopForTicks` ticks.
+
+**Last one standing.** Whatever the active condition, when elimination is enabled and a single
+faction is left in a match that began with several, it wins at once.
+
+**Hard tick limit.** At `victory.hardTickLimit` the top-scored surviving faction wins.
+
+Shipped values: `small-default` plays Domination at 55 % of the active systems held for 20 ticks,
+hard limit 400; `large-persistent` plays Survival to tick 5,000 (hard limit 8,000; Domination there
+would need 65 % for 60 ticks). Measured match lengths: 08, "Measured balance".
+
 Shared (alliance) conditions split the win by the alliance's pre-agreed victory-sharing rule — which is itself a negotiated term and a classic late-game betrayal trigger.
 
 ## 2. Scoring (for ranking, tournaments, and non-win outcomes)
@@ -21,6 +38,7 @@ Even without a clean victory (e.g. tick-limit reached), every Sovereign gets a *
 ## 3. Elimination, vassalage, and staying in the game
 
 - A faction that loses its **capital** and all colonies is **eliminated** (its Sovereign becomes a spectator for the rest of the match).
+  - A faction that owns no system *and never did this tick* (a nomad that has not settled yet) is eliminated only when it has no fleet left either.
   - Elimination is **terminal** and announced **once** (`FactionEliminated`, on the tick it happens). The faction's remaining fleets are disbanded on that tick, so it cannot colonise or conquer its way back in. An eliminated faction cannot win on points (the economic target and the hard-tick-limit leader are taken among the factions still in the game).
 - A faction may instead **capitulate into vassalage** to avoid elimination — staying alive, paying dues, and waiting for a chance to break free. This keeps "losing" players meaningfully in the story rather than abruptly out.
 - Eliminated-but-allied players still share in an alliance victory if their alliance wins — incentivising genuine teamwork over self-preservation.

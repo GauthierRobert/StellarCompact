@@ -59,3 +59,13 @@ The engine tracks **war exhaustion** (cumulative losses/upkeep strain) and surfa
 ## 8. Design intent recap
 
 Every military system has a built-in cost or risk — variance, attrition, occupation unrest, reputation, exhaustion — so that **force is powerful but never strictly dominant**. The strongest fleet in the galaxy still has to worry about who it can trade with, who will gang up on it, and whether the war it's winning is bankrupting it. That is the 50/50 balance with diplomacy made concrete.
+
+## 9. As implemented (rule summary)
+
+- **Ships are built**, not conjured: cost up front, build time, a queue per yard, a fleet cap (11 §6).
+- **Capture needs force.** A fleet takes a system only if its attack power reaches
+  `combat.captureMinAttackPower`, and the system's population fights
+  (`population x combat.militiaDefensePerPop x terrainDefenseMod`) beside garrison and platforms.
+- **Blockades lift** when no hostile fleet sustains them; **sabotage is repaired** after
+  `espionage.sabotageRepairTicks`; **attrition** takes `floor(count x rate)` ships plus a seeded
+  roll on the remainder.

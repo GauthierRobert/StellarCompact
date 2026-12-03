@@ -46,14 +46,14 @@ sqlx or any I/O crate (enforced by their `Cargo.toml`; reviewed in CI).
   client consumes: `camelCase` fields, enum constants in their existing spelling, the `Action`
   discriminator field `type`. Serde attributes pin these; contract tests assert them.
 - **Closed agent I/O:** agent output is parsed into the closed `Action` enum (unknown variants
-  and malformed payloads are rejected, never guessed), then validated by the engine
-  `ActionValidator` against authoritative state.
+  and malformed payloads are rejected, never guessed), then validated by the engine validator
+  (`stellar_engine::validation`) against authoritative state.
 - **Numbers live in config:** every gameplay constant comes from a balance profile
   (`crates/engine/balance/*.json`, embedded at compile time, overridable by path).
 - **Testing:** engine resolver is test-first with golden state-hash tests and replay tests;
   galaxy has cross-language golden vectors shared with the TypeScript client; server has
   router-level integration tests; persistence tests run against a real PostgreSQL when
-  `DATABASE_URL` is set.
+  `STELLAR_TEST_DATABASE_URL` is set.
 
 ## 4. Runtime architecture (server)
 

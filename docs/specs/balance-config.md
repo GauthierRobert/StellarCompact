@@ -223,6 +223,47 @@ on `GameState`, so it adds no state-hash surface and the replay contract is unch
   unchanged); only the `VictoryKind.ASCENSION` constant + the evaluator case are added. K also folds into the
   weighted ranking score via `kardashev.scoreWeight`.
 
+## Completed mechanics (game-design 11 §6)
+
+Every group below is optional in a profile file: an absent group or key takes the default noted, so
+profiles written before it still load. Both shipped profiles set every key.
+
+```
+shipyard:                                   # BuildFleet
+  costs:      { scout, freighter, corvette, cruiser, capital: ResourceBundle }
+  buildTimes: { <spec>: ticks > 0 }
+  fallbackCost / fallbackBuildTicks         # a spec with no entry
+  maxQueuePerSystem: >= 1                   # hulls one system's yard works on
+  maxFleetsPerFaction: >= 1                 # at the cap a hull waits in dock for a parked fleet
+trade:                                      # ProposeTrade / PlaceOrder
+  offerDefaultTicks, offerMaxTicks, maxOpenOffersPerFaction
+  reputationGainPerTrade, reputationGainCap, reputationPenaltyFailedDelivery
+  orderDefaultTicks, maxOpenOrdersPerFaction
+routes:                                     # EstablishRoute
+  yieldPerVolume, maxVolume
+  baseRoutesPerFaction, routesPerMarketHub  # route slots
+  setupCostPerVolume, upkeepPerVolume: ResourceBundle
+  partnerShare: [0,1]                       # what the partner at a foreign end also receives
+colonisation:
+  cost: ResourceBundle                      # the first colony
+  costGrowthPerSystem: >= 0                 # cost x (1 + g x (owned systems - 1)); default 0
+  starterPopulation, minGrowthPerTick       # a colony starts populated and always grows to its cap
+  systemBaseYield: ResourceBundle           # subsistence yield of every owned system; default zero
+  storagePerSystem: >= 0                    # E/M/F production stops at this x owned systems; 0 = unlimited
+combat.captureMinAttackPower                # an assault below it wins the battle but not the system
+combat.militiaDefensePerPop                 # population x this x terrainDefenseMod joins the defence; default 0
+construction.terraformStepCost: ResourceBundle   # one Terraform order = one paid step
+diplomacy.reputation.breakPenaltyMaxTicks   # caps "ticks remaining" in the break penalty
+espionage.sabotageRepairTicks               # a sabotaged building returns after this; 0 = never
+victory.domination.holdTicks, victory.diplomatic.holdTicks, victory.wonder.holdTicks,
+kardashev.ascensionHoldTicks                # the condition must be kept this long
+victory.economic.orTopForTicks, victory.economic.orTopMinShare   # the Influence-lead variant
+```
+
+The loader range-checks each (`backend/crates/engine/src/config/`); a broken range is a load error.
+The numbers the shipped profiles use, and what they were tuned against, are in game-design 08,
+"Measured balance".
+
 ## Rules
 - Two named profiles to ship: `small-default` and `large-persistent`.
 - The engine reads only from the active profile; no literal gameplay constants in code.

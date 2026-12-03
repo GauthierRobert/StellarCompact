@@ -470,3 +470,162 @@ the E10-05 floor did), and the victory reconciliation leaves all win lines exact
 documented them — now genuinely reachable because the map, not the number, was the blocker. Force
 still pays its built-in costs (variance, two-sided attrition, occupation unrest, reputation,
 exhaustion) per §2.
+
+---
+
+## 10. Measured balance (completed mechanics, Rust engine)
+
+Reproduce: `cd backend && cargo test --release -p stellar-orchestrator --test balance_sim -- --ignored --nocapture`
+(about six seconds). The light half of the same file runs in every `cargo test` and asserts the
+envelopes below on a small sample. Every match starts from the profile's real starting position
+(`progression.starterStockpile`, one home system, the starting fleets), is played by the two
+scripted bots (`S` = `ScriptedSovereign`, `A` = `AggressiveScriptedSovereign`; the lineup string is
+the seating order), and is checked every tick: strict validation of the state, resource
+conservation through the audit, and a bot asked twice gives the same answer.
+
+### 10.1 What was tuned, and why
+
+| Symptom measured | Change |
+|---|---|
+| No income before the first building: with paid colonies and hulls a faction could deadlock | `colonisation.systemBaseYield` 2 E / 2 M / 2 F / 0.5 T per owned system |
+| Stockpiles grew without bound in peaceful matches (tens of thousands by tick 300) | `colonisation.storagePerSystem` 600 (small) / 1500 (large): production stops at the cap |
+| The first faction to three systems snowballed | `colonisation.costGrowthPerSystem` 0.75 (small) / 0.25 (large) |
+| Any armed fleet took a home system on arrival; matches ended in ~10 ticks | `combat.militiaDefensePerPop` 0.35; `combat.captureMinAttackPower` 3 |
+| Domination fired on the first qualifying tick of a tiny map | `victory.domination` 0.55 held 20 ticks (small), 0.65 held 60 (large) |
+| Peaceful matches ran to tick 600 with nothing left to decide | `victory.hardTickLimit` 400 (small) |
+| Wars never ended | accepting a Ceasefire ends the war (rule, 11 §6) |
+
+### 10.2 `small-default` — 8 lineups x 5 seeds (40 matches, 4–6 bots)
+
+| match | ticks | ended by | winner(s) | eliminated | wealth/faction | peak stockpile | rejected/proposed |
+|---|---|---|---|---|---|---|---|
+| small-default SASA seed 7 | 401 | victory | S | 1 | 12336 | 7333 | 0/2160 |
+| small-default SASA seed 99 | 143 | victory | A | 2 | 19350 | 8975 | 0/835 |
+| small-default SASA seed 20260517 | 401 | victory | A | 1 | 9434 | 5400 | 0/2291 |
+| small-default SASA seed 31337 | 98 | victory | A | 2 | 17848 | 8982 | 0/574 |
+| small-default SASA seed 424242 | 243 | victory | A | 2 | 20677 | 8979 | 0/1308 |
+| small-default ASAS seed 7 | 131 | victory | A | 2 | 22812 | 10778 | 0/768 |
+| small-default ASAS seed 99 | 401 | victory | A | 1 | 10396 | 6600 | 0/2538 |
+| small-default ASAS seed 20260517 | 312 | victory | A | 2 | 18186 | 9000 | 0/1777 |
+| small-default ASAS seed 31337 | 92 | victory | S | 1 | 7781 | 4553 | 0/563 |
+| small-default ASAS seed 424242 | 122 | victory | SS | 0 | 8909 | 4787 | 0/688 |
+| small-default SSSS seed 7 | 401 | victory | S | 0 | 12402 | 6941 | 0/1793 |
+| small-default SSSS seed 99 | 401 | victory | S | 0 | 10527 | 6922 | 0/1759 |
+| small-default SSSS seed 20260517 | 401 | victory | S | 0 | 12293 | 8052 | 0/1750 |
+| small-default SSSS seed 31337 | 401 | victory | S | 0 | 9391 | 6878 | 0/1767 |
+| small-default SSSS seed 424242 | 401 | victory | S | 0 | 12507 | 6409 | 0/1776 |
+| small-default AAAA seed 7 | 401 | victory | A | 2 | 11592 | 10818 | 0/1872 |
+| small-default AAAA seed 99 | 401 | victory | A | 1 | 7311 | 4800 | 0/1984 |
+| small-default AAAA seed 20260517 | 401 | victory | A | 2 | 15962 | 7140 | 0/2407 |
+| small-default AAAA seed 31337 | 401 | victory | A | 2 | 10603 | 7883 | 0/1903 |
+| small-default AAAA seed 424242 | 401 | victory | A | 2 | 12741 | 7229 | 0/2056 |
+| small-default SSAA seed 7 | 401 | victory | A | 0 | 8896 | 6000 | 0/2002 |
+| small-default SSAA seed 99 | 98 | victory | A | 3 | 18467 | 7153 | 0/586 |
+| small-default SSAA seed 20260517 | 401 | victory | S | 0 | 9154 | 6888 | 0/1867 |
+| small-default SSAA seed 31337 | 96 | victory | A | 2 | 12607 | 7072 | 0/581 |
+| small-default SSAA seed 424242 | 116 | victory | A | 1 | 8910 | 5882 | 0/676 |
+| small-default SASAS seed 7 | 401 | victory | S | 1 | 11620 | 7629 | 0/2632 |
+| small-default SASAS seed 99 | 102 | victory | SSS | 0 | 5932 | 3737 | 0/736 |
+| small-default SASAS seed 20260517 | 129 | victory | A | 3 | 16767 | 10176 | 0/970 |
+| small-default SASAS seed 31337 | 106 | victory | A | 3 | 19282 | 10632 | 0/776 |
+| small-default SASAS seed 424242 | 401 | victory | A | 2 | 17234 | 10511 | 0/2487 |
+| small-default AASSA seed 7 | 401 | victory | A | 2 | 14991 | 8827 | 0/2733 |
+| small-default AASSA seed 99 | 401 | victory | S | 0 | 6442 | 6595 | 0/2261 |
+| small-default AASSA seed 20260517 | 401 | victory | A | 2 | 12775 | 7474 | 0/2358 |
+| small-default AASSA seed 31337 | 401 | victory | A | 2 | 14275 | 6613 | 0/2774 |
+| small-default AASSA seed 424242 | 103 | victory | SS | 0 | 6217 | 4787 | 0/730 |
+| small-default SASASA seed 7 | 401 | victory | S | 1 | 9337 | 7218 | 0/3109 |
+| small-default SASASA seed 99 | 102 | victory | SSS | 0 | 4653 | 3597 | 0/858 |
+| small-default SASASA seed 20260517 | 401 | victory | A | 1 | 6839 | 8207 | 0/3236 |
+| small-default SASASA seed 31337 | 304 | victory | A | 3 | 16894 | 11982 | 0/2631 |
+| small-default SASASA seed 424242 | 401 | victory | S | 2 | 12983 | 8636 | 0/3129 |
+
+- **Match length:** min 92 / p25 122 / median 401 / p75 401 / max 401. 16 of 40 matches end by
+  domination or last-one-standing between ticks 92 and 312; 24 run to the hard limit (tick 400) and
+  are decided on score. Every match concludes inside the 150–450 target window or earlier; the
+  early endings (ticks 92–143) are aggressor rushes on small maps and allied blocs of `S` bots
+  reaching the shared domination share.
+- **Win share by bot kind** (a shared alliance win counts once per winner): `A` 24, `S` 22.
+  All-`S` and all-`A` lineups are decided on score at the limit; in mixed lineups either kind wins.
+- **Economy:** mean final wealth per faction 4,650–22,800; peak single stockpile 3,600–12,000. It
+  grows through the match and is bounded by storage (no runaway).
+- **Wars** are sustainable and costly: 4,400 battles and 3,219 captures over 40 matches against
+  9,241 hulls ordered; 51 eliminations.
+- **Rejections:** 0 of all proposed actions — the bots read the price list and never nag.
+
+### 10.3 `large-persistent` — first 2,000 ticks of 6 matches
+
+| match | ticks | ended by | winner(s) | eliminated | wealth/faction | peak stockpile | rejected/proposed |
+|---|---|---|---|---|---|---|---|
+| large-persistent SASA seed 7 | 2000 | tick budget |  | 0 | 23117 | 49393 | 0/8861 |
+| large-persistent SASA seed 99 | 2000 | tick budget |  | 1 | 30944 | 59076 | 0/8399 |
+| large-persistent SSAA seed 7 | 2000 | tick budget |  | 0 | 23158 | 39085 | 0/8765 |
+| large-persistent SSAA seed 99 | 2000 | tick budget |  | 2 | 46913 | 43165 | 0/9019 |
+| large-persistent SASASA seed 7 | 2000 | tick budget |  | 0 | 21748 | 47320 | 0/14203 |
+| large-persistent SASASA seed 99 | 2000 | tick budget |  | 1 | 18386 | 79787 | 0/13575 |
+
+None concludes in the window: the profile plays Survival to tick 5,000 by design. Wealth per
+faction stays in the tens of thousands (storage 1,500 per system), wars are rarer and slower
+(hulls take 8–30 ticks).
+
+### 10.4 Event and action histograms
+
+| Event | small (40 matches) | large (6 x 2,000 ticks) |
+|---|---|---|
+| `AllianceFormed` | 26 | 7 |
+| `BattleResolved` | 4400 | 529 |
+| `ColonyFounded` | 599 | 99 |
+| `FactionEliminated` | 51 | 4 |
+| `FirstContact` | 258 | 46 |
+| `PlanetTerraformed` | 210 | 43 |
+| `RouteBlockaded` | 109 | 23 |
+| `RouteEstablished` | 234 | 39 |
+| `RouteRaided` | 189 | 1476 |
+| `SystemCaptured` | 3219 | 442 |
+| `TechUnlocked` | 1262 | 270 |
+| `TradeCompleted` | 149 | 574 |
+| `TreatyBroken` | 14 | 0 |
+| `TreatySigned` | 252 | 49 |
+| `VictoryAchieved` | 46 | 0 |
+| `VictoryImminent` | 91 | 0 |
+| `WarDeclared` | 120 | 17 |
+
+| Action accepted | small | large |
+|---|---|---|
+| `AcceptTrade` | 149 | 574 |
+| `AcceptTreaty` | 252 | 49 |
+| `Attack` | 4205 | 526 |
+| `Blockade` | 159 | 38 |
+| `BreakTreaty` | 14 | 0 |
+| `Build` | 14430 | 2786 |
+| `BuildFleet` | 9241 | 1324 |
+| `Colonize` | 646 | 106 |
+| `DeclareWar` | 129 | 18 |
+| `DeclineTrade` | 432 | 24 |
+| `DeclineTreaty` | 1724 | 2983 |
+| `DemandTribute` | 390 | 700 |
+| `Espionage` | 929 | 899 |
+| `EstablishRoute` | 242 | 41 |
+| `Explore` | 258 | 46 |
+| `Hold` | 27942 | 45385 |
+| `MoveFleet` | 3321 | 481 |
+| `PlaceOrder` | 72 | 28 |
+| `ProposeTrade` | 581 | 598 |
+| `ProposeTreaty` | 2152 | 3047 |
+| `Raid` | 208 | 1476 |
+| `Research` | 1323 | 279 |
+| `SendMessage` | 263 | 48 |
+| `Terraform` | 213 | 46 |
+| `Tribute` | 426 | 1320 |
+
+All 17 event kinds occur. 25 of the 26 action types occur; the exception is `WithdrawTrade`: the
+bots answer every offer on the tick after it is made, so none lingers to be withdrawn (the action
+is covered by the engine tests).
+
+### 10.5 Open balance questions
+
+- 60 % of small matches are decided on score at the hard limit; peaceful lineups never reach
+  Domination. A lower share, or an economic condition, would end them earlier.
+- Mixed small maps can still end before tick 100 when an aggressor's neighbour is weak.
+- Reputation can be farmed by many small trades up to `trade.reputationGainCap`.
+- `RouteRaided` dominates the large profile's event stream (a parked raider raids every 6 ticks).

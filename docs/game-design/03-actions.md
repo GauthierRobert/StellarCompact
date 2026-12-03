@@ -1,10 +1,10 @@
 # Game Design 03 — Actions Catalog (the closed action set)
 
-This is **the contract between Sovereign and Engine**. Every move a Sovereign can make is one of these typed actions. The set is **closed** (a sealed hierarchy in code) so the resolver handles every case exhaustively and the agent's output schema is fully constrained. Anything not in this list cannot happen.
+This is **the contract between Sovereign and Engine**. Every move a Sovereign can make is one of these typed actions. The set is **closed** (the `Action` enum in the `stellar-engine` crate) so the resolver handles every case exhaustively and the agent's output schema is fully constrained. Anything not in this list cannot happen.
 
 Each action lists: who may issue it, required fields, validation rules, and resolution effect. Invalid actions are rejected with a reason; the Sovereign gets **one** re-prompt, then idles for that action.
 
-> Notation: fields are conceptual, not Java. The concrete JSON schema lives in `docs/specs/agent-io-schema.md`.
+> Notation: fields are conceptual, not Rust. The concrete JSON schema lives in `docs/specs/agent-io-schema.md`.
 
 ## A. Environment actions (agent ↔ world)
 
@@ -26,12 +26,12 @@ Each action lists: who may issue it, required fields, validation rules, and reso
 - **Resolves:** unlocks the tech after research time, applying its multipliers/unlocks (see 06).
 
 ### Terraform(planet)
-- **Requires:** owned planet with a Terraformer; sustained Energy upkeep.
-- **Resolves:** advances the planet's biome one step toward habitable over many ticks (Toxic→Arid→Terran…), raising yields and population cap.
+- **Requires:** owned planet with a finished Terraformer that is not mid-step; the per-step cost (`construction.terraformStepCost`).
+- **Resolves:** one order pays for and starts **one** biome step (Toxic→Arid→Terran…), which completes after `terraformerStep` ticks (`PlanetTerraformed`), raising yields and population cap. The next step needs a new order.
 
 ### BuildFleet(system, shipSpec)
-- **Requires:** owned system with a Shipyard; Minerals + Tech per ship; population to crew.
-- **Resolves:** adds ships to a fleet at that system after build time. Ship tiers gated by tech.
+- **Requires:** owned system with an active Shipyard, room in its build queue, the hull's cost (`shipyard.costs`, paid up front) and a fleet slot or a fleet in dock.
+- **Resolves:** the hull launches after its build time and joins the owner's fleet parked there, or founds a new one. A sabotaged yard pauses; a captured one scraps its queue.
 
 ### MoveFleet(fleet, viaRoute|viaLane, destination)
 - **Requires:** fleet under faction control; a path of lanes/routes to destination; Energy for the move.
@@ -50,6 +50,10 @@ Each action lists: who may issue it, required fields, validation rules, and reso
 ### ProposeTrade(toFaction, give, receive, [expiresIn])
 - **Requires:** the `give` resources/assets are owned and currently unencumbered.
 - **Resolves:** creates a **pending offer**. If the target issues `AcceptTrade` before expiry, the engine escrows and executes atomically. Either side may `Withdraw`/decline.
+
+### PlaceOrder(hub, side, resource, [quantity], [price], [expiresIn])
+- **Requires:** a Market Hub system the actor owns or may trade at through a Trade Pact / Alliance; a free order slot.
+- **Resolves:** rests an anonymous limit order on that hub's book. Books are crossed every tick by price-time priority; fills settle in the market currency. `WithdrawTrade` cancels it.
 
 ### AcceptTrade(offerId) / DeclineTrade(offerId) / WithdrawTrade(offerId)
 - **Resolves:** completes, rejects, or cancels a pending trade. Acceptance triggers escrowed settlement.

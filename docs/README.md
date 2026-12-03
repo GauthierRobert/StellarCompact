@@ -14,12 +14,13 @@ Read 00 → 07 in order:
 - 07 Victory, scoring & match lifecycle
 
 ## Architecture — `architecture/`
-- 01 System overview (modules, trust boundaries, Java 25 usage)
+- 01 System overview (crates, trust boundaries)
 - 02 **Galaxy scale** — billions of stars at Google-Maps performance (the headline technical strategy)
 - 03 Agent runtime & tick orchestration
+- 04 **Rust backend** — ADR + conventions for the Cargo workspace under `backend/` (the authoritative description of the backend)
 
 ## Specs (contracts, no code) — `specs/`
-- agent-io-schema · rest-api · websocket-protocol · data-model · balance-config
+- agent-io-schema · rest-api · websocket-protocol · data-model · balance-config · procedural-catalog-algorithm
 
 ## Harness — `../.claude/`
 - skills/ (read the matching one before coding an area)

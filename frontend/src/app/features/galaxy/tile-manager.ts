@@ -14,7 +14,7 @@ import {
   type TileBbox,
   type TilePayloadDto,
 } from './tile.service';
-import { shapeForRMax, type GalaxyShape } from './catalog-generator';
+import { CATALOG_CONSTANTS, REP_GRID, shapeForRMax, type GalaxyShape } from './catalog-generator';
 import type { RenderAggregate, RenderStar } from './render-model';
 
 /**
@@ -149,6 +149,47 @@ function inside(b: TileBbox, x: number, y: number): boolean {
   return x >= b.minX && x < b.maxX && y >= b.minY && y < b.maxY;
 }
 
+/**
+ * Aggregate tiles wider than this many placement cells sample their
+ * representative stars from a lattice sparser than one cell in 2.5 — drawn at
+ * their true positions those samples read as a regular grid of dots.
+ */
+export const DITHER_MIN_SPAN_CELLS = 40;
+
+/**
+ * De-grid the representative stars of a COARSE aggregate tile for drawing.
+ *
+ * The server samples representatives from a 16x16 lattice of placement cells
+ * (see `summariseAggregate`). Near the star-list levels the lattice covers most
+ * cells and the stars look naturally scattered; many levels up, the lattice
+ * stride is thousands of cells while each star sits within one 50-unit cell of
+ * its lattice point, so the sample is visibly a grid. At that scale a pixel
+ * spans hundreds of cells and a single star's position carries no information,
+ * so each star is displaced by a stable, id-seeded offset of up to half a
+ * lattice stride (kept inside the tile). Tiles at or below
+ * DITHER_MIN_SPAN_CELLS are returned untouched: from there down every star is
+ * drawn exactly where the catalog puts it, all the way to the star lists.
+ */
+export function ditherRepresentatives(
+  stars: readonly RenderStar[],
+  bbox: TileBbox,
+): readonly RenderStar[] {
+  const side = bbox.maxX - bbox.minX;
+  if (stars.length === 0 || side / CATALOG_CONSTANTS.CELL_SIZE <= DITHER_MIN_SPAN_CELLS) {
+    return stars;
+  }
+  const stride = side / REP_GRID;
+  const hi = side * (1 - 1e-9);
+  return stars.map((st) => {
+    // Two decorrelated unit values from the stable per-star hash.
+    const u = (Math.imul(st.id ^ 0x9e3779b9, 0x85ebca6b) >>> 0) / 4294967296;
+    const v = (Math.imul(st.id ^ 0x7f4a7c15, 0xc2b2ae35) >>> 0) / 4294967296;
+    const dx = Math.min(hi, Math.max(0, st.x - bbox.minX + (u - 0.5) * stride));
+    const dy = Math.min(hi, Math.max(0, st.y - bbox.minY + (v - 0.5) * stride));
+    return { ...st, x: bbox.minX + dx, y: bbox.minY + dy };
+  });
+}
+
 /** World footprint of a tile address (mirrors the server's tile bounds). */
 export function tileBbox(a: TileAddress, rMax: number): TileBbox {
   const side = (2 * rMax) / 2 ** a.level;
@@ -219,7 +260,7 @@ export class TileManager {
         : {
             // An aggregate tile: its density glow plus its representative stars
             // (real catalog stars — the same ids the star lists below carry).
-            stars: (payload.stars ?? []).map(toRenderStar),
+            stars: ditherRepresentatives((payload.stars ?? []).map(toRenderStar), payload.bbox),
             aggregates: toRenderAggregates(payload),
             bbox: payload.bbox,
           };

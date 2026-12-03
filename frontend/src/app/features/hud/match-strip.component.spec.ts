@@ -49,6 +49,7 @@ describe('MatchStripComponent — spectator delay indicator', () => {
     return fixture.nativeElement as HTMLElement;
   }
   const chip = (el: HTMLElement): HTMLElement | null => el.querySelector('[data-testid="spectator-delay"]');
+  const label = (el: HTMLElement): string | undefined => chip(el)?.querySelector('.delay-long')?.textContent?.trim();
 
   beforeEach(() => {
     session.isReplay.set(false);
@@ -71,7 +72,10 @@ describe('MatchStripComponent — spectator delay indicator', () => {
   it('shows "Delayed N ticks" when the summary reports a delay', () => {
     session.summary.set(summary({ spectatorDelayTicks: 5 }));
     const el = render();
-    expect(chip(el)?.textContent?.trim()).toBe('Delayed 5 ticks');
+    expect(label(el)).toBe('Delayed 5 ticks');
+    expect(chip(el)?.getAttribute('aria-label')).toBe('Delayed 5 ticks');
+    // The compact form a phone-width strip shows instead.
+    expect(chip(el)?.querySelector('.delay-short')?.textContent?.trim()).toBe('−5T');
     expect(chip(el)?.getAttribute('title')).toContain('5 ticks behind');
     // A delayed heartbeat's age is not a latency: no "ms" read-out next to the tick.
     expect(el.querySelector('.tick-sub')).toBeNull();
@@ -82,7 +86,7 @@ describe('MatchStripComponent — spectator delay indicator', () => {
     session.status.set('PAUSED');
     ownerView.view.set({ self: { stockpiles: { energy: 1, minerals: 1, food: 1, tech: 1, influence: 1 } } });
     const el = render();
-    expect(chip(el)?.textContent?.trim()).toBe('Delayed 1 tick');
+    expect(label(el)).toBe('Delayed 1 tick');
     expect(chip(el)?.getAttribute('title')).toContain('Your own Sovereign view is live');
   });
 

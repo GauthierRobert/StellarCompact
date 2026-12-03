@@ -1038,8 +1038,44 @@ fn the_price_list_is_public_configuration_and_the_observers_own_state() {
                 &profile,
             )
             .unwrap();
+            // `roughStrength` is the one neighbour field a profile changes:
+            // the population, times the public last-stand multiplier while
+            // the system is the only one its owner holds (system counts are
+            // public: every colony and capture is announced).
+            let mut priced_view = strip(serde_json::to_value(&full).unwrap());
+            for (seen, bare) in full.neighbours.iter().zip(&plain.neighbours) {
+                let system = &world.state.systems[&seen.system_id];
+                let last = system.owner.as_ref().is_some_and(|owner| {
+                    world
+                        .state
+                        .systems
+                        .values()
+                        .filter(|s| s.owner.as_ref() == Some(owner))
+                        .count()
+                        == 1
+                });
+                let scale = if last {
+                    profile.combat.last_stand_militia_mod
+                } else {
+                    1.0
+                };
+                assert_eq!(
+                    f64::from(seen.rough_strength),
+                    (f64::from(bare.rough_strength) * scale).floor(),
+                    "case {case}: {me} strength of {}",
+                    seen.system_id
+                );
+            }
+            for (seen, bare) in priced_view["neighbours"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .zip(&plain.neighbours)
+            {
+                seen["roughStrength"] = bare.rough_strength.into();
+            }
             assert_eq!(
-                strip(serde_json::to_value(&full).unwrap()),
+                priced_view,
                 serde_json::to_value(&plain).unwrap(),
                 "case {case}: {me}"
             );

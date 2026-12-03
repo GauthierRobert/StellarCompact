@@ -20,7 +20,10 @@ use stellar_engine::state::GameStatus;
 use stellar_server::{
     AppState, Settings,
     matches::MatchStore,
-    stomp::{frame::Command, topics},
+    stomp::{
+        frame::{Command, Frame},
+        topics,
+    },
 };
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -412,11 +415,28 @@ fn key(event: &Value) -> (i64, i64, String, String) {
     )
 }
 
-async fn spectate(server: &TestServer, id: &str) -> (Recorder, JoinHandle<()>) {
+/// A spectator on the three public topics. `quiet`: the match is not publishing, so the
+/// subscriptions are confirmed by a receipt round trip before this returns (nothing of what
+/// follows can be missed). A match that is already running may deliver a message before a
+/// receipt, so there everything that arrives is simply recorded.
+async fn spectate(server: &TestServer, id: &str, quiet: bool) -> (Recorder, JoinHandle<()>) {
     let mut client = StompClient::connect(&server.ws_url(&format!("gameId={id}"))).await;
-    client.subscribe_ok("ticks", &topics::ticks(id)).await;
-    client.subscribe_ok("events", &topics::events(id)).await;
-    client.subscribe_ok("overlay", &topics::overlay(id)).await;
+    for (name, destination) in [
+        ("ticks", topics::ticks(id)),
+        ("events", topics::events(id)),
+        ("overlay", topics::overlay(id)),
+    ] {
+        client
+            .send(
+                &Frame::new(Command::Subscribe)
+                    .header("id", name)
+                    .header("destination", destination),
+            )
+            .await;
+    }
+    if quiet {
+        client.sync().await;
+    }
     Recorder::spawn(client)
 }
 
@@ -452,7 +472,7 @@ async fn delayed_stream(kind: &str, state: AppState) {
     let created = app.summary(&id).await;
     assert_eq!(created["spectatorDelayTicks"], DELAY, "{kind}: {created}");
 
-    let (spectator, _s) = spectate(&server, &id).await;
+    let (spectator, _s) = spectate(&server, &id, true).await;
     let mut owner = StompClient::connect_as(
         &server.ws_url(&format!("gameId={id}")),
         &server.token("bob"),
@@ -503,7 +523,7 @@ async fn delayed_stream(kind: &str, state: AppState) {
         }
         if before.next >= 12 && late.is_none() {
             // A spectator who connects mid-match starts from the delayed head too.
-            late = Some(spectate(&server, &id).await);
+            late = Some(spectate(&server, &id, false).await);
         }
         // Well past the delay, with enough samples — however slow the store makes a pass.
         if (before.next >= 25 && samples >= 8) || before.next >= 150 {
@@ -761,7 +781,7 @@ async fn across_restarts(kind: &str, store: &Arc<dyn MatchStore>, settings: &Set
         before,
         "{kind}: the rebuilt public view is the one that was being served"
     );
-    let (spectator, _s) = spectate(&server, &id).await;
+    let (spectator, _s) = spectate(&server, &id, true).await;
     let seen_before: Vec<_> = second.all_events(&id, 1000).await.iter().map(key).collect();
     assert!(
         seen_before.iter().all(|e| e.0 <= at.public_last()),
@@ -793,7 +813,7 @@ async fn across_restarts(kind: &str, store: &Arc<dyn MatchStore>, settings: &Set
     stop(&second).await;
     let third_server = TestServer::start_state(state_on(store, settings)).await;
     let third = App::new(third_server.state.clone());
-    let (resumed, _r) = spectate(&third_server, &id).await;
+    let (resumed, _r) = spectate(&third_server, &id, true).await;
     third.state.matches.boot().await;
     if paused["status"] == "PAUSED" {
         let at = head(&third, &id).await;

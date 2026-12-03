@@ -50,8 +50,10 @@ const RES_LABEL: Record<ResourceKey, string> = {
         }
       </span>
       @if (delayTicks(); as n) {
-        <span class="sc-chip sc-chip--warn delay" data-testid="spectator-delay" [title]="delayTitle()">
-          Delayed {{ n }} {{ n === 1 ? 'tick' : 'ticks' }}
+        <span class="sc-chip sc-chip--warn delay" data-testid="spectator-delay" [title]="delayTitle()"
+          [attr.aria-label]="'Delayed ' + n + (n === 1 ? ' tick' : ' ticks')">
+          <span class="delay-long" aria-hidden="true">Delayed {{ n }} {{ n === 1 ? 'tick' : 'ticks' }}</span>
+          <span class="delay-short" aria-hidden="true">−{{ n }}T</span>
         </span>
       }
 
@@ -147,6 +149,9 @@ const RES_LABEL: Record<ResourceKey, string> = {
         flex-shrink: 0;
         white-space: nowrap;
       }
+      .delay-short {
+        display: none;
+      }
       .spacer {
         flex: 1;
       }
@@ -226,8 +231,12 @@ const RES_LABEL: Record<ResourceKey, string> = {
         }
         .ident,
         .fit,
-        .back {
+        .back,
+        .delay-long {
           display: none;
+        }
+        .delay-short {
+          display: inline;
         }
         .tick {
           border: 0;

@@ -312,6 +312,35 @@ export interface RenderSectors {
   readonly cells: readonly RenderSector[];
 }
 
+/** One planet of a {@link RenderSystem} (data from the catalog roster). */
+export interface RenderPlanet {
+  /** Orbit index, innermost = 0. */
+  readonly orbit: number;
+  /** Biome index into `SYSTEM_BIOMES` (system-layout.ts). */
+  readonly biome: number;
+  /** Size class 0..2 (small, medium, large). */
+  readonly size: number;
+}
+
+/**
+ * A star drawn as a place once it is large on screen: an HDR sun, its orbits
+ * and its planets. Built by the component for the few stars near the view
+ * centre at system zoom, from the procedural roster the server derives for
+ * that star (`GET /api/galaxy/{seed}/system/{id}`) — never invented here. A
+ * star whose roster has not arrived yet has no planets.
+ */
+export interface RenderSystem {
+  /** Small stable per-star number (RenderStar.id) — animation phases. */
+  readonly id: number;
+  readonly x: number;
+  readonly y: number;
+  /** Spectral palette index (0=O .. 6=M). */
+  readonly k: number;
+  /** Perceptual size ~0.3..1.4. */
+  readonly sz: number;
+  readonly planets: readonly RenderPlanet[];
+}
+
 /** A trade-lane overlay segment (world endpoints already resolved). */
 export interface RenderRoute {
   readonly id: string;
@@ -368,6 +397,11 @@ export interface RenderScene {
    * legacy behaviour (no veil). See {@link RenderFog}.
    */
   readonly fog?: RenderFog;
+  /**
+   * Stars to draw as systems (sun + orbits + planets), nearest the view centre
+   * first. Only present at system zoom; empty/undefined otherwise.
+   */
+  readonly systems?: readonly RenderSystem[];
   /** Galaxy radius (world units) for the nebula glow + dust arms. */
   readonly rMax: number;
 }
@@ -412,4 +446,9 @@ export interface GalaxyDrawLayer {
   draw(scene: RenderScene, view: ViewTransform, timeSeconds: number): void;
   /** Release GPU/canvas resources. */
   dispose(): void;
+  /**
+   * True while the layer still has deferred work (a progressive bake, a
+   * cross-fade): the host keeps requesting frames even when nothing animates.
+   */
+  readonly busy?: boolean;
 }

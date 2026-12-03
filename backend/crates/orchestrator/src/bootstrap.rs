@@ -428,8 +428,25 @@ fn place_homes(
     };
     match fair() {
         Some(homes) if homes.len() == faction_count => homes,
-        _ => separated_pick(graph, faction_count, separation),
+        _ => separated_pick(seed, graph, faction_count, separation, hp),
     }
+}
+
+/// Whether a star clears the starting-economy floor of the fairness guard
+/// (`homePlacement.minHomePlanetCount`, `minHomeBiomeYield`), whatever its
+/// biomes.
+fn clears_economy_floor(
+    seed: GameSeed,
+    star: StarId,
+    hp: &stellar_engine::config::HomePlacement,
+) -> bool {
+    let system = system::generate(seed, star);
+    let planets = usize::try_from(hp.min_home_planet_count)
+        .unwrap_or(1)
+        .max(1);
+    // A roster's summed base yield is a small number: `i32` holds it.
+    let base_yield = i32::try_from(system.aggregate_base_yield()).map_or(f64::MAX, f64::from);
+    system.planets.len() >= planets && base_yield >= hp.min_home_biome_yield
 }
 
 fn sorted_ids(graph: &LaneGraph) -> Vec<StarId> {
@@ -438,29 +455,49 @@ fn sorted_ids(graph: &LaneGraph) -> Vec<StarId> {
     ids
 }
 
-fn separated_pick(graph: &LaneGraph, faction_count: usize, min_separation: u32) -> Vec<StarId> {
+/// The pick when the fairness guard finds no set: homes in ascending id
+/// order, each at least `min_separation` hops from the ones already chosen,
+/// taken first among the stars that clear the guard's starting-economy floor
+/// (so no seat starts on a barren one-planet system while a viable star is
+/// free), then among the rest; whatever is still missing is filled without the
+/// separation.
+fn separated_pick(
+    seed: GameSeed,
+    graph: &LaneGraph,
+    faction_count: usize,
+    min_separation: u32,
+    hp: &stellar_engine::config::HomePlacement,
+) -> Vec<StarId> {
     let ids = sorted_ids(graph);
+    let (viable, barren): (Vec<StarId>, Vec<StarId>) = ids
+        .iter()
+        .partition(|star| clears_economy_floor(seed, **star, hp));
     let mut chosen: Vec<StarId> = Vec::with_capacity(faction_count);
-    for candidate in &ids {
-        if chosen.len() == faction_count {
-            break;
-        }
-        let hops = hop_distances(graph, *candidate, min_separation);
-        let far_enough = chosen
-            .iter()
-            .all(|home| hops.get(home).is_none_or(|d| *d >= min_separation));
-        if far_enough {
-            chosen.push(*candidate);
+    for (pool, separated) in [
+        (&viable, true),
+        (&barren, true),
+        (&viable, false),
+        (&barren, false),
+    ] {
+        for candidate in pool {
+            if chosen.len() == faction_count {
+                break;
+            }
+            if chosen.contains(candidate) {
+                continue;
+            }
+            let far_enough = !separated || {
+                let hops = hop_distances(graph, *candidate, min_separation);
+                chosen
+                    .iter()
+                    .all(|home| hops.get(home).is_none_or(|d| *d >= min_separation))
+            };
+            if far_enough {
+                chosen.push(*candidate);
+            }
         }
     }
-    for candidate in &ids {
-        if chosen.len() == faction_count {
-            break;
-        }
-        if !chosen.contains(candidate) {
-            chosen.push(*candidate);
-        }
-    }
+    chosen.sort();
     chosen
 }
 

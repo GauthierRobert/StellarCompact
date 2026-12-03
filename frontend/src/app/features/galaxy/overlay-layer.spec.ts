@@ -1,4 +1,5 @@
 import {
+  activateStars,
   buildOverlayMarks,
   buildOverlayRoutes,
   hexToRgb01,
@@ -44,6 +45,83 @@ describe('hexToRgb01', () => {
     expect(hexToRgb01('')).toBeNull();
     expect(hexToRgb01('#xyz123')).toBeNull();
     expect(hexToRgb01('#12345')).toBeNull();
+  });
+});
+
+describe('star-id join (server tiles carry no activeSystemId)', () => {
+  const BIG = '18446744073709551615'; // above 2^53: must survive as a string
+  function tileStar(id: number, starId: string, x: number, y: number): RenderStar {
+    return { id, starId, x, y, k: 4, b: 0.5, sz: 1, g: 0, activeSystemId: null };
+  }
+
+  it('indexes a tile star under the system whose overlay starId matches', () => {
+    const stars = [tileStar(1, '42', 10, 20), tileStar(2, BIG, 30, 40), tileStar(3, '7', 5, 5)];
+    const byId = indexStarsBySystemId(stars, [
+      sys('sys-42', 'f1', { starId: '42' }),
+      sys('sys-big', null, { starId: BIG }),
+      sys('sys-offscreen', 'f2', { starId: '999' }),
+    ]);
+    expect([...byId.keys()].sort()).toEqual(['sys-42', 'sys-big']);
+    expect(byId.get('sys-42')!.x).toBe(10);
+    expect(byId.get('sys-big')!.y).toBe(40);
+  });
+
+  it('produces marks and routes for joined systems only', () => {
+    const stars = [tileStar(1, '42', 10, 20), tileStar(2, '43', 30, 40)];
+    const systems = [sys('sys-42', 'f1', { starId: '42' }), sys('sys-43', null, { starId: '43' })];
+    const byId = indexStarsBySystemId(stars, systems);
+    const marks = buildOverlayMarks(systems, byId, () => '#ff0000');
+    expect(marks.map((m) => [m.systemId, m.x, m.y])).toEqual([
+      ['sys-42', 10, 20],
+      ['sys-43', 30, 40],
+    ]);
+    const routes = buildOverlayRoutes(
+      [
+        {
+          routeId: 'r',
+          fromSystemId: 'sys-42',
+          toSystemId: 'sys-43',
+          ownerFactionId: 'f1',
+          kind: 'trade',
+          active: true,
+          asOfTick: 1,
+        },
+      ],
+      byId,
+    );
+    expect(routes).toHaveLength(1);
+    expect(routes[0].ax).toBe(10);
+    expect(routes[0].bx).toBe(30);
+  });
+
+  it('a system without a starId, or a star without one, never joins', () => {
+    const synthetic: RenderStar = { id: 9, x: 1, y: 1, k: 4, b: 0.5, sz: 1, g: 0, activeSystemId: null };
+    const byId = indexStarsBySystemId(
+      [tileStar(1, '42', 10, 20), synthetic],
+      [sys('42', 'f1'), sys('sys-x', 'f1', { starId: '' })],
+    );
+    expect(byId.size).toBe(0);
+  });
+
+  it('activateStars stamps joined stars and leaves scenery untouched', () => {
+    const scenery = tileStar(2, '43', 30, 40);
+    const stars = [tileStar(1, '42', 10, 20), scenery];
+    const out = activateStars(stars, [sys('sys-42', 'f1', { starId: '42' })]);
+    expect(out).not.toBe(stars);
+    expect(out[0].systemId).toBe('sys-42');
+    expect(out[0].x).toBe(10);
+    expect(out[1]).toBe(scenery);
+    expect(stars[0].systemId).toBeUndefined();
+    // Stamped stars index directly.
+    expect(indexStarsBySystemId(out).get('sys-42')).toBe(out[0]);
+  });
+
+  it('activateStars returns the input array when nothing joins', () => {
+    const stars = [tileStar(1, '42', 10, 20)];
+    expect(activateStars(stars, [])).toBe(stars);
+    expect(activateStars(stars, [sys('sys-1', 'f1', { starId: '1' })])).toBe(stars);
+    expect(activateStars(stars, [sys('7', 'f1')])).toBe(stars);
+    expect(activateStars([], [sys('sys-42', 'f1', { starId: '42' })])).toEqual([]);
   });
 });
 

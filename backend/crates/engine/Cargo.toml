@@ -1,0 +1,32 @@
+[package]
+name = "stellar-engine"
+description = "Stellar Compact rules engine: pure, deterministic domain state, closed Action set, seeded RNG, balance profiles and canonical state hash. No I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Shared, hand-authored fixtures (`stellar_engine::testkit`) for the engine's own
+# tests and for downstream crates' tests. Never enable in production builds.
+testkit = []
+
+[dependencies]
+serde = { workspace = true }
+# `float_roundtrip`: correctly-rounded float parsing. Without it serde_json may be
+# one ulp off (e.g. on `1.5e26` in the balance profiles), which would break
+# bit-exact parity of everything computed from parsed numbers.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror = { workspace = true }
+libm = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+
+[dev-dependencies]
+# Self dev-dependency: turns the `testkit` feature on for integration tests.
+stellar-engine = { path = ".", features = ["testkit"] }

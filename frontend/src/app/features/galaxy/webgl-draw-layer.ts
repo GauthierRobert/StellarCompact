@@ -1,5 +1,6 @@
 import {
   SPECTRAL_PALETTE,
+  activeSystemIdOf,
   type GalaxyDrawLayer,
   type RenderScene,
   type ViewTransform,
@@ -98,6 +99,21 @@ const OBJECT_KIND_CODE: Record<string, number> = {
 // view, the CPU keeps the N nearest the screen centre (bounded shader work).
 const FOG_MAX_REVEALS = 64;
 
+/**
+ * World period of the background star dusting. Its three layers pan at
+ * parallax 0.05 / 0.09 / 0.13 cells per world unit and hash cell indices modulo
+ * 1024, so a period of 102 400 world units is a whole number of hash blocks in
+ * every layer (5, 9 and 13): wrapping the camera to it is invisible, and the
+ * shader never sees a coordinate large enough to lose float32 precision.
+ */
+export const BG_WORLD_PERIOD = 102_400;
+
+/** `v` wrapped into `[0, period)` (float64; exact for the magnitudes used). */
+export function wrapToPeriod(v: number, period: number): number {
+  const m = v % period;
+  return m < 0 ? m + period : m;
+}
+
 // Bloom is computed at 1/BLOOM_DOWNSAMPLE resolution to bound blur cost.
 const BLOOM_DOWNSAMPLE = 4;
 
@@ -150,7 +166,9 @@ void main() {
 
   // Per-star twinkle (deterministic from instance id is unavailable here, so
   // derive a phase from position; cheap and stable).
-  float phase = (aWorld.x * 0.7 + aWorld.y * 1.3);
+  // Wrapped to one turn BEFORE the time is added: at huge world coordinates
+  // the raw sum would swallow uTime's low bits in float32 and step the twinkle.
+  float phase = mod(aWorld.x * 0.7 + aWorld.y * 1.3, 6.28318530718);
   float twinkle = 0.88 + 0.12 * sin(uTime * 1.6 + phase);
 
   // The drawn quad is the glow radius (~4.2x the core) so additive falloff fits.
@@ -164,6 +182,12 @@ void main() {
   // circles (the smooth galaxy haze is the dominant zoomed-out structure).
   if (aAggregate > 0.5) {
     quadR = max(6.0, 0.026 * min(uViewportPx.x, uViewportPx.y));
+    // Larger galaxy shapes carry the impostor sample spacing (world units) in
+    // aGiant: size the blob to ~1.5 spacings so neighbours always merge into
+    // continuous haze, at every zoom of the level. 0 = historical fixed blob.
+    if (aGiant > 0.0) {
+      quadR = max(quadR, aGiant * uScalePx * 1.8);
+    }
     spikeT = 0.0;
   }
 
@@ -209,6 +233,14 @@ void main() {
     // Soft density blob with a very broad, coreless falloff so many overlap
     // into smooth galaxy haze (never a discrete circle). Tinted by the radial
     // blackbody gradient carried in vColor (warm core -> blue arms).
+    if (vGiant > 0.0) {
+      // Spacing-sized blob (larger shapes): flat-topped, peakless falloff so the
+      // jittered samples sum to a smooth, clumpy density haze with no dots.
+      float q = 1.0 - d * d;
+      float h = q * q * q * (0.04 + vBright * 0.26) * 0.42;
+      outColor = vec4(vColor * h, h);
+      return;
+    }
     float a = (1.0 - d);
     a = a * a * a * (0.05 + vBright * 0.30);
     outColor = vec4(vColor * a, a);
@@ -285,6 +317,9 @@ uniform vec2 uCamWorld;   // camera world origin
 uniform float uScalePx;   // device px per world unit
 uniform float uRmax;      // galaxy radius (world units)
 uniform float uTime;
+// Camera world wrapped (in float64, on the CPU) to the background field's
+// period, so the parallax star dusting keeps full precision at any coordinate.
+uniform vec2 uBgCamWorld;
 
 float hash(vec2 p) {
   p = fract(p * vec2(123.34, 345.45));
@@ -300,6 +335,29 @@ float valueNoise(vec2 p) {
   float c = hash(i + vec2(0.0, 1.0));
   float d = hash(i + vec2(1.0, 1.0));
   return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+// Lattice-periodic value noise for coordinates that can be large (the
+// view-following detail of the bigger galaxy shapes): the hash only ever sees
+// cell indices wrapped to 64, so it keeps full float32 precision anywhere.
+float valueNoiseP(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  float a = hash(mod(i, 64.0));
+  float b = hash(mod(i + vec2(1.0, 0.0), 64.0));
+  float c = hash(mod(i + vec2(0.0, 1.0), 64.0));
+  float d = hash(mod(i + vec2(1.0, 1.0), 64.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+float fbmP(vec2 p) {
+  float v = 0.0;
+  float amp = 0.5;
+  for (int i = 0; i < 4; i++) {
+    v += amp * valueNoiseP(p);
+    p = p * 2.0 + vec2(11.0, 7.0);
+    amp *= 0.5;
+  }
+  return v;
 }
 float fbm(vec2 p) {
   float v = 0.0;
@@ -323,7 +381,9 @@ float armStrength(vec2 world, float r) {
   const float ARM_LOG_SCALE = 4.0;
   const float ARM_LOG_BIAS = 1.0;
   const float HALF_WIDTH = 0.30;
-  float rr = max(r, 1.0) / max(uRmax, 1.0);
+  // Scale-invariant: the catalog evaluates the spiral in NORMALISED coordinates
+  // (world * 1000 / rMax), so every galaxy size is the same spiral.
+  float rr = max(r * (1000.0 / max(uRmax, 1.0)), 1.0) / 1000.0;
   float phase = WIND * log(rr * ARM_LOG_SCALE + ARM_LOG_BIAS);
   float theta = atan(world.y, world.x);
   float armSpacing = 6.28318530718 / ARMS;
@@ -336,7 +396,7 @@ float armStrength(vec2 world, float r) {
 float armDelta(vec2 world, float r) {
   const float WIND = 2.7;
   const float ARMS = 4.0;
-  float rr = max(r, 1.0) / max(uRmax, 1.0);
+  float rr = max(r * (1000.0 / max(uRmax, 1.0)), 1.0) / 1000.0;
   float phase = WIND * log(rr * 4.0 + 1.0);
   float theta = atan(world.y, world.x);
   float armSpacing = 6.28318530718 / ARMS;
@@ -376,8 +436,11 @@ vec3 backgroundStars(vec2 fragPx) {
   for (int L = 0; L < 3; L++) {
     float cellPx = 30.0 + float(L) * 22.0;        // coarser, dimmer far layers
     float parallax = 0.05 + float(L) * 0.04;      // deeper layers drift slower
-    vec2 uv = fragPx / cellPx + uCamWorld * parallax;
-    vec2 cell = floor(uv);
+    vec2 uv = fragPx / cellPx + uBgCamWorld * parallax;
+    // Hash a cell index wrapped to BG_CELL_PERIOD: uBgCamWorld wraps at a world
+    // period that is a whole number of such blocks in every layer, so the
+    // dusting is seamless across the wrap and never hashes a huge float.
+    vec2 cell = mod(floor(uv), 1024.0);
     vec2 f = fract(uv);
     vec2 rnd = vec2(hash(cell), hash(cell + 19.7));
     float d = length(f - rnd);
@@ -405,18 +468,28 @@ void main() {
   // interstellar-object gate (objects fade in 3..8 as the haze fades out).
   float fitScalePx = min(uViewportPx.x, uViewportPx.y) / (uRmax * 2.4);
   float zoomFactor = uScalePx / max(fitScalePx, 1e-6);
+  // The hand-off to resolved stars is a PHYSICAL event (pixels per world
+  // unit), so the ramps below run on the zoom factor a small (rMax = 1000)
+  // galaxy would have at this magnification. sizeK is exactly 1 for the small
+  // galaxy (nothing changes); a colossal galaxy keeps its haze through all the
+  // intermediate zooms where its stars are still unresolved.
+  float sizeK = max(uRmax / 1000.0, 1.0);
+  float physZoom = zoomFactor / sizeK;
   // Full at galaxy scale, handed off to resolved stars by ~6x zoom so zooming
   // in reveals the star field rather than magnifying a smooth bloom blob.
-  float fade = clamp(1.0 - (zoomFactor - 1.5) / 4.5, 0.0, 1.0);
+  float fade = clamp(1.0 - (physZoom - 1.5) / 4.5, 0.0, 1.0);
   // A faint disc haze (unresolved-star glow + interstellar medium) lingers at
   // region/system zoom so the disk never reads as empty black, then fades out
   // on a deep single-system dive so the close-up stays clean.
-  float floorHaze = 0.14 * clamp(1.0 - (zoomFactor - 6.0) / 60.0, 0.0, 1.0);
+  float floorHaze = 0.14 * clamp(1.0 - (physZoom - 6.0) / 60.0, 0.0, 1.0);
   float vis = max(fade, floorHaze);
 
   // Exponential stellar disc (catalog DISC_SCALE_LENGTH = 420) + faint halo
   // extending to ~2x the visible radius (no hard rim — fades to black).
-  float disc = exp(-r / 420.0);
+  // Catalog lengths (DISC_SCALE_LENGTH = 420, bulge radii) are in normalised
+  // units: rN is the radius a small (rMax = 1000) galaxy would have here.
+  float rN = r * (1000.0 / max(uRmax, 1.0));
+  float disc = exp(-rN / 420.0);
   float halo = exp(-rr * rr * 1.1);
 
   // fbm cloud break-up so arms are knotty, not smooth ribbons.
@@ -438,8 +511,8 @@ void main() {
   // de Vaucouleurs-style bulge: a bright, *concentrated* nucleus plus a modest
   // surrounding glow. Slightly softened/dimmed so the nucleus does not clip flat
   // to white after bloom (telescope-photo read: bright, but not a blown disc).
-  float bCore = exp(-pow(r / 66.0, 1.5));
-  float bHalo = exp(-(r * r) / (2.0 * 160.0 * 160.0));
+  float bCore = exp(-pow(rN / 66.0, 1.5));
+  float bHalo = exp(-(rN * rN) / (2.0 * 160.0 * 160.0));
 
   // Radial colour gradient (blackbody ramp): warm yellow-orange old-star core →
   // near-white inner disc → blue young-star arms/outskirts.
@@ -467,6 +540,12 @@ void main() {
   // Bar dust: filaments threading the warm bar, broken up by the clouds.
   float barDust = bar * smoothstep(0.4, 0.95, fbm(nUv * 4.0 + 9.0)) * 0.6;
   float dust = clamp(armDust + barDust, 0.0, 1.0);
+  // Intermediate zooms of a larger galaxy (see the mid block below). Exactly 0
+  // for the small galaxy and at any whole-galaxy view.
+  float mid = (sizeK > 1.0) ? smoothstep(1.5, 10.0, zoomFactor) : 0.0;
+  // The dust lanes converge on a point at the exact centre; magnified, that
+  // pinch reads as a black cross through the nucleus. Open it up at mid zoom.
+  dust *= mix(1.0, smoothstep(0.015, 0.10, rr), mid);
 
   vec3 col = vec3(0.0);
   col += discCol * disc * 0.065;           // faint inter-arm disc haze
@@ -477,6 +556,32 @@ void main() {
   col += cArm * halo * 0.022;              // faint outer halo into black
 
   col *= (1.0 - dust * 0.82);              // carve the dust lanes
+
+  // Intermediate zooms of a larger galaxy (past the overview, before stars
+  // resolve): the galaxy-scale structure above is magnified into a smooth
+  // wash, so break it up with cloud detail whose wavelength FOLLOWS the view
+  // (two adjacent octave bands, cross-faded by the fractional zoom — continuous,
+  // no popping), dim it so the representative stars read against it, and
+  // compress the nucleus so a core view is a warm glow, not a white screen.
+  // mid is exactly 0 for the small galaxy and at any whole-galaxy view.
+  if (mid > 0.0) {
+    float viewW = min(uViewportPx.x, uViewportPx.y) / max(uScalePx, 1e-6);
+    float lod = log2(max(viewW, 1e-3));
+    float b0 = floor(lod);
+    float bf = lod - b0;
+    float n0 = fbmP(world / exp2(b0) * 3.0 + 17.0);
+    float n1 = fbmP(world / exp2(b0 + 1.0) * 3.0 + 17.0);
+    float detail = mix(n0, n1, bf);
+    float knots = smoothstep(0.35, 0.8, detail);
+    col *= mix(1.0, 0.22 + 1.30 * knots, mid);
+    // Hue-preserving shoulder: bright regions keep their colour (golden core,
+    // blue-white arms) instead of clipping to white.
+    float lum = dot(col, vec3(0.30, 0.55, 0.15));
+    col *= mix(1.0, 1.0 / (1.0 + lum * 1.15), mid);
+    // A little extra saturation so the dimmed haze does not read as grey.
+    float l2 = dot(col, vec3(0.30, 0.55, 0.15));
+    col = max(mix(col, l2 + (col - l2) * 1.35, mid), 0.0);
+  }
   col *= vis;
 
   // Always-on faint background star field (NOT faded by vis) so the void is
@@ -1207,6 +1312,48 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
   private dpr = 1;
 
   /**
+   * Identity of the star/aggregate data currently resident in the GPU instance
+   * buffer. The star field only changes when a tile set is (re)assembled or the
+   * floating origin re-bases, so on every other frame the ~10^5-instance CPU
+   * re-pack and bufferData upload are skipped entirely (the camera moves via
+   * uniforms, never by rewriting instance data).
+   */
+  private uploadedStars: readonly unknown[] | null = null;
+  private uploadedAggregates: readonly unknown[] | null = null;
+  private uploadedOriginX = NaN;
+  private uploadedOriginY = NaN;
+  private uploadedRmax = NaN;
+  private uploadedCount = -1;
+
+  /** The canvas whose context this layer owns (for context-loss events). */
+  private readonly canvas: HTMLCanvasElement;
+  /** True between `webglcontextlost` and `webglcontextrestored`. */
+  private contextLost = false;
+  /** Notified when the GL context is lost (true) or restored (false). */
+  onContextStateChange: ((lost: boolean) => void) | null = null;
+
+  private readonly handleContextLost = (e: Event): void => {
+    // preventDefault() is what tells the browser we intend to restore.
+    e.preventDefault();
+    this.contextLost = true;
+    // Every GL object died with the context; drop the handles (no deletes).
+    this.forgetGlObjects();
+    this.onContextStateChange?.(true);
+  };
+
+  private readonly handleContextRestored = (): void => {
+    try {
+      this.init();
+      this.contextLost = false;
+      this.gl?.viewport(0, 0, this.widthPx, this.heightPx);
+    } catch {
+      // Re-initialisation failed: stay in the lost state (draw() is a no-op).
+      this.contextLost = true;
+    }
+    this.onContextStateChange?.(this.contextLost);
+  };
+
+  /**
    * Probe whether a usable WebGL2 context can be created on a canvas. Used by
    * the component to decide between this layer and the Canvas2D fallback.
    */
@@ -1222,19 +1369,34 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
   constructor(canvas: HTMLCanvasElement) {
     const gl = canvas.getContext('webgl2', {
       alpha: false,
-      antialias: true,
+      // Everything is soft point sprites composited through offscreen FBOs, so
+      // MSAA on the default framebuffer buys nothing and costs fill + memory.
+      antialias: false,
       premultipliedAlpha: true,
       powerPreference: 'high-performance',
     });
     if (!gl) {
       throw new Error('WebGL2 unavailable');
     }
+    this.canvas = canvas;
     this.gl = gl;
     this.init();
+    // GPU resets / driver crashes / backgrounded mobile tabs lose the context.
+    // Without these handlers the canvas would stay black forever.
+    if (typeof canvas.addEventListener === 'function') {
+      canvas.addEventListener('webglcontextlost', this.handleContextLost);
+      canvas.addEventListener('webglcontextrestored', this.handleContextRestored);
+    }
+  }
+
+  /** True while the GL context is lost (nothing can be drawn). */
+  get isContextLost(): boolean {
+    return this.contextLost;
   }
 
   private init(): void {
     const gl = this.gl as WebGL2RenderingContext;
+    this.invalidateStarUpload();
     const program = linkProgram(gl, VERT_SRC, FRAG_SRC);
     this.program = program;
     this.uCamWorld = gl.getUniformLocation(program, 'uCamWorld');
@@ -1269,14 +1431,7 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
     ];
     for (const [loc, size, offsetFloats] of desc) {
       gl.enableVertexAttribArray(loc);
-      gl.vertexAttribPointer(
-        loc,
-        size,
-        gl.FLOAT,
-        false,
-        stride,
-        offsetFloats * 4,
-      );
+      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, offsetFloats * 4);
       gl.vertexAttribDivisor(loc, 1);
     }
 
@@ -1507,7 +1662,7 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
 
   draw(scene: RenderScene, view: ViewTransform, timeSeconds: number): void {
     const gl = this.gl;
-    if (!gl || !this.program) {
+    if (!gl || !this.program || this.contextLost) {
       return;
     }
     if (this.widthPx !== view.widthPx || this.heightPx !== view.heightPx) {
@@ -1546,7 +1701,7 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
       // Fog veil is the last thing drawn (fullscreen alpha-blended draw).
       this.drawFog(gl, scene, view);
       // Sector grid is the final navigational overlay, over the fog veil.
-      this.drawSectors(gl, scene, view, scalePx, timeSeconds);
+      this.drawSectors(gl, scene, view, scalePx);
       return;
     }
 
@@ -1635,7 +1790,7 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
 
     // --- Sector grid: the FINAL navigational overlay, over the fog veil, to
     // the default framebuffer (so the grid stays readable everywhere). --------
-    this.drawSectors(gl, scene, view, scalePx, timeSeconds);
+    this.drawSectors(gl, scene, view, scalePx);
 
     // Restore additive blending for the next frame's offscreen passes.
     gl.enable(gl.BLEND);
@@ -1665,55 +1820,76 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
     // re-base (origin jumping to track the camera) is visually transparent.
     const originX = view.originX ?? 0;
     const originY = view.originY ?? 0;
-    this.ensureCapacity(count);
-    const buf = this.data;
-    let o = 0;
-    for (const st of scene.stars) {
-      const c = SPECTRAL_PALETTE[st.k] ?? SPECTRAL_PALETTE[4];
-      // LOD cross-fade weight (default 1): scales perceptual brightness so an
-      // outgoing/incoming tile level fades by alpha and never pops (E8-05).
-      const fade = st.a === undefined ? 1 : st.a;
-      buf[o] = st.x - originX;
-      buf[o + 1] = st.y - originY;
-      buf[o + 2] = c[0] / 255;
-      buf[o + 3] = c[1] / 255;
-      buf[o + 4] = c[2] / 255;
-      buf[o + 5] = st.sz;
-      buf[o + 6] = st.b * fade;
-      buf[o + 7] = st.g;
-      buf[o + 8] = 0;
-      o += FLOATS_PER_INSTANCE;
-    }
     const aggRmax = scene.rMax || 1000;
-    for (const ag of scene.aggregates) {
-      const fade = ag.a === undefined ? 1 : ag.a;
-      // Radial blackbody tint so the zoomed-out glow carries the galaxy's
-      // colour gradient (warm old-star core → blue young-star arms), matching
-      // the nebulosity pass — not a flat blue-white wash.
-      const rr = Math.hypot(ag.x, ag.y) / aggRmax;
-      const tw = Math.min(1, Math.max(0, (rr - 0.1) / 0.5));
-      buf[o] = ag.x - originX;
-      buf[o + 1] = ag.y - originY;
-      buf[o + 2] = 1.0 + (0.62 - 1.0) * tw;
-      buf[o + 3] = 0.84 + (0.74 - 0.84) * tw;
-      buf[o + 4] = 0.62 + (1.0 - 0.62) * tw;
-      buf[o + 5] = 1.0;
-      // Subtle: impostors add clumping over the smooth nebulosity, they are not
-      // the structure themselves — keep them from reading as discrete circles.
-      buf[o + 6] = ag.weight * fade * 0.5;
-      buf[o + 7] = 0;
-      buf[o + 8] = 1;
-      o += FLOATS_PER_INSTANCE;
+    // Re-pack + re-upload ONLY when the instance data actually changed: a new
+    // tile assembly (array identity), a floating-origin re-base, or a different
+    // galaxy radius (aggregate tint). Pan/zoom alone touches uniforms only.
+    const stale =
+      this.uploadedStars !== scene.stars ||
+      this.uploadedAggregates !== scene.aggregates ||
+      this.uploadedOriginX !== originX ||
+      this.uploadedOriginY !== originY ||
+      this.uploadedRmax !== aggRmax ||
+      this.uploadedCount !== count;
+    if (stale) {
+      this.ensureCapacity(count);
+      const buf = this.data;
+      let o = 0;
+      for (const st of scene.stars) {
+        const c = SPECTRAL_PALETTE[st.k] ?? SPECTRAL_PALETTE[4];
+        // LOD cross-fade weight (default 1): scales perceptual brightness so an
+        // outgoing/incoming tile level fades by alpha and never pops (E8-05).
+        const fade = st.a === undefined ? 1 : st.a;
+        buf[o] = st.x - originX;
+        buf[o + 1] = st.y - originY;
+        buf[o + 2] = c[0] / 255;
+        buf[o + 3] = c[1] / 255;
+        buf[o + 4] = c[2] / 255;
+        buf[o + 5] = st.sz;
+        buf[o + 6] = st.b * fade;
+        buf[o + 7] = st.g;
+        buf[o + 8] = 0;
+        o += FLOATS_PER_INSTANCE;
+      }
+      for (const ag of scene.aggregates) {
+        const fade = ag.a === undefined ? 1 : ag.a;
+        // Radial blackbody tint so the zoomed-out glow carries the galaxy's
+        // colour gradient (warm old-star core → blue young-star arms), matching
+        // the nebulosity pass — not a flat blue-white wash.
+        const rr = Math.hypot(ag.x, ag.y) / aggRmax;
+        const tw = Math.min(1, Math.max(0, (rr - 0.1) / 0.5));
+        buf[o] = ag.x - originX;
+        buf[o + 1] = ag.y - originY;
+        buf[o + 2] = 1.0 + (0.62 - 1.0) * tw;
+        buf[o + 3] = 0.84 + (0.74 - 0.84) * tw;
+        buf[o + 4] = 0.62 + (1.0 - 0.62) * tw;
+        buf[o + 5] = 1.0;
+        // Subtle: impostors add clumping over the smooth nebulosity, they are not
+        // the structure themselves — keep them from reading as discrete circles.
+        buf[o + 6] = ag.weight * fade * 0.5;
+        // Sample spacing (world units) for the larger shapes; 0 = fixed blob.
+        buf[o + 7] = ag.spacing ?? 0;
+        buf[o + 8] = 1;
+        o += FLOATS_PER_INSTANCE;
+      }
     }
 
     gl.blendFunc(gl.ONE, gl.ONE);
     gl.bindVertexArray(this.vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuf);
-    gl.bufferData(
-      gl.ARRAY_BUFFER,
-      buf.subarray(0, count * FLOATS_PER_INSTANCE),
-      gl.DYNAMIC_DRAW,
-    );
+    if (stale) {
+      gl.bufferData(
+        gl.ARRAY_BUFFER,
+        this.data.subarray(0, count * FLOATS_PER_INSTANCE),
+        gl.DYNAMIC_DRAW,
+      );
+      this.uploadedStars = scene.stars;
+      this.uploadedAggregates = scene.aggregates;
+      this.uploadedOriginX = originX;
+      this.uploadedOriginY = originY;
+      this.uploadedRmax = aggRmax;
+      this.uploadedCount = count;
+    }
 
     gl.useProgram(this.program);
     // Camera world in the SAME origin-relative frame as the star buffer above.
@@ -1749,6 +1925,11 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
     gl.useProgram(this.nebulaProg);
     gl.uniform2f(loc(gl, this.nebulaProg, 'uViewportPx'), view.widthPx, view.heightPx);
     gl.uniform2f(loc(gl, this.nebulaProg, 'uCamWorld'), camX, camY);
+    gl.uniform2f(
+      loc(gl, this.nebulaProg, 'uBgCamWorld'),
+      wrapToPeriod(camX, BG_WORLD_PERIOD),
+      wrapToPeriod(camY, BG_WORLD_PERIOD),
+    );
     gl.uniform1f(loc(gl, this.nebulaProg, 'uScalePx'), scalePx);
     gl.uniform1f(loc(gl, this.nebulaProg, 'uRmax'), rMax);
     gl.uniform1f(loc(gl, this.nebulaProg, 'uTime'), timeSeconds);
@@ -1786,7 +1967,7 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
     let n = 0;
     // First count to size the buffer (cheap; same procedural data reused below).
     for (const st of scene.stars) {
-      if (st.activeSystemId === null) {
+      if (activeSystemIdOf(st) === null) {
         continue;
       }
       const p = view.w2s(st.x, st.y);
@@ -1803,7 +1984,7 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
     let o = 0;
     let written = 0;
     for (const st of scene.stars) {
-      if (st.activeSystemId === null) {
+      if (activeSystemIdOf(st) === null) {
         continue;
       }
       const p = view.w2s(st.x, st.y);
@@ -1821,8 +2002,7 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
         const ang = pl.ph + timeSeconds * pl.sp;
         const Px = p.x + Math.cos(ang) * or;
         const Py = p.y + Math.sin(ang) * or;
-        const pr =
-          Math.max(2 * DPR, pl.r * 2.4 * DPR * planetSize) * detailA;
+        const pr = Math.max(2 * DPR, pl.r * 2.4 * DPR * planetSize) * detailA;
         if (pr < 1.2) {
           continue;
         }
@@ -1849,11 +2029,7 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.bindVertexArray(this.planetVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.planetInstanceBuf);
-    gl.bufferData(
-      gl.ARRAY_BUFFER,
-      buf.subarray(0, written * FLOATS_PER_PLANET),
-      gl.DYNAMIC_DRAW,
-    );
+    gl.bufferData(gl.ARRAY_BUFFER, buf.subarray(0, written * FLOATS_PER_PLANET), gl.DYNAMIC_DRAW);
     gl.useProgram(this.planetProg);
     gl.uniform2f(loc(gl, this.planetProg, 'uViewportPx'), W, H);
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, written);
@@ -1897,8 +2073,7 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
       }
       const tint = m.tint;
       const hasTint = tint !== null;
-      const flags =
-        (m.battle ? 1 : 0) + (m.blockaded ? 2 : 0) + (hasTint ? 4 : 0);
+      const flags = (m.battle ? 1 : 0) + (m.blockaded ? 2 : 0) + (hasTint ? 4 : 0);
       if (flags === 0) {
         continue; // nothing to draw for this system
       }
@@ -1920,11 +2095,7 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
     gl.blendFunc(gl.ONE, gl.ONE); // additive accent on the void
     gl.bindVertexArray(this.overlayVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.overlayInstanceBuf);
-    gl.bufferData(
-      gl.ARRAY_BUFFER,
-      buf.subarray(0, written * FLOATS_PER_OVERLAY),
-      gl.DYNAMIC_DRAW,
-    );
+    gl.bufferData(gl.ARRAY_BUFFER, buf.subarray(0, written * FLOATS_PER_OVERLAY), gl.DYNAMIC_DRAW);
     gl.useProgram(this.overlayProg);
     gl.uniform2f(loc(gl, this.overlayProg, 'uViewportPx'), W, H);
     gl.uniform1f(loc(gl, this.overlayProg, 'uTime'), timeSeconds);
@@ -1970,12 +2141,7 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
       const [tr, tg, tb] = t.tint;
       for (const node of t.nodes) {
         const p = view.w2s(node.x, node.y);
-        if (
-          p.x < -radius ||
-          p.x > W + radius ||
-          p.y < -radius ||
-          p.y > H + radius
-        ) {
+        if (p.x < -radius || p.x > W + radius || p.y < -radius || p.y > H + radius) {
           continue;
         }
         buf[o] = p.x;
@@ -2025,8 +2191,7 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
     }
     // Zoom gate (matches the Canvas2D drawRoutes ramp): fade in mid-zoom, fade
     // out again very zoomed in; cull lanes longer than a zoom-dependent max.
-    const laneAlpha =
-      clamp01((scalePx - 0.9) / 1.0) * (1 - clamp01((scalePx - 30) / 24)) * 0.18;
+    const laneAlpha = clamp01((scalePx - 0.9) / 1.0) * (1 - clamp01((scalePx - 30) / 24)) * 0.18;
     if (laneAlpha <= 0.004) {
       return;
     }
@@ -2078,11 +2243,7 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
     gl.blendFunc(gl.ONE, gl.ONE); // additive lanes on the void
     gl.bindVertexArray(this.routeVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.routeInstanceBuf);
-    gl.bufferData(
-      gl.ARRAY_BUFFER,
-      buf.subarray(0, written * FLOATS_PER_ROUTE),
-      gl.DYNAMIC_DRAW,
-    );
+    gl.bufferData(gl.ARRAY_BUFFER, buf.subarray(0, written * FLOATS_PER_ROUTE), gl.DYNAMIC_DRAW);
     gl.useProgram(this.routeProg);
     gl.uniform2f(loc(gl, this.routeProg, 'uViewportPx'), W, H);
     gl.uniform1f(loc(gl, this.routeProg, 'uTime'), timeSeconds);
@@ -2153,11 +2314,7 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.bindVertexArray(this.objectVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.objectInstanceBuf);
-    gl.bufferData(
-      gl.ARRAY_BUFFER,
-      buf.subarray(0, written * FLOATS_PER_OBJECT),
-      gl.DYNAMIC_DRAW,
-    );
+    gl.bufferData(gl.ARRAY_BUFFER, buf.subarray(0, written * FLOATS_PER_OBJECT), gl.DYNAMIC_DRAW);
     gl.useProgram(this.objectProg);
     gl.uniform2f(loc(gl, this.objectProg, 'uViewportPx'), W, H);
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, written);
@@ -2179,15 +2336,9 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
     scene: RenderScene,
     view: ViewTransform,
     scalePx: number,
-    _timeSeconds: number,
   ): void {
     const sectors = scene.sectors;
-    if (
-      !this.sectorProg ||
-      !sectors ||
-      !sectors.enabled ||
-      sectors.cells.length === 0
-    ) {
+    if (!this.sectorProg || !sectors || !sectors.enabled || sectors.cells.length === 0) {
       return;
     }
     const W = view.widthPx;
@@ -2207,12 +2358,7 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
       const c = view.w2s(cell.cx, cell.cy);
       const half = cell.half * scalePx;
       // Off-screen reject.
-      if (
-        c.x - half > W ||
-        c.x + half < 0 ||
-        c.y - half > H ||
-        c.y + half < 0
-      ) {
+      if (c.x - half > W || c.x + half < 0 || c.y - half > H || c.y + half < 0) {
         continue;
       }
       const tint = cell.tint;
@@ -2259,11 +2405,7 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.bindVertexArray(this.sectorVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.sectorInstanceBuf);
-    gl.bufferData(
-      gl.ARRAY_BUFFER,
-      buf.subarray(0, written * FLOATS_PER_SECTOR),
-      gl.DYNAMIC_DRAW,
-    );
+    gl.bufferData(gl.ARRAY_BUFFER, buf.subarray(0, written * FLOATS_PER_SECTOR), gl.DYNAMIC_DRAW);
     gl.useProgram(this.sectorProg);
     gl.uniform2f(loc(gl, this.sectorProg, 'uViewportPx'), W, H);
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, written);
@@ -2279,11 +2421,7 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
    * the nearest to screen centre on the CPU (bounded shader work). Undefined or
    * disabled fog -> the pass is skipped entirely (full reveal).
    */
-  private drawFog(
-    gl: WebGL2RenderingContext,
-    scene: RenderScene,
-    view: ViewTransform,
-  ): void {
+  private drawFog(gl: WebGL2RenderingContext, scene: RenderScene, view: ViewTransform): void {
     const fog = scene.fog;
     if (!this.fogProg || !fog || !fog.enabled) {
       return;
@@ -2298,7 +2436,9 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
     // visible when zoomed out, and fades in across ~1.5x..4x as you zoom into a
     // region/system where unexplored detail should be hidden.
     const rMax = scene.rMax || 1000;
-    const fitScaleCss = Math.min(W, H) / Math.max(view.dpr, 1e-6) / (rMax * 2.4);
+    // Physical zoom factor: relative to the fit of a SMALL (rMax = 1000) galaxy,
+    // so a larger galaxy veils at the same pixels per world unit.
+    const fitScaleCss = Math.min(W, H) / Math.max(view.dpr, 1e-6) / (Math.min(rMax, 1000) * 2.4);
     const zoomFactor = view.scale / Math.max(fitScaleCss, 1e-6);
     const veilStrength = Math.min(1, Math.max(0, (zoomFactor - 1.5) / 2.5));
     if (veilStrength <= 0.001) {
@@ -2396,8 +2536,18 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
     const fb = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    const incomplete =
+      typeof gl.checkFramebufferStatus === 'function' &&
+      gl.FRAMEBUFFER_COMPLETE !== undefined &&
+      gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.bindTexture(gl.TEXTURE_2D, null);
+    if (!tex || !fb || incomplete) {
+      // Caller (ensureFbos) catches, frees and degrades to the direct path.
+      gl.deleteFramebuffer(fb);
+      gl.deleteTexture(tex);
+      throw new Error('WebGL2: framebuffer incomplete');
+    }
     return { fb: fb as WebGLFramebuffer, tex: tex as WebGLTexture, w, h };
   }
 
@@ -2417,7 +2567,61 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
     this.bloomB = null;
   }
 
+  /** Drop every GL object handle without deleting (dispose / context loss). */
+  private forgetGlObjects(): void {
+    this.program = null;
+    this.nebulaProg = null;
+    this.brightProg = null;
+    this.blurProg = null;
+    this.compositeProg = null;
+    this.planetProg = null;
+    this.overlayProg = null;
+    this.territoryProg = null;
+    this.routeProg = null;
+    this.fogProg = null;
+    this.objectProg = null;
+    this.sectorProg = null;
+    this.vao = null;
+    this.postVao = null;
+    this.planetVao = null;
+    this.overlayVao = null;
+    this.territoryVao = null;
+    this.routeVao = null;
+    this.objectVao = null;
+    this.sectorVao = null;
+    this.quadBuf = null;
+    this.instanceBuf = null;
+    this.planetQuadBuf = null;
+    this.planetInstanceBuf = null;
+    this.overlayQuadBuf = null;
+    this.overlayInstanceBuf = null;
+    this.territoryQuadBuf = null;
+    this.territoryInstanceBuf = null;
+    this.routeQuadBuf = null;
+    this.routeInstanceBuf = null;
+    this.objectQuadBuf = null;
+    this.objectInstanceBuf = null;
+    this.sectorQuadBuf = null;
+    this.sectorInstanceBuf = null;
+    this.sceneFbo = null;
+    this.bloomA = null;
+    this.bloomB = null;
+    this.postOk = false;
+    this.invalidateStarUpload();
+  }
+
+  /** Force the next star pass to re-pack + re-upload the instance buffer. */
+  private invalidateStarUpload(): void {
+    this.uploadedStars = null;
+    this.uploadedAggregates = null;
+    this.uploadedCount = -1;
+  }
+
   dispose(): void {
+    if (typeof this.canvas.removeEventListener === 'function') {
+      this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
+      this.canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
+    }
     const gl = this.gl;
     if (!gl) {
       return;
@@ -2475,42 +2679,9 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
         gl.deleteBuffer(b);
       }
     }
-    this.program = null;
-    this.nebulaProg = null;
-    this.brightProg = null;
-    this.blurProg = null;
-    this.compositeProg = null;
-    this.planetProg = null;
-    this.overlayProg = null;
-    this.territoryProg = null;
-    this.routeProg = null;
-    this.fogProg = null;
-    this.objectProg = null;
-    this.sectorProg = null;
-    this.vao = null;
-    this.postVao = null;
-    this.planetVao = null;
-    this.overlayVao = null;
-    this.territoryVao = null;
-    this.routeVao = null;
-    this.objectVao = null;
-    this.sectorVao = null;
-    this.quadBuf = null;
-    this.instanceBuf = null;
-    this.planetQuadBuf = null;
-    this.planetInstanceBuf = null;
-    this.overlayQuadBuf = null;
-    this.overlayInstanceBuf = null;
-    this.territoryQuadBuf = null;
-    this.territoryInstanceBuf = null;
-    this.routeQuadBuf = null;
-    this.routeInstanceBuf = null;
-    this.objectQuadBuf = null;
-    this.objectInstanceBuf = null;
-    this.sectorQuadBuf = null;
-    this.sectorInstanceBuf = null;
-    this.postOk = false;
+    this.forgetGlObjects();
     this.gl = null;
+    this.onContextStateChange = null;
     this.data = new Float32Array(0);
     this.capacity = 0;
     this.planetData = new Float32Array(0);
@@ -2647,36 +2818,52 @@ function loc(
   if (!prog) {
     return null;
   }
-  return gl.getUniformLocation(prog, name);
+  // getUniformLocation is a synchronous driver round-trip; the post passes ask
+  // for ~30 locations per frame, so memoise per program. Keyed weakly on the
+  // program object so entries die with it (dispose / context loss).
+  let byName = UNIFORM_CACHE.get(prog);
+  if (!byName) {
+    byName = new Map();
+    UNIFORM_CACHE.set(prog, byName);
+  }
+  let l = byName.get(name);
+  if (l === undefined) {
+    l = gl.getUniformLocation(prog, name);
+    byName.set(name, l);
+  }
+  return l;
 }
+
+const UNIFORM_CACHE = new WeakMap<WebGLProgram, Map<string, WebGLUniformLocation | null>>();
 
 /**
  * Recover the camera world origin from the contract w2s transform.
  * w2s(wx,wy) = (w - cam) * scalePx + viewport/2  (device px), so
  *   cam = w - (w2s(w) - viewport/2) / scalePx.
- * Evaluated at world (0,0) for stability.
+ * Evaluated at the floating origin (world (0,0) until the first re-base).
  */
 export function recoverCamWorld(
   view: ViewTransform,
   scalePx: number,
 ): { camX: number; camY: number } {
-  const origin = view.w2s(0, 0);
+  // Probe at the floating origin (always near the camera at deep zoom) rather
+  // than at world (0,0): at the rim of a huge galaxy w2s(0,0) is ~1e10 px away,
+  // and dividing that back out would spend float64 bits we want for sub-pixels.
+  const ox = view.originX ?? 0;
+  const oy = view.originY ?? 0;
+  const probe = view.w2s(ox, oy);
   const hw = view.widthPx / 2;
   const hh = view.heightPx / 2;
   if (scalePx === 0) {
     return { camX: 0, camY: 0 };
   }
   return {
-    camX: -(origin.x - hw) / scalePx,
-    camY: -(origin.y - hh) / scalePx,
+    camX: ox - (probe.x - hw) / scalePx,
+    camY: oy - (probe.y - hh) / scalePx,
   };
 }
 
-function linkProgram(
-  gl: WebGL2RenderingContext,
-  vertSrc: string,
-  fragSrc: string,
-): WebGLProgram {
+function linkProgram(gl: WebGL2RenderingContext, vertSrc: string, fragSrc: string): WebGLProgram {
   const vs = compileShader(gl, gl.VERTEX_SHADER, vertSrc);
   const fs = compileShader(gl, gl.FRAGMENT_SHADER, fragSrc);
   const program = gl.createProgram();
@@ -2696,11 +2883,7 @@ function linkProgram(
   return program;
 }
 
-function compileShader(
-  gl: WebGL2RenderingContext,
-  type: number,
-  src: string,
-): WebGLShader {
+function compileShader(gl: WebGL2RenderingContext, type: number, src: string): WebGLShader {
   const shader = gl.createShader(type);
   if (!shader) {
     throw new Error('WebGL2: failed to create shader');

@@ -1,4 +1,5 @@
 import type { RouteOverlay, SystemOverlay } from '../../stores';
+import { activeSystemIdOf } from './render-model';
 import type {
   RenderFogReveal,
   RenderOverlayMark,
@@ -17,9 +18,11 @@ import type {
  *     They are NEVER mutated or refetched when only the live overlay changes.
  *   - The overlay is a SEPARATE thin layer streamed over STOMP (E7-03) into the
  *     OverlayStore (E7-01) and resynced over REST (E6-03). It changes every tick.
- *   - This module joins the two: for each overlay system whose `systemId` matches
- *     a rendered star's `activeSystemId`, it emits a RenderOverlayMark anchored at
- *     that star's already-resolved WORLD position. The renderer then draws these
+ *   - This module joins the two ON THE CATALOG STAR ID: an overlay system carries
+ *     the `starId` of its star, a tile star carries the same id as `starId`
+ *     (`localId` on the wire). For each overlay system whose star is rendered it
+ *     emits a RenderOverlayMark anchored at that star's already-resolved WORLD
+ *     position. The renderer then draws these
  *     in a dedicated compositing pass ON TOP of the instanced star field.
  *
  * Fog-correctness (the security crux, X-01): every mark/route is derived ONLY
@@ -33,20 +36,100 @@ import type {
  */
 
 /**
- * Index the rendered stars by their active system id (string form). Only
- * promoted (active) stars carry an id; pure scenery stars are skipped. Bounded
- * by the visible star count, never the catalog.
+ * Stamp the rendered stars that are live systems with their `systemId`, by
+ * joining each overlay system's `starId` to a tile star's `starId`. Stars that
+ * are not in the overlay are returned untouched (same object); when nothing
+ * joins, the input array itself is returned so callers can memoise on identity.
+ * Bounded by the visible star count, never the catalog.
+ */
+export function activateStars(
+  stars: readonly RenderStar[],
+  systems: readonly SystemOverlay[],
+): readonly RenderStar[] {
+  if (stars.length === 0 || systems.length === 0) {
+    return stars;
+  }
+  const systemByStar = new Map<string, string>();
+  for (const sys of systems) {
+    if (sys.starId !== undefined && sys.starId !== '') {
+      systemByStar.set(sys.starId, sys.systemId);
+    }
+  }
+  if (systemByStar.size === 0) {
+    return stars;
+  }
+  let out: RenderStar[] | null = null;
+  for (let i = 0; i < stars.length; i++) {
+    const star = stars[i];
+    const systemId = star.starId === undefined ? undefined : systemByStar.get(star.starId);
+    if (systemId !== undefined && star.systemId !== systemId) {
+      out ??= stars.slice();
+      out[i] = { ...star, systemId };
+    }
+  }
+  return out ?? stars;
+}
+
+/**
+ * Index the rendered stars that are live systems by system id.
+ *
+ * The join key is the catalog star id: every overlay system in `systems` whose
+ * `starId` equals a rendered star's `starId` maps `systemId → star`. Stars
+ * already stamped (see {@link activateStars}) and in-process demo stars (which
+ * carry a numeric `activeSystemId` instead) are indexed directly. Pure scenery
+ * is skipped. Bounded by the visible star count, never the catalog.
  */
 export function indexStarsBySystemId(
   stars: readonly RenderStar[],
+  systems: readonly SystemOverlay[] = [],
 ): Map<string, RenderStar> {
   const byId = new Map<string, RenderStar>();
+  const byStarId = new Map<string, RenderStar>();
   for (const s of stars) {
-    if (s.activeSystemId !== null) {
-      byId.set(String(s.activeSystemId), s);
+    const systemId = activeSystemIdOf(s);
+    if (systemId !== null) {
+      byId.set(systemId, s);
+    }
+    if (s.starId !== undefined) {
+      byStarId.set(s.starId, s);
+    }
+  }
+  for (const sys of systems) {
+    if (sys.starId === undefined || byId.has(sys.systemId)) {
+      continue;
+    }
+    const star = byStarId.get(sys.starId);
+    if (star) {
+      byId.set(sys.systemId, star);
     }
   }
   return byId;
+}
+
+/** A world-space position (galaxy units). A {@link RenderStar} is one. */
+export interface WorldPoint {
+  readonly x: number;
+  readonly y: number;
+}
+
+/**
+ * Where each active system is, by system id. The tile star is authoritative
+ * when it is loaded; otherwise the overlay's own `x`,`y` (sent by the server
+ * with every system) places the mark. That second source is what lets
+ * ownership, territory, fleets and routes draw at GALAXY zoom, where the view
+ * is made of aggregate tiles and no individual star is loaded at all.
+ */
+export function positionIndex(
+  systems: readonly SystemOverlay[],
+  starsById: ReadonlyMap<string, WorldPoint>,
+): Map<string, WorldPoint> {
+  const out = new Map<string, WorldPoint>(starsById);
+  for (const sys of systems) {
+    if (!out.has(sys.systemId) && sys.x !== undefined && sys.y !== undefined) {
+      out.set(sys.systemId, { x: sys.x, y: sys.y });
+    }
+  }
+  return out;
 }
 
 /**
@@ -83,7 +166,7 @@ export type FactionColourLookup = (factionId: string) => string | undefined;
  * overlay systems to the visible rendered stars by system id.
  *
  * - `systems`   : the OverlayStore's accumulated SystemOverlay entries.
- * - `starsById` : rendered stars indexed by `String(activeSystemId)`.
+ * - `starsById` : rendered stars indexed by live system id (see indexStarsBySystemId).
  * - `colourOf`  : resolves a faction id to its display colour (ownership tint).
  *
  * An overlay system with no matching rendered star in view is skipped (its star
@@ -91,7 +174,7 @@ export type FactionColourLookup = (factionId: string) => string | undefined;
  */
 export function buildOverlayMarks(
   systems: readonly SystemOverlay[],
-  starsById: ReadonlyMap<string, RenderStar>,
+  starsById: ReadonlyMap<string, WorldPoint>,
   colourOf: FactionColourLookup,
 ): RenderOverlayMark[] {
   if (systems.length === 0 || starsById.size === 0) {
@@ -129,7 +212,7 @@ export function buildOverlayMarks(
  */
 export function buildOverlayRoutes(
   routes: readonly RouteOverlay[],
-  starsById: ReadonlyMap<string, RenderStar>,
+  starsById: ReadonlyMap<string, WorldPoint>,
 ): RenderRoute[] {
   if (routes.length === 0 || starsById.size === 0) {
     return [];
@@ -166,7 +249,7 @@ export const DEFAULT_VISION_RADIUS = 95;
  */
 export function buildTerritories(
   systems: readonly SystemOverlay[],
-  starsById: ReadonlyMap<string, RenderStar>,
+  starsById: ReadonlyMap<string, WorldPoint>,
   colourOf: FactionColourLookup,
 ): RenderTerritory[] {
   if (systems.length === 0 || starsById.size === 0) {
@@ -209,7 +292,7 @@ export function buildTerritories(
  */
 export function buildFogReveals(
   systems: readonly SystemOverlay[],
-  starsById: ReadonlyMap<string, RenderStar>,
+  starsById: ReadonlyMap<string, WorldPoint>,
   camWorld: { x: number; y: number },
   camRevealRadius: number,
   visionRadius = DEFAULT_VISION_RADIUS,

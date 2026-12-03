@@ -54,7 +54,7 @@ describe('TileManager (viewport fetch + LRU + LOD cross-fade)', () => {
         y,
         bbox: { minX: 0, minY: 0, maxX: 1, maxY: 1 },
         stars: Array.from({ length: starsPerTile }, (_, i) => ({
-          localId: i,
+          localId: String(i),
           x: 0,
           y: 0,
           spectral: 'G',
@@ -62,7 +62,7 @@ describe('TileManager (viewport fetch + LRU + LOD cross-fade)', () => {
           size: 1,
           activeSystemId: null,
         })),
-        schemaVersion: 1,
+        schemaVersion: 2,
       } satisfies StarListTileDto);
     }
     return reqs.length;
@@ -181,7 +181,7 @@ describe('TileManager (viewport fetch + LRU + LOD cross-fade)', () => {
         bbox: { minX: 0, minY: 0, maxX: 1, maxY: 1 },
         impostors: [{ x: 1, y: 2, weight: 0.5 }],
         colorStats: { avgDensity: 0.2, peakDensity: 0.9, sampleCount: 16 },
-        schemaVersion: 1,
+        schemaVersion: 2,
       } satisfies AggregateTileDto);
     }
     const scene = await p;

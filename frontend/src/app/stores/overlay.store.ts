@@ -19,7 +19,20 @@ import { computed, Injectable, signal } from '@angular/core';
 /** Active state of a single star system in the overlay. */
 export interface SystemOverlay {
   readonly systemId: string;
+  /**
+   * The catalog star behind this system: the unsigned decimal string a tile
+   * star carries as `localId` (`RenderStar.starId`). This is the JOIN KEY
+   * between the dynamic overlay and the immutable star tiles — tiles never
+   * carry a live system id. Absent only for in-process demo systems, which are
+   * joined by their numeric `activeSystemId` instead.
+   */
+  readonly starId?: string;
   /** Faction that currently controls this system, or null if unclaimed. */
+  /** World position of the system's star (galaxy units), when the server sent it. */
+  readonly x?: number;
+  readonly y?: number;
+  /** Ids of the factions with a fleet present (presence only, never strength). */
+  readonly fleets?: readonly string[];
   readonly ownerFactionId: string | null;
   /**
    * System activity level: 0 = no activity, 1 = light, 2 = heavy.

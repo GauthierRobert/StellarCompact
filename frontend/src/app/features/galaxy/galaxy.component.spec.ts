@@ -126,9 +126,7 @@ describe('GalaxyComponent', () => {
       onDblClick: (e: MouseEvent) => void;
     };
     // a star at the click point, and a camera already deeper than the dive floor
-    c.sceneStars = [
-      { id: 1, x: 0, y: 0, k: 4, b: 1, sz: 1, g: 0, activeSystemId: 7 },
-    ];
+    c.sceneStars = [{ id: 1, x: 0, y: 0, k: 4, b: 1, sz: 1, g: 0, activeSystemId: 7 }];
     camera.jumpTo(0, 0, 12);
     const tzBefore = camera.state().tz;
     c.onDblClick({ clientX: 0, clientY: 0 } as unknown as MouseEvent);
@@ -154,18 +152,17 @@ describe('GalaxyComponent', () => {
     const overlay = TestBed.inject(OverlayStore);
     const factions = TestBed.inject(FactionStore);
     const manager = TestBed.inject(TileManager);
-    const assembleSpy = vi
-      .spyOn(manager, 'assemble')
-      .mockResolvedValue({
-        stars: [],
-        aggregates: [],
-        transition: {
-          primary: 3,
-          secondary: null,
-          primaryWeight: 1,
-          secondaryWeight: 0,
-        },
-      });
+    const assembleSpy = vi.spyOn(manager, 'assemble').mockResolvedValue({
+      stars: [],
+      aggregates: [],
+      transition: {
+        primary: 3,
+        secondary: null,
+        primaryWeight: 1,
+        secondaryWeight: 0,
+      },
+      failedTiles: 0,
+    });
 
     const fixture = create();
     const c = fixture.componentInstance as unknown as {
@@ -173,9 +170,7 @@ describe('GalaxyComponent', () => {
       buildScene: () => RenderScene;
     };
     // a visible promoted star at system id 7
-    c.sceneStars = [
-      { id: 1, x: 5, y: -5, k: 4, b: 0.5, sz: 1, g: 0, activeSystemId: 7 },
-    ];
+    c.sceneStars = [{ id: 1, x: 5, y: -5, k: 4, b: 0.5, sz: 1, g: 0, activeSystemId: 7 }];
     factions.applyTick({
       tick: 1,
       factions: [

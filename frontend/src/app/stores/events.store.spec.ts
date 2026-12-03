@@ -94,14 +94,14 @@ describe('EventsStore', () => {
   });
 
   it('applyTick updates latestTick', () => {
-    const tick: TickEvent = { tick: 7, phase: 'RESOLUTION', startedAt: '2026-01-01T00:00:00Z' };
+    const tick: TickEvent = { tick: 7, status: 'RUNNING', startedAt: 1767225600000 };
     store.applyTick(tick);
     expect(store.latestTick()!.tick).toBe(7);
   });
 
   it('reset clears all events and tick', () => {
     store.appendEvents([makeEvent('WarDeclared', 1)]);
-    store.applyTick({ tick: 1, phase: 'RESOLUTION', startedAt: '' });
+    store.applyTick({ tick: 1, status: 'RUNNING', startedAt: 0 });
     store.reset();
     expect(store.events()).toEqual([]);
     expect(store.latestTick()).toBeNull();
@@ -116,9 +116,16 @@ describe('EventsStore', () => {
 
   it('all ten public event types are accepted without error', () => {
     const types: PublicEvent['type'][] = [
-      'WarDeclared', 'TreatySigned', 'TreatyBroken', 'AllianceFormed',
-      'SystemCaptured', 'BattleResolved', 'RouteEstablished', 'RouteRaided',
-      'FactionEliminated', 'VictoryAchieved',
+      'WarDeclared',
+      'TreatySigned',
+      'TreatyBroken',
+      'AllianceFormed',
+      'SystemCaptured',
+      'BattleResolved',
+      'RouteEstablished',
+      'RouteRaided',
+      'FactionEliminated',
+      'VictoryAchieved',
     ];
     const events = types.map((t, i) => makeEvent(t, i + 1));
     store.appendEvents(events);

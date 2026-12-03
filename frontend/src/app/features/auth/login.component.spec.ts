@@ -22,7 +22,7 @@ describe('LoginComponent', () => {
   let routerSpy: { navigate: ReturnType<typeof vi.fn>; navigateByUrl: ReturnType<typeof vi.fn> };
 
   const activatedRouteStub = {
-    snapshot: { queryParamMap: { get: (_key: string) => null } },
+    snapshot: { queryParamMap: { get: (): string | null => null } },
   };
 
   beforeEach(async () => {

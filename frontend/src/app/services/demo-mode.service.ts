@@ -1,11 +1,8 @@
 import { Injectable, inject, signal } from '@angular/core';
 import { FactionStore, type FactionSnapshot } from '../stores/faction.store';
-import {
-  OverlayStore,
-  type RouteOverlay,
-  type SystemOverlay,
-} from '../stores/overlay.store';
+import { OverlayStore, type RouteOverlay, type SystemOverlay } from '../stores/overlay.store';
 import { EventsStore, type PublicEvent } from '../stores/events.store';
+import { VictoryStore } from '../stores/victory.store';
 import {
   EmpireStore,
   type BuildOrder,
@@ -22,15 +19,8 @@ import {
   type TradeAgreement,
   type WarSummary,
 } from '../stores/empire.store';
-import {
-  buildDemoWorld,
-  type DemoSystem,
-  type DemoWorld,
-} from '../features/galaxy/demo-world';
-import {
-  buildInterstellarObjects,
-  type DemoObject,
-} from '../features/galaxy/interstellar-objects';
+import { buildDemoWorld, type DemoSystem, type DemoWorld } from '../features/galaxy/demo-world';
+import { buildInterstellarObjects, type DemoObject } from '../features/galaxy/interstellar-objects';
 import type { TileAddress, TilePayloadDto } from '../features/galaxy/tile.service';
 import {
   bandForK,
@@ -41,12 +31,7 @@ import {
   type EnergySource,
   type EnergySourceKind,
 } from '../features/empire/kardashev';
-import {
-  TECH_TREE,
-  TECH_BY_ID,
-  type TechDef,
-  type TechField,
-} from '../features/empire/tech-tree';
+import { TECH_TREE, TECH_BY_ID, type TechDef, type TechField } from '../features/empire/tech-tree';
 
 /**
  * Demo-mode service — drives a living, self-consistent galaxy WITHOUT a backend
@@ -70,7 +55,13 @@ interface SimFaction {
   homeX: number;
   homeY: number;
   reputation: number;
-  resources: { credits: number; minerals: number; energy: number; alloys: number; influence: number };
+  resources: {
+    credits: number;
+    minerals: number;
+    energy: number;
+    alloys: number;
+    influence: number;
+  };
   income: { credits: number; minerals: number; energy: number; alloys: number; influence: number };
   eliminated: boolean;
 }
@@ -127,7 +118,13 @@ const BIOMES: readonly BiomeDef[] = [
 ];
 const BIOME_BY_KEY = new Map(BIOMES.map((b) => [b.key, b]));
 
-const PLANET_SIZES: readonly PlanetDetail['size'][] = ['dwarf', 'small', 'medium', 'large', 'giant'];
+const PLANET_SIZES: readonly PlanetDetail['size'][] = [
+  'dwarf',
+  'small',
+  'medium',
+  'large',
+  'giant',
+];
 /** Building slots by size index. */
 const SLOTS_BY_SIZE = [2, 3, 4, 5, 6];
 /** Population cap (thousands) by size index. */
@@ -145,7 +142,12 @@ const BUILDING_CATALOG: readonly { type: string; name: string }[] = [
 ];
 
 /** Ship classes by hull tier (1=corvette … 4=capital). */
-const SHIP_CLASSES: readonly { className: string; hullTier: number; gateTech: string | null; str: number }[] = [
+const SHIP_CLASSES: readonly {
+  className: string;
+  hullTier: number;
+  gateTech: string | null;
+  str: number;
+}[] = [
   { className: 'Corvette', hullTier: 1, gateTech: null, str: 8 },
   { className: 'Frigate', hullTier: 1, gateTech: 'corvetteDoctrine', str: 12 },
   { className: 'Cruiser', hullTier: 2, gateTech: 'cruiserDoctrine', str: 26 },
@@ -256,12 +258,23 @@ const TERRAFORM_CHAIN: Record<string, string> = {
   terran: 'oceanic',
 };
 
+type DemoHoldKind = 'CONDITION' | 'INFLUENCE_TOP';
+
+/** The demo's victory rule: illustrative numbers, mirroring the small profile's shape. */
+const DEMO_VICTORY = {
+  systemPct: 0.6,
+  holdTicks: 20,
+  influenceTarget: 20_000,
+  orTopForTicks: 120,
+} as const;
+
 @Injectable({ providedIn: 'root' })
 export class DemoModeService {
   private readonly factionStore = inject(FactionStore);
   private readonly overlayStore = inject(OverlayStore);
   private readonly eventsStore = inject(EventsStore);
   private readonly empireStore = inject(EmpireStore);
+  private readonly victoryStore = inject(VictoryStore);
 
   /** True while the demo simulation is driving the stores. */
   readonly enabled = signal<boolean>(false);
@@ -287,6 +300,10 @@ export class DemoModeService {
   private timer: ReturnType<typeof setInterval> | null = null;
   private nextRouteId = 1;
   private nextBuildId = 1;
+  /** Running victory timers, shaped like the server's `victory.holds`. */
+  private holds = new Map<DemoHoldKind, { holder: string; sinceTick: number }>();
+  /** The show goes on after a win, but it is announced only once. */
+  private victoryAnnounced = false;
 
   // --- player Kardashev-era empire model ---
   /** Per-tech runtime state by id. */
@@ -348,6 +365,8 @@ export class DemoModeService {
     this.tick.set(0);
     this.eventsStore.reset();
     this.routes.clear();
+    this.holds.clear();
+    this.victoryAnnounced = false;
     this.initFactions();
     this.initEmpire();
     this.enabled.set(true);
@@ -433,7 +452,8 @@ export class DemoModeService {
         .filter((s) => this.systems.get(s.id)!.owner === null)
         .sort(
           (a, b) =>
-            (a.x - f.homeX) ** 2 + (a.y - f.homeY) ** 2 -
+            (a.x - f.homeX) ** 2 +
+            (a.y - f.homeY) ** 2 -
             ((b.x - f.homeX) ** 2 + (b.y - f.homeY) ** 2),
         );
       for (let k = 0; k < claimCount && k < free.length; k++) {
@@ -468,11 +488,7 @@ export class DemoModeService {
   }
 
   private initEmpire(): void {
-    this.builds = [
-      this.makeBuild(0.45),
-      this.makeBuild(0.18),
-      this.makeBuild(0.7),
-    ];
+    this.builds = [this.makeBuild(0.45), this.makeBuild(0.18), this.makeBuild(0.7)];
     this.trades = [
       this.makeTrade('VRD', 'active'),
       this.makeTrade('MARKET', 'active'),
@@ -620,9 +636,11 @@ export class DemoModeService {
   private generatePlanets(sys: DemoSystem, capitalSystem: boolean): MutablePlanet[] {
     let seed = (sys.id * 2654435761) >>> 0 || 1;
     const r = () => {
-      seed ^= seed << 13; seed >>>= 0;
+      seed ^= seed << 13;
+      seed >>>= 0;
       seed ^= seed >> 17;
-      seed ^= seed << 5; seed >>>= 0;
+      seed ^= seed << 5;
+      seed >>>= 0;
       return (seed >>> 0) / 4294967296;
     };
     const count = 1 + Math.floor(r() * 4);
@@ -643,26 +661,42 @@ export class DemoModeService {
         population: Math.round(POPCAP_BY_SIZE[sizeIdx] * (isCap ? 0.85 : 0.25 + r() * 0.4)),
         buildings,
         slotsTotal: slots,
-        terraform: !isCap && (biome.key === 'toxic' || biome.key === 'volcanic') && r() < 0.5
-          ? { target: TERRAFORM_CHAIN[biome.key] ?? biome.key, progress: r() * 0.6 }
-          : null,
+        terraform:
+          !isCap && (biome.key === 'toxic' || biome.key === 'volcanic') && r() < 0.5
+            ? { target: TERRAFORM_CHAIN[biome.key] ?? biome.key, progress: r() * 0.6 }
+            : null,
         isCapital: isCap,
       });
     }
     return out;
   }
 
-  private seedBuildings(biome: BiomeDef, used: number, isCap: boolean, r: () => number): PlanetBuilding[] {
+  private seedBuildings(
+    biome: BiomeDef,
+    used: number,
+    isCap: boolean,
+    r: () => number,
+  ): PlanetBuilding[] {
     const out: PlanetBuilding[] = [];
     if (isCap) {
       out.push({ type: 'capital', name: 'Planetary Capital', tier: 3 });
     }
     // Pick buildings biased to the biome's strength.
-    const prefer = biome.energy >= 4 ? 'solarArray' : biome.minerals >= 4 ? 'mine' : biome.food >= 4 ? 'farm' : biome.tech >= 4 ? 'researchLab' : 'fusionPlant';
+    const prefer =
+      biome.energy >= 4
+        ? 'solarArray'
+        : biome.minerals >= 4
+          ? 'mine'
+          : biome.food >= 4
+            ? 'farm'
+            : biome.tech >= 4
+              ? 'researchLab'
+              : 'fusionPlant';
     while (out.length < used) {
-      const pick = r() < 0.5
-        ? BUILDING_CATALOG.find((b) => b.type === prefer)!
-        : BUILDING_CATALOG[Math.floor(r() * BUILDING_CATALOG.length)];
+      const pick =
+        r() < 0.5
+          ? BUILDING_CATALOG.find((b) => b.type === prefer)!
+          : BUILDING_CATALOG[Math.floor(r() * BUILDING_CATALOG.length)];
       out.push({ type: pick.type, name: pick.name, tier: 1 + Math.floor(r() * 3) });
     }
     return out.slice(0, used);
@@ -698,7 +732,11 @@ export class DemoModeService {
     const lines: ShipLine[] = [];
     for (const s of unlocked) {
       if (this.chance(0.65) || s.hullTier === 1) {
-        lines.push({ className: s.className, hullTier: s.hullTier, count: 1 + Math.floor(this.rnd() * 6) });
+        lines.push({
+          className: s.className,
+          hullTier: s.hullTier,
+          count: 1 + Math.floor(this.rnd() * 6),
+        });
       }
     }
     if (lines.length === 0) lines.push({ className: 'Corvette', hullTier: 1, count: 3 });
@@ -812,6 +850,9 @@ export class DemoModeService {
     if (this.chance(0.16)) {
       this.raidRoute(events, t);
     }
+    if (this.chance(0.14)) {
+      this.completeTrade(events, t);
+    }
 
     // 7) Diplomacy shifts.
     if (this.chance(0.12)) {
@@ -819,7 +860,7 @@ export class DemoModeService {
     }
 
     // 8) Player dashboard progression.
-    this.advancePlayerEmpire(t);
+    this.advancePlayerEmpire(events, t);
 
     // 9) Victory check (display proxy).
     this.maybeVictory(events, t);
@@ -830,7 +871,12 @@ export class DemoModeService {
     }
   }
 
-  private evt(type: PublicEvent['type'], parties: string[], systemId: string | undefined, tick: number): PublicEvent {
+  private evt(
+    type: PublicEvent['type'],
+    parties: string[],
+    systemId: string | undefined,
+    tick: number,
+  ): PublicEvent {
     return { type, parties, systemId, tick };
   }
 
@@ -865,7 +911,9 @@ export class DemoModeService {
     }
     st.owner = f.id;
     st.activity = Math.max(st.activity, 1);
-    events.push(this.evt('SystemCaptured', [f.id, wasOwner ?? ''].filter(Boolean), String(best.id), t));
+    events.push(
+      this.evt('SystemCaptured', [f.id, wasOwner ?? ''].filter(Boolean), String(best.id), t),
+    );
   }
 
   private doConflict(events: PublicEvent[], t: number): void {
@@ -913,7 +961,23 @@ export class DemoModeService {
     const st = this.systems.get(target.id)!;
     st.blockade = 4 + Math.floor(this.rnd() * 5);
     st.activity = Math.max(st.activity, 1);
-    events.push(this.evt('RouteRaided', [st.owner ?? '?'], String(target.id), t));
+    // A blockade names the blockader first, then the route's owner.
+    const blockader = st.owner ? this.nearestRivalOwner(target, st.owner) : null;
+    if (st.owner && blockader) {
+      events.push(this.evt('RouteBlockaded', [blockader, st.owner], String(target.id), t));
+    } else {
+      events.push(this.evt('RouteRaided', [st.owner ?? '?'], String(target.id), t));
+    }
+  }
+
+  /** Two Sovereigns that are not at war settle a trade. */
+  private completeTrade(events: PublicEvent[], t: number): void {
+    const alive = this.factions.filter((f) => !f.eliminated);
+    if (alive.length < 2) return;
+    const a = this.pick(alive);
+    const b = this.pick(alive);
+    if (a.id === b.id || this.getRelation(a.id, b.id) === 'war') return;
+    events.push(this.evt('TradeCompleted', [a.id, b.id], undefined, t));
   }
 
   private tryCreateRoute(initial: boolean, events?: PublicEvent[], t = 0): void {
@@ -1012,7 +1076,7 @@ export class DemoModeService {
     }
   }
 
-  private advancePlayerEmpire(t: number): void {
+  private advancePlayerEmpire(events: PublicEvent[], t: number): void {
     // Builds progress; completed ones are replaced with a fresh order.
     this.builds = this.builds.map((b) => {
       const np = Math.min(1, b.progress + 0.06 + this.rnd() * 0.05);
@@ -1040,6 +1104,7 @@ export class DemoModeService {
         p.terraform = { ...p.terraform, progress: Math.min(1, p.terraform.progress + 0.01) };
         if (p.terraform.progress >= 1) {
           p.biome = p.terraform.target;
+          events.push(this.evt('PlanetTerraformed', [this.playerFactionId()], String(p.systemId), t));
           p.terraform = TERRAFORM_CHAIN[p.biome]
             ? { target: TERRAFORM_CHAIN[p.biome], progress: 0 }
             : null;
@@ -1117,7 +1182,10 @@ export class DemoModeService {
             f.totalEta = eta;
             f.status = 'moving';
             const atWar = this.empireAtWar();
-            f.mission = atWar && this.chance(0.5) ? 'invade' : this.pick(['patrol', 'reinforce', 'escort', 'explore'] as const);
+            f.mission =
+              atWar && this.chance(0.5)
+                ? 'invade'
+                : this.pick(['patrol', 'reinforce', 'escort', 'explore'] as const);
           }
         }
       } else if (f.status === 'moving' || f.status === 'returning') {
@@ -1133,7 +1201,7 @@ export class DemoModeService {
       } else if (f.status === 'engaged') {
         if (this.chance(0.25)) f.status = 'defending';
       }
-      if ((f.status === 'defending') && f.holdTicks > 0) {
+      if (f.status === 'defending' && f.holdTicks > 0) {
         f.holdTicks--;
       }
     }
@@ -1142,9 +1210,7 @@ export class DemoModeService {
 
   private empireAtWar(): boolean {
     const pid = this.playerFactionId();
-    return this.factions.some(
-      (x) => x.id !== pid && this.getRelation(pid, x.id) === 'war',
-    );
+    return this.factions.some((x) => x.id !== pid && this.getRelation(pid, x.id) === 'war');
   }
 
   private systemDistance(a: number, b: number): number {
@@ -1158,13 +1224,76 @@ export class DemoModeService {
     return this.world!.systems.find((s) => s.id === id)?.name ?? 'Deep Space';
   }
 
+  /**
+   * Victory timers (display proxy of the engine's): one Sovereign holding the
+   * domination share, and one leading on Influence. A timer that starts or
+   * changes hands is announced once (`VictoryImminent`); a completed one ends
+   * in a single `VictoryAchieved`.
+   */
   private maybeVictory(events: PublicEvent[], t: number): void {
     const total = this.world!.systems.length;
-    for (const f of this.factions) {
-      if (this.systemCount(f.id) / total > 0.6) {
-        events.push(this.evt('VictoryAchieved', [f.id], undefined, t));
-      }
+    const alive = this.factions.filter((f) => !f.eliminated);
+    const dominant = alive.find((f) => this.systemCount(f.id) / total >= DEMO_VICTORY.systemPct);
+    const ranked = [...alive].sort((x, y) => y.resources.influence - x.resources.influence);
+    const leads =
+      ranked.length > 1 && ranked[0].resources.influence > ranked[1].resources.influence
+        ? ranked[0]
+        : undefined;
+    this.trackHold('CONDITION', dominant?.id, DEMO_VICTORY.holdTicks, events, t);
+    this.trackHold('INFLUENCE_TOP', leads?.id, DEMO_VICTORY.orTopForTicks, events, t);
+  }
+
+  private trackHold(
+    kind: DemoHoldKind,
+    holder: string | undefined,
+    required: number,
+    events: PublicEvent[],
+    t: number,
+  ): void {
+    const running = this.holds.get(kind);
+    if (!holder) {
+      this.holds.delete(kind);
+      return;
     }
+    if (running?.holder !== holder) {
+      this.holds.set(kind, { holder, sinceTick: t });
+      if (!this.victoryAnnounced) events.push(this.evt('VictoryImminent', [holder], undefined, t));
+      return;
+    }
+    if (!this.victoryAnnounced && t - running.sinceTick >= required) {
+      this.victoryAnnounced = true;
+      events.push(this.evt('VictoryAchieved', [holder], undefined, t));
+    }
+  }
+
+  /** The public `victory` block, in the shape `GET /api/games/{id}/state` serves. */
+  private victoryBlock(t: number): unknown {
+    const required = (kind: DemoHoldKind): number =>
+      kind === 'CONDITION' ? DEMO_VICTORY.holdTicks : DEMO_VICTORY.orTopForTicks;
+    return {
+      enabled: true,
+      condition: 'DOMINATION',
+      thresholds: { systemPct: DEMO_VICTORY.systemPct },
+      holdTicks: DEMO_VICTORY.holdTicks,
+      hardTickLimit: 0,
+      alternate: {
+        condition: 'ECONOMIC',
+        thresholds: {
+          influenceTarget: DEMO_VICTORY.influenceTarget,
+          orTopForTicks: DEMO_VICTORY.orTopForTicks,
+          orTopMinShare: 0,
+        },
+        holdTicks: 0,
+      },
+      holds: [...this.holds.entries()].map(([kind, h]) => ({
+        kind,
+        condition: kind === 'CONDITION' ? 'DOMINATION' : 'ECONOMIC',
+        holders: [h.holder],
+        sinceTick: h.sinceTick,
+        heldTicks: Math.min(t - h.sinceTick, required(kind)),
+        requiredTicks: required(kind),
+      })),
+    };
   }
 
   // ---- publish to stores ----
@@ -1204,7 +1333,10 @@ export class DemoModeService {
     this.overlayStore.replaceAll(systems, [...this.routes.values()], t);
 
     // Tick heartbeat for the event feed badge.
-    this.eventsStore.applyTick({ tick: t, phase: 'resolve', startedAt: '' });
+    this.eventsStore.applyTick({ tick: t, status: 'RUNNING', startedAt: 0 });
+
+    // The ways to win and who is on course (standings + match panel).
+    this.victoryStore.apply(this.victoryBlock(t));
 
     // Owner-private empire detail (dashboard).
     this.empireStore.set(this.buildEmpireState());
@@ -1261,25 +1393,51 @@ export class DemoModeService {
   /** Per-tick yields for a planet after buildings + tech multipliers. */
   private planetYields(p: MutablePlanet): PlanetDetail['yields'] {
     const biome = BIOME_BY_KEY.get(p.biome) ?? BIOMES[1];
-    const y = { energy: biome.energy, minerals: biome.minerals, food: biome.food, tech: biome.tech };
+    const y = {
+      energy: biome.energy,
+      minerals: biome.minerals,
+      food: biome.food,
+      tech: biome.tech,
+    };
     for (const b of p.buildings) {
       switch (b.type) {
-        case 'mine': y.minerals += b.tier * 2; break;
-        case 'solarArray': y.energy += b.tier * 2; break;
-        case 'fusionPlant': y.energy += b.tier * 3; break;
-        case 'farm': y.food += b.tier * 2; break;
-        case 'researchLab': y.tech += b.tier * 2; break;
-        case 'capital': y.energy += 1; y.minerals += 1; y.food += 1; y.tech += 1; break;
-        default: break;
+        case 'mine':
+          y.minerals += b.tier * 2;
+          break;
+        case 'solarArray':
+          y.energy += b.tier * 2;
+          break;
+        case 'fusionPlant':
+          y.energy += b.tier * 3;
+          break;
+        case 'farm':
+          y.food += b.tier * 2;
+          break;
+        case 'researchLab':
+          y.tech += b.tier * 2;
+          break;
+        case 'capital':
+          y.energy += 1;
+          y.minerals += 1;
+          y.food += 1;
+          y.tech += 1;
+          break;
+        default:
+          break;
       }
     }
-    if (this.techDone('improvedExtraction')) { y.minerals *= 1.25; y.energy *= 1.15; }
+    if (this.techDone('improvedExtraction')) {
+      y.minerals *= 1.25;
+      y.energy *= 1.15;
+    }
     if (this.techDone('hydroponics')) y.food *= 1.25;
     if (this.techDone('fusionEconomy')) y.energy *= 1.3;
     if (this.techDone('singularityReactors')) y.energy *= 1.4;
     return {
-      energy: round1(y.energy), minerals: round1(y.minerals),
-      food: round1(y.food), tech: round1(y.tech),
+      energy: round1(y.energy),
+      minerals: round1(y.minerals),
+      food: round1(y.food),
+      tech: round1(y.tech),
     };
   }
 
@@ -1363,7 +1521,8 @@ export class DemoModeService {
       location: this.systemName(fl.curSystemId),
       mission: fl.mission,
       ships: fl.ships,
-      originName: moving && fl.originSystemId !== null ? this.systemName(fl.originSystemId) : undefined,
+      originName:
+        moving && fl.originSystemId !== null ? this.systemName(fl.originSystemId) : undefined,
       destName: moving && fl.destSystemId !== null ? this.systemName(fl.destSystemId) : undefined,
       destSystemId: moving && fl.destSystemId !== null ? String(fl.destSystemId) : undefined,
       originSystemId: moving && fl.originSystemId !== null ? String(fl.originSystemId) : undefined,
@@ -1390,9 +1549,14 @@ export class DemoModeService {
         this.warStats.set(e.id, stat);
       }
       // Slowly tally battles for flavour.
-      if (this.chance(0.06)) { if (this.chance(0.55)) stat.won++; else stat.lost++; }
+      if (this.chance(0.06)) {
+        if (this.chance(0.55)) stat.won++;
+        else stat.lost++;
+      }
       const enemyCount = this.systemCount(e.id);
-      const warScore = clampRep((myCount - enemyCount) / Math.max(1, myCount + enemyCount) + (stat.won - stat.lost) * 0.04);
+      const warScore = clampRep(
+        (myCount - enemyCount) / Math.max(1, myCount + enemyCount) + (stat.won - stat.lost) * 0.04,
+      );
       out.push({
         enemyFactionId: e.id,
         sinceTick: stat.since,
@@ -1421,7 +1585,11 @@ export class DemoModeService {
       }
       if (nearD < 240 * 240) {
         const st = this.systems.get(s.id)!;
-        fronts.push({ systemId: String(s.id), systemName: s.name, intensity: st.battle > 0 ? 2 : Math.max(st.activity, 1) });
+        fronts.push({
+          systemId: String(s.id),
+          systemName: s.name,
+          intensity: st.battle > 0 ? 2 : Math.max(st.activity, 1),
+        });
       }
     }
     fronts.sort((a, b) => b.intensity - a.intensity);
@@ -1433,9 +1601,13 @@ export class DemoModeService {
       let outputWatts = 0;
       for (let i = 0; i < m.stage; i++) outputWatts += m.def.stageWatts[i];
       if (m.stage < m.def.stageWatts.length) outputWatts += m.def.stageWatts[m.stage] * m.progress;
-      const etaTicks = m.stage >= m.def.stageWatts.length
-        ? 0
-        : Math.max(1, Math.round((1 - m.progress) * (m.def.tier === 1 ? 55 : m.def.tier === 2 ? 110 : 200)));
+      const etaTicks =
+        m.stage >= m.def.stageWatts.length
+          ? 0
+          : Math.max(
+              1,
+              Math.round((1 - m.progress) * (m.def.tier === 1 ? 55 : m.def.tier === 2 ? 110 : 200)),
+            );
       return {
         id: m.id,
         kind: m.def.kind,
@@ -1454,9 +1626,8 @@ export class DemoModeService {
   private techStates(): TechNodeState[] {
     return TECH_TREE.map((def) => {
       const st = this.playerTech.get(def.id)!;
-      const etaTicks = st.status === 'done'
-        ? 0
-        : Math.max(0, Math.ceil((1 - st.progress) * def.timeTicks));
+      const etaTicks =
+        st.status === 'done' ? 0 : Math.max(0, Math.ceil((1 - st.progress) * def.timeTicks));
       return { id: def.id, status: st.status, progress: st.progress, etaTicks };
     });
   }
@@ -1469,14 +1640,24 @@ export class DemoModeService {
       const def = TECH_BY_ID.get(this.researchingId)!;
       const st = this.playerTech.get(def.id)!;
       out.push({
-        id: def.id, name: def.name, field: toField(def),
-        progress: st.progress, etaTicks: Math.max(1, Math.ceil((1 - st.progress) * def.timeTicks)),
+        id: def.id,
+        name: def.name,
+        field: toField(def),
+        progress: st.progress,
+        etaTicks: Math.max(1, Math.ceil((1 - st.progress) * def.timeTicks)),
         done: false,
       });
     }
     const done = TECH_TREE.filter((d) => this.playerTech.get(d.id)?.status === 'done').slice(-6);
     for (const def of done) {
-      out.push({ id: def.id, name: def.name, field: toField(def), progress: 1, etaTicks: 0, done: true });
+      out.push({
+        id: def.id,
+        name: def.name,
+        field: toField(def),
+        progress: 1,
+        etaTicks: 0,
+        done: true,
+      });
     }
     return out;
   }

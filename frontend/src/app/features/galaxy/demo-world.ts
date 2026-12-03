@@ -27,6 +27,7 @@ import {
   normalizeBrightness,
   normalizeSize,
   spectralIndex,
+  starIdHash,
   type RenderStar,
 } from './render-model';
 import type {
@@ -70,12 +71,7 @@ export interface DemoWorld {
 // ---------------------------------------------------------------------------
 
 export function hashStarId(idStr: string): number {
-  let h = 2166136261 >>> 0;
-  for (let i = 0; i < idStr.length; i++) {
-    h ^= idStr.charCodeAt(i);
-    h = Math.imul(h, 16777619) >>> 0;
-  }
-  return h % 2147483647;
+  return starIdHash(idStr);
 }
 
 // ---------------------------------------------------------------------------
@@ -243,7 +239,7 @@ function starListTile(
         }
         const activeId = activeByStarId.get(s.id);
         stars.push({
-          localId: hashStarId(s.id),
+          localId: s.id,
           x: s.x,
           y: s.y,
           spectral: s.spectral,
@@ -261,7 +257,7 @@ function starListTile(
     y: addr.y,
     bbox: bb,
     stars,
-    schemaVersion: 1,
+    schemaVersion: 2,
   };
 }
 
@@ -315,7 +311,7 @@ function aggregateTile(
       peakDensity: peak,
       sampleCount: samples,
     },
-    schemaVersion: 1,
+    schemaVersion: 2,
   };
 }
 

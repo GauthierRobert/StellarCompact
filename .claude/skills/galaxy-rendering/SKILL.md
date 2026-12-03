@@ -21,6 +21,17 @@ The galaxy view is the signature of this game. It must look like real astrophoto
 - **Floating origin:** periodically re-centre world coords on the camera to avoid float32 breakdown at deep zoom.
 - HUD/labels/panels are Angular DOM/canvas overlaid on the WebGL canvas, driven by signals.
 
+## Rendering at galaxy scale (shapes up to ~3e9 stars)
+- **Never assume `rMax = 1000`.** The radius arrives with the match (`GameSummary.galaxy.rMax` → `[rMax]` input → `CameraStore.setRMax`). Shaders work in *normalised* galaxy coordinates (`r · 1000 / uRmax`), so every shape is the same picture at the same zoom factor.
+- **Zoom range follows the shape:** `CameraStore.zMax() = 15 + log2(rMax / 1000)` (26 for colossal — 8+ orders of magnitude). Clamp with `camera.zMax()`, never the `CAMERA_ZMAX` constant (that is the small-galaxy value).
+- **float32 never sees a world coordinate.** Star instances and the camera are uploaded relative to the floating origin (re-based when the camera drifts > 16 384 px). Anything else that reaches the GPU must be wrapped/re-based too: the background dusting uses the camera wrapped to `BG_WORLD_PERIOD` (`wrapToPeriod`), time-based phases are wrapped to their period. At r = 2e6 a raw float32 world coordinate has 0.25-unit steps = thousands of pixels at depth.
+- **Aggregate tiles draw glow + representative stars.** `TileManager` maps an aggregate tile's `stars[]` as ordinary stars; they are the same ids the star lists carry, so the aggregate→star-list boundary only adds stars.
+- **Per-frame work is bounded by the view:** ≤ 64 tiles per level (two levels while cross-fading), each ≤ 128 representative stars + 64 impostors or a ≤ 5×5-cell star list. The minimap draws the normalised density field and markers — it never enumerates stars.
+- **Key detail ramps to PHYSICAL depth, never raw zoom.** "How much detail" (haze hand-off, fog veil, landmark/label gates, scale tier) depends on pixels per world unit: use `camera.physicalLevelF()` / `physicalZoomFactor()` on the CPU and `sizeK = max(uRmax/1000, 1)` in shaders. Raw `levelF`/`zoomFactor` is only for "is the whole galaxy on screen". Every such expression must reduce exactly to the historical one at `rMax = 1000` (small renders pixel-identically).
+- **Intermediate zooms need their own richness:** larger shapes have many levels between overview and resolved stars. There the nebula keeps going with view-following cloud detail (`fbmP`, lattice-periodic so float32-safe), impostors are jittered + spacing-sized (no dot lattice), and representative stars are de-gridded and population-styled (`ditherRepresentatives`). Any new noise in the nebula shader fed with world-scale coordinates must wrap its hash input.
+- The diagnostics probes are opt-in: dev mode or `?diag=1` (`diagnosticsEnabled`).
+- Prove changes with `frontend/e2e/galaxy-scale.perf.mjs` (small vs colossal fly-through) and LOOK at the screenshots.
+
 ## Camera & motion (carry over from PoC, proven good)
 - Exponential zoom: `scale = base^z`. Each zoom step multiplies scale.
 - **Target vs rendered** camera state; ease rendered → target each frame with frame-rate-independent damping (`exp(-rate*dt)`).

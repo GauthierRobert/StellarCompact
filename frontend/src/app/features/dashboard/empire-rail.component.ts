@@ -178,21 +178,21 @@ function fmtN(n: number): string {
     .stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 0 10px 8px; }
     .stat-tile { display: flex; flex-direction: column; align-items: center; padding: 7px 4px; background: transparent; border: 1px solid var(--sc-border); border-radius: var(--rounded-xs); }
     .stat-val { font: 700 17px/1 var(--sc-mono); font-variant-numeric: tabular-nums; color: var(--sc-text); }
-    .stat-lbl { font: 400 8.5px/1 var(--din-body); letter-spacing: 1.6px; text-transform: uppercase; color: var(--sc-text-faint); margin-top: 3px; }
+    .stat-lbl { font: 400 12px/1 var(--din-body); letter-spacing: 1.6px; text-transform: uppercase; color: var(--sc-text-faint); margin-top: 3px; }
     .rep-row { display: flex; align-items: center; gap: 6px; padding: 2px 10px 8px; }
-    .rep-lbl { font: 400 9px/1 var(--din-body); letter-spacing: 1.6px; text-transform: uppercase; color: var(--sc-text-faint); flex-shrink: 0; }
+    .rep-lbl { font: 400 12px/1 var(--din-body); letter-spacing: 1.6px; text-transform: uppercase; color: var(--sc-text-faint); flex-shrink: 0; }
     .rep-bar-wrap { flex: 1; }
     .rep-bar-track { position: relative; height: 5px; border-radius: var(--rounded-full); background: rgba(255,255,255,0.08); overflow: hidden; }
     .rep-bar-neg { position: absolute; right: 50%; top: 0; bottom: 0; background: var(--sc-bad); border-radius: var(--rounded-full) 0 0 var(--rounded-full); transition: width 0.5s ease; }
     .rep-bar-pos { position: absolute; left: 50%; top: 0; bottom: 0; background: var(--sc-good); border-radius: 0 var(--rounded-full) var(--rounded-full) 0; transition: width 0.5s ease; }
-    .rep-val { font: 600 10px/1 var(--sc-mono); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+    .rep-val { font: 600 12px/1 var(--sc-mono); font-variant-numeric: tabular-nums; flex-shrink: 0; }
     .item-list { list-style: none; margin: 0; padding: 0 10px 8px; display: flex; flex-direction: column; gap: 8px; }
     .build-item, .research-item, .trade-item { display: flex; flex-direction: column; gap: 3px; }
     .build-header, .res-header { display: flex; align-items: center; gap: 5px; }
-    .build-icon { font-size: 11px; flex-shrink: 0; width: 14px; text-align: center; }
-    .build-name, .research-name { flex: 1; font: 600 11px/1 var(--din-body); color: var(--sc-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .build-eta, .research-eta { font: 600 9px/1 var(--sc-mono); color: var(--sc-text-dim); flex-shrink: 0; }
-    .build-loc { font: 10px var(--sc-mono); color: var(--sc-text-faint); }
+    .build-icon { font-size: 12px; flex-shrink: 0; width: 14px; text-align: center; }
+    .build-name, .research-name { flex: 1; font: 600 12px/1 var(--din-body); color: var(--sc-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .build-eta, .research-eta { font: 600 12px/1 var(--sc-mono); color: var(--sc-text-dim); flex-shrink: 0; }
+    .build-loc { font: 12px var(--sc-mono); color: var(--sc-text-faint); }
     .bcat-military { color: var(--sc-bad); }
     .bcat-science { color: var(--sc-energy); }
     .bcat-industry { color: var(--sc-minerals); }
@@ -210,34 +210,34 @@ function fmtN(n: number): string {
     .ffield-physics { background: var(--sc-energy); }
     .ffield-engineering { background: var(--sc-warn); }
     .ffield-society { background: var(--sc-influence); }
-    .unlocked-badge { font: 600 9px/1 var(--sc-mono); color: var(--sc-good); flex-shrink: 0; }
+    .unlocked-badge { font: 600 12px/1 var(--sc-mono); color: var(--sc-good); flex-shrink: 0; }
     .fleet-item { display: flex; align-items: center; gap: 6px; }
     .fleet-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
     .fst-idle { background: var(--sc-text-faint); }
     .fst-moving { background: var(--sc-energy); }
     .fst-engaged { background: var(--sc-bad); }
     .fst-defending { background: var(--sc-alloys); }
-    .fleet-name { flex: 1; font: 600 11px/1 var(--din-body); color: var(--sc-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .fleet-str { font: 600 11px/1 var(--sc-mono); font-variant-numeric: tabular-nums; color: var(--sc-text-dim); flex-shrink: 0; }
-    .fleet-tag { font-size: 8px; flex-shrink: 0; }
+    .fleet-name { flex: 1; font: 600 12px/1 var(--din-body); color: var(--sc-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .fleet-str { font: 600 12px/1 var(--sc-mono); font-variant-numeric: tabular-nums; color: var(--sc-text-dim); flex-shrink: 0; }
+    .fleet-tag { font-size: 12px; flex-shrink: 0; }
     .ftag-idle { color: var(--sc-text-faint); border-color: var(--sc-border); }
     .ftag-moving { color: var(--sc-energy); border-color: rgba(127,216,239,0.3); }
     .ftag-engaged { color: var(--sc-bad); border-color: rgba(255,84,104,0.3); }
     .ftag-defending { color: var(--sc-alloys); border-color: rgba(194,168,232,0.3); }
     .trade-partner { display: flex; align-items: center; gap: 5px; }
     .partner-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
-    .partner-name { flex: 1; font: 600 11px/1 var(--din-body); color: var(--sc-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .partner-name { flex: 1; font: 600 12px/1 var(--din-body); color: var(--sc-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .trade-detail { display: flex; align-items: center; justify-content: space-between; }
-    .trade-goods { font: 10px var(--sc-mono); color: var(--sc-text-dim); }
-    .trade-bal { font: 600 10px/1 var(--sc-mono); font-variant-numeric: tabular-nums; }
-    .tst-tag { font-size: 8px; flex-shrink: 0; }
+    .trade-goods { font: 12px var(--sc-mono); color: var(--sc-text-dim); }
+    .trade-bal { font: 600 12px/1 var(--sc-mono); font-variant-numeric: tabular-nums; }
+    .tst-tag { font-size: 12px; flex-shrink: 0; }
     .tst-active { color: var(--sc-good); border-color: rgba(95,214,164,0.35); }
     .tst-pending { color: var(--sc-warn); border-color: rgba(232,192,97,0.35); }
     .tst-strained { color: var(--sc-bad); border-color: rgba(255,84,104,0.35); }
     .relation-item { display: flex; align-items: center; gap: 5px; }
     .rel-swatch { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
-    .rel-name { flex: 1; font: 600 10px/1 var(--din-body); color: var(--sc-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .rel-tag { font-size: 8px; flex-shrink: 0; }
+    .rel-name { flex: 1; font: 600 12px/1 var(--din-body); color: var(--sc-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .rel-tag { font-size: 12px; flex-shrink: 0; }
     .rst-war { color: var(--sc-bad); border-color: rgba(255,84,104,0.4); background: rgba(255,84,104,0.08); }
     .rst-allied { color: var(--sc-good); border-color: rgba(95,214,164,0.4); background: rgba(95,214,164,0.08); }
     .rst-truce, .rst-tribute { color: var(--sc-warn); border-color: rgba(232,192,97,0.35); }
@@ -245,8 +245,8 @@ function fmtN(n: number): string {
     .opinion-bar { position: relative; width: 42px; height: 4px; background: rgba(255,255,255,0.08); border-radius: 2px; flex-shrink: 0; overflow: hidden; }
     .opinion-fill { position: absolute; top: 0; bottom: 0; background: var(--sc-text-dim); border-radius: 2px; transition: left 0.4s ease, width 0.4s ease; }
     .opinion-mid { position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: var(--sc-border-bright); }
-    .opinion-val { font: 600 9px/1 var(--sc-mono); font-variant-numeric: tabular-nums; color: var(--sc-text-faint); width: 28px; text-align: right; flex-shrink: 0; }
-    .war-count { color: var(--sc-bad); border-color: rgba(255,84,104,0.4); background: rgba(255,84,104,0.1); font-size: 8px; flex-shrink: 0; }
+    .opinion-val { font: 600 12px/1 var(--sc-mono); font-variant-numeric: tabular-nums; color: var(--sc-text-faint); width: 28px; text-align: right; flex-shrink: 0; }
+    .war-count { color: var(--sc-bad); border-color: rgba(255,84,104,0.4); background: rgba(255,84,104,0.1); font-size: 12px; flex-shrink: 0; }
     .pos { color: var(--sc-good); }
     .neg { color: var(--sc-bad); }
   `],

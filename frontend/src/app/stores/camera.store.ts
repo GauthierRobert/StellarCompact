@@ -1,4 +1,4 @@
-import { computed, Injectable, signal } from '@angular/core';
+import { isDevMode, computed, Injectable, signal } from '@angular/core';
 
 /**
  * Camera store — signal-based service mirroring the PoC camera model exactly.
@@ -72,7 +72,51 @@ export interface ZoomAnchor {
 
 export const CAMERA_BASE = 2;
 export const CAMERA_ZMIN = -1.5;
+/** Deepest zoom exponent of the SMALL galaxy (rMax = 1000); see cameraZMax. */
 export const CAMERA_ZMAX = 15;
+/** The galaxy radius CAMERA_ZMAX is calibrated for. */
+export const CAMERA_ZMAX_REFERENCE_R_MAX = 1000;
+
+/**
+ * Deepest zoom exponent for a galaxy of radius `rMax`.
+ *
+ * `scale = fit * 2^z` and `fit ∝ 1 / rMax`, so the same z shows a region
+ * `rMax`-proportionally larger in a bigger galaxy. To reach the SAME absolute
+ * magnification (a single system filling the screen) the range must grow by
+ * `log2(rMax / 1000)`: 15 for the small galaxy, 26 for the billion-star
+ * `colossal` one (rMax = 2 048 000) — over eight orders of magnitude of zoom
+ * between the whole galaxy and one star. Radii at or below the reference keep
+ * the historical range.
+ */
+export function cameraZMax(rMax: number): number {
+  const extra = Math.log2(rMax / CAMERA_ZMAX_REFERENCE_R_MAX);
+  return CAMERA_ZMAX + (Number.isFinite(extra) && extra > 0 ? extra : 0);
+}
+/**
+ * Whether the read-only galaxy diagnostics probes (`__stellarCamera`,
+ * `__stellarTiles`) may be installed: Angular dev mode, or an explicit
+ * `?diag=1` on the page URL. Never on by default in a production build.
+ */
+export function diagnosticsEnabled(): boolean {
+  if (isDevMode()) {
+    return true;
+  }
+  try {
+    return new URLSearchParams(globalThis.location?.search ?? '').get('diag') === '1';
+  } catch {
+    return false;
+  }
+}
+/**
+ * How many zoom levels deeper than the reference (small) galaxy a galaxy of
+ * radius `rMax` is: `log2(rMax / 1000)`, never negative. Subtracting it from a
+ * zoom exponent gives the PHYSICAL depth — the exponent at which a small galaxy
+ * shows the same pixels per world unit — which is what every "how much detail
+ * do we draw" ramp must be keyed to (0 for the small galaxy: nothing changes).
+ */
+export function cameraDepthOffset(rMax: number): number {
+  return cameraZMax(rMax) - CAMERA_ZMAX;
+}
 /** Default galaxy radius — matches PoC seed R_MAX; updated from tile metadata when E7-03 lands. */
 export const GALAXY_R_MAX_DEFAULT = 8000;
 
@@ -94,6 +138,13 @@ export const GALAXY_R_MAX_DEFAULT = 8000;
  * sub-pixel, large enough that re-bases are infrequent (a few per long pan).
  */
 export const ORIGIN_REBASE_PX = 16384;
+
+/** Zoom-exponent distance below which the eased zoom snaps onto its target. */
+const ZOOM_SETTLE_EPS = 1e-4;
+/** Screen-pixel distance below which the eased pan snaps onto its target. */
+const PAN_SETTLE_PX = 0.02;
+/** Fling speed (CSS px / second) below which momentum is cancelled. */
+const MOMENTUM_SETTLE_PX_PER_S = 0.5;
 
 // ---------------------------------------------------------------------------
 // Store
@@ -137,6 +188,8 @@ export class CameraStore {
 
   readonly state = this._cam.asReadonly();
   readonly viewport = this._viewport.asReadonly();
+  /** Galaxy radius in world units (the galaxy occupies [-rMax, rMax]²). */
+  readonly rMax = this._rMax.asReadonly();
 
   /**
    * Current floating-origin world anchor (E8-07). The renderer subtracts this
@@ -158,17 +211,31 @@ export class CameraStore {
   });
 
   /** Rendered scale in CSS pixels per world unit. PoC: `fit() * BASE^z`. */
-  readonly scale = computed<number>(
-    () => this.fitScale() * Math.pow(CAMERA_BASE, this._cam().z),
-  );
+  readonly scale = computed<number>(() => this.fitScale() * Math.pow(CAMERA_BASE, this._cam().z));
 
   /** Target scale used during drag (PoC scaleT). */
-  readonly scaleT = computed<number>(
-    () => this.fitScale() * Math.pow(CAMERA_BASE, this._cam().tz),
-  );
+  readonly scaleT = computed<number>(() => this.fitScale() * Math.pow(CAMERA_BASE, this._cam().tz));
+
+  /** Deepest zoom exponent for the current galaxy radius (see cameraZMax). */
+  readonly zMax = computed<number>(() => cameraZMax(this._rMax()));
 
   /** Zoom factor relative to fit (1.0 = galaxy fills screen). PoC readout: `s / fit()`. */
   readonly zoomFactor = computed<number>(() => this.scale() / this.fitScale());
+
+  /** Zoom levels this galaxy is deeper than the small one (see cameraDepthOffset). */
+  readonly depthOffset = computed<number>(() => cameraDepthOffset(this._rMax()));
+
+  /**
+   * Physical zoom exponent: the eased exponent a SMALL galaxy would be at for
+   * the same pixels per world unit. Key detail ramps (scale tier, object and
+   * label gates) to this, not to the raw exponent — equal to it when rMax = 1000.
+   */
+  readonly physicalLevelF = computed<number>(() => this._cam().z - this.depthOffset());
+
+  /** Physical zoom factor: `zoomFactor` of the equivalent small-galaxy view. */
+  readonly physicalZoomFactor = computed<number>(
+    () => this.zoomFactor() / Math.pow(CAMERA_BASE, this.depthOffset()),
+  );
 
   /** Continuous LOD exponent (eased) — consumers derive tile zoom from this. */
   readonly levelF = computed<number>(() => this._cam().z);
@@ -214,6 +281,33 @@ export class CameraStore {
     return { minX: x - hw, minY: y - hh, maxX: x + hw, maxY: y + hh };
   });
 
+  constructor() {
+    // Read-only diagnostics probe for the galaxy-scale perf script
+    // (frontend/e2e/galaxy-scale.perf.mjs). Opt-in: only installed in dev mode
+    // or when the page URL carries ?diag=1. Exposes no mutators.
+    if (!diagnosticsEnabled()) {
+      return;
+    }
+    (globalThis as { __stellarCamera?: () => Record<string, number> }).__stellarCamera = () => {
+      const c = this._cam();
+      const o = this._origin();
+      const v = this._viewport();
+      return {
+        x: c.x,
+        y: c.y,
+        z: c.z,
+        tz: c.tz,
+        zMax: this.zMax(),
+        rMax: this._rMax(),
+        scale: this.scale(),
+        originX: o.x,
+        originY: o.y,
+        cssWidth: v.cssWidth,
+        cssHeight: v.cssHeight,
+      };
+    };
+  }
+
   // ---- mutators ----
 
   /** Update viewport dimensions — call from renderer on resize. */
@@ -223,7 +317,16 @@ export class CameraStore {
 
   /** Update galaxy radius from tile metadata. */
   setRMax(rMax: number): void {
+    if (rMax === this._rMax()) {
+      return;
+    }
     this._rMax.set(rMax);
+    // A smaller galaxy has a shallower zoom range: keep the camera inside it.
+    const zMax = cameraZMax(rMax);
+    const c = this._cam();
+    if (c.tz > zMax || c.z > zMax) {
+      this._cam.set({ ...c, tz: Math.min(c.tz, zMax), z: Math.min(c.z, zMax) });
+    }
   }
 
   /**
@@ -265,7 +368,7 @@ export class CameraStore {
     const anchorScreen: Vec2 = { x: screenX, y: screenY };
     this._cam.update((c) => ({
       ...c,
-      tz: Math.max(CAMERA_ZMIN, Math.min(CAMERA_ZMAX, c.tz + dz)),
+      tz: Math.max(CAMERA_ZMIN, Math.min(this.zMax(), c.tz + dz)),
     }));
     return { anchorWorld, anchorScreen };
   }
@@ -282,52 +385,85 @@ export class CameraStore {
    *
    * @param dt     Frame delta time in seconds
    * @param anchor Zoom anchor; null when not actively zooming
+   * @returns true while the camera is still moving (another frame is needed);
+   *          false once it has fully settled on its target.
    */
-  stepFrame(dt: number, anchor: ZoomAnchor | null): void {
+  stepFrame(dt: number, anchor: ZoomAnchor | null): boolean {
     const fitScale = this.fitScale();
     const { cssWidth, cssHeight } = this._viewport();
-    this._cam.update((c) => {
-      let { x, y, z, tx, ty, vx, vy } = c;
-      const { tz } = c;
+    const c = this._cam();
+    let { x, y, z, tx, ty, vx, vy } = c;
+    const { tz } = c;
 
-      // 1 & 2: zoom easing + anchor correction
-      if (Math.abs(tz - z) > 1e-5) {
-        z = expEase(z, tz, 15, dt);
-        if (anchor !== null) {
-          const s = fitScale * Math.pow(CAMERA_BASE, z);
-          const newWorldX = x + (anchor.anchorScreen.x - cssWidth / 2) / s;
-          const newWorldY = y + (anchor.anchorScreen.y - cssHeight / 2) / s;
-          x += anchor.anchorWorld.x - newWorldX;
-          y += anchor.anchorWorld.y - newWorldY;
-          tx = x;
-          ty = y;
-        }
+    // 1 & 2: zoom easing + anchor correction
+    if (Math.abs(tz - z) > ZOOM_SETTLE_EPS) {
+      z = expEase(z, tz, 15, dt);
+      if (Math.abs(tz - z) <= ZOOM_SETTLE_EPS) {
+        z = tz; // snap: the asymptotic tail would otherwise never terminate
       }
-
-      // 3: momentum
-      if (Math.abs(vx) > 1e-4 || Math.abs(vy) > 1e-4) {
-        tx += vx * dt;
-        ty += vy * dt;
-        const decay = Math.exp(-4.5 * dt);
-        vx *= decay;
-        vy *= decay;
-        if (Math.hypot(vx, vy) < 0.002) {
-          vx = 0;
-          vy = 0;
-        }
+      if (anchor !== null) {
+        const s = fitScale * Math.pow(CAMERA_BASE, z);
+        const newWorldX = x + (anchor.anchorScreen.x - cssWidth / 2) / s;
+        const newWorldY = y + (anchor.anchorScreen.y - cssHeight / 2) / s;
+        x += anchor.anchorWorld.x - newWorldX;
+        y += anchor.anchorWorld.y - newWorldY;
+        tx = x;
+        ty = y;
       }
+    }
 
-      // 4: pan easing
+    // 3: momentum
+    if (Math.abs(vx) > 1e-4 || Math.abs(vy) > 1e-4) {
+      tx += vx * dt;
+      ty += vy * dt;
+      const decay = Math.exp(-4.5 * dt);
+      vx *= decay;
+      vy *= decay;
+      // Stop the fling once it is slower than a small fraction of a pixel per
+      // second at the current zoom (a world-unit threshold alone never settles
+      // when zoomed out and lingers for seconds when zoomed deep in).
+      const scaleNow = fitScale * Math.pow(CAMERA_BASE, z);
+      if (Math.hypot(vx, vy) * scaleNow < MOMENTUM_SETTLE_PX_PER_S || Math.hypot(vx, vy) < 0.002) {
+        vx = 0;
+        vy = 0;
+      }
+    } else if (vx !== 0 || vy !== 0) {
+      vx = 0;
+      vy = 0;
+    }
+
+    // 4: pan easing (snap once within a sub-pixel of the target)
+    if (x !== tx || y !== ty) {
       x = expEase(x, tx, 18, dt);
       y = expEase(y, ty, 18, dt);
+      const scaleNow = fitScale * Math.pow(CAMERA_BASE, z);
+      if (Math.hypot(tx - x, ty - y) * scaleNow < PAN_SETTLE_PX) {
+        x = tx;
+        y = ty;
+      }
+    }
 
-      return { x, y, z, tx, ty, tz, vx, vy };
-    });
+    // Idle fast-path: when nothing moved, do NOT write the signal. A settled
+    // camera then produces zero signal churn, so signal consumers (HUD badges,
+    // minimap effect, the on-demand render loop) stay quiescent between inputs.
+    const changed =
+      x !== c.x ||
+      y !== c.y ||
+      z !== c.z ||
+      tx !== c.tx ||
+      ty !== c.ty ||
+      vx !== c.vx ||
+      vy !== c.vy;
+    if (!changed) {
+      return false;
+    }
+    this._cam.set({ x, y, z, tx, ty, tz, vx, vy });
 
     // 5: floating-origin re-base (E8-07). Done AFTER the camera settles so we
     // re-base around the rendered position. Transparent: changes only the GPU
     // reference frame, never the on-screen result (see rebaseOrigin).
     this.maybeRebaseOrigin();
+    return true;
   }
 
   /**
@@ -371,7 +507,7 @@ export class CameraStore {
       ...c,
       tx: worldX,
       ty: worldY,
-      tz: Math.max(CAMERA_ZMIN, Math.min(CAMERA_ZMAX, tz)),
+      tz: Math.max(CAMERA_ZMIN, Math.min(this.zMax(), tz)),
     }));
   }
 }
@@ -384,11 +520,6 @@ export class CameraStore {
  * Exponential ease — identical to PoC expEase.
  * Equivalent to `target + (current - target) * exp(-rate * dt)`.
  */
-export function expEase(
-  current: number,
-  target: number,
-  rate: number,
-  dt: number,
-): number {
+export function expEase(current: number, target: number, rate: number, dt: number): number {
   return target + (current - target) * Math.exp(-rate * dt);
 }

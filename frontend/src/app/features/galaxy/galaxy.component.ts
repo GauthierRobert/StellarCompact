@@ -5,39 +5,41 @@ import {
   ElementRef,
   NgZone,
   OnDestroy,
+  effect,
   inject,
   input,
   signal,
+  untracked,
   viewChild,
 } from '@angular/core';
 import {
   CameraStore,
-  CAMERA_ZMAX,
+  CAMERA_BASE,
   FactionStore,
   OverlayStore,
   SelectionStore,
+  type RouteOverlay,
   type SelectedSystemInfo,
   type SystemOverlay,
   type ZoomAnchor,
 } from '../../stores';
 import { ViewSettingsStore } from '../../stores/view-settings.store';
 import { DemoModeService } from '../../services/demo-mode.service';
-import { lodTransition } from './tile.service';
-import { TileManager, type LayeredScene } from './tile-manager';
+import { systemName } from '../../util/system-names';
+import { TileManager, viewKey, type LayeredScene } from './tile-manager';
 import { CanvasDrawLayer, proceduralPlanets } from './canvas-draw-layer';
 import { WebglDrawLayer } from './webgl-draw-layer';
 import {
+  activateStars,
   buildFogReveals,
   buildOverlayMarks,
   buildOverlayRoutes,
+  positionIndex,
   buildTerritories,
   hexToRgb01,
   indexStarsBySystemId,
 } from './overlay-layer';
-import {
-  toRenderObject,
-  toSelectedObject,
-} from './interstellar-objects';
+import { toRenderObject, toSelectedObject } from './interstellar-objects';
 import {
   buildVisibleSectors,
   sectorBounds,
@@ -49,6 +51,7 @@ import {
 } from './sectors';
 import {
   SPECTRAL_ORDER,
+  activeSystemIdOf,
   type GalaxyDrawLayer,
   type RenderAggregate,
   type RenderFog,
@@ -61,10 +64,7 @@ import {
   type RenderTerritory,
   type ViewTransform,
 } from './render-model';
-import type {
-  SelectedObjectInfo,
-  SelectedSectorInfo,
-} from '../../stores/selection.store';
+import type { SelectedObjectInfo, SelectedSectorInfo } from '../../stores/selection.store';
 
 /**
  * Galaxy view — WebGL2 instanced renderer (E8-01), Canvas2D fallback (E7-02).
@@ -96,28 +96,35 @@ import type {
   template: `<canvas
       #canvas
       class="galaxy-canvas"
+      tabindex="0"
+      role="application"
+      aria-roledescription="map"
+      aria-label="Galaxy map. Drag or use the arrow keys to pan, plus and minus to zoom, zero to reset the view."
       (pointerdown)="onPointerDown($event)"
       (pointermove)="onPointerMove($event)"
       (pointerup)="onPointerUp($event)"
-      (pointercancel)="onPointerUp($event)"
+      (pointercancel)="onPointerCancel($event)"
       (wheel)="onWheel($event)"
       (dblclick)="onDblClick($event)"
+      (keydown)="onKeyDown($event)"
     ></canvas>
     @if (hoveredSectorLabel(); as lbl) {
-      <div
-        class="sector-tooltip"
-        [style.left.px]="lbl.x"
-        [style.top.px]="lbl.y"
-      >
+      <div class="sector-tooltip" [style.left.px]="lbl.x" [style.top.px]="lbl.y">
         <span class="sector-tooltip-name">{{ lbl.name }}</span>
         <span class="sector-tooltip-desig">{{ lbl.desig }}</span>
       </div>
     }
     @if (unsupported()) {
       <div class="galaxy-fallback" role="alert">
-        Galaxy view unavailable: this browser cannot create a WebGL2 or 2D
-        canvas context.
+        Galaxy view unavailable: this browser cannot create a WebGL2 or 2D canvas context.
       </div>
+    } @else if (contextLost()) {
+      <div class="galaxy-fallback" role="status">
+        Graphics context lost. Restoring the galaxy view…
+      </div>
+    }
+    @if (tileError()) {
+      <div class="galaxy-notice" role="status">Star data is unavailable. Retrying…</div>
     }`,
   styles: [
     `
@@ -125,7 +132,7 @@ import type {
         display: block;
         position: absolute;
         inset: 0;
-        background: #000308;
+        background: #000;
       }
       .galaxy-canvas {
         display: block;
@@ -137,6 +144,24 @@ import type {
       .galaxy-canvas:active {
         cursor: grabbing;
       }
+      .galaxy-canvas:focus-visible {
+        outline: 2px solid rgba(255, 255, 255, 0.85);
+        outline-offset: -2px;
+      }
+      .galaxy-notice {
+        position: absolute;
+        left: 50%;
+        bottom: 72px;
+        transform: translateX(-50%);
+        z-index: 6;
+        padding: 6px 12px;
+        border: 1px solid rgba(255, 255, 255, 0.3);
+        border-radius: 4px;
+        background: rgba(0, 0, 0, 0.82);
+        color: var(--sc-warn);
+        font: 13px/1.3 var(--din-body);
+        pointer-events: none;
+      }
       .galaxy-fallback {
         position: absolute;
         inset: 0;
@@ -145,8 +170,8 @@ import type {
         justify-content: center;
         padding: 2rem;
         text-align: center;
-        color: #aab4d6;
-        font: 14px/1.5 system-ui, sans-serif;
+        color: var(--sc-text-dim);
+        font: 14px/1.5 var(--din-body);
         pointer-events: none;
       }
       .sector-tooltip {
@@ -157,8 +182,8 @@ import type {
         flex-direction: column;
         gap: 1px;
         padding: 4px 8px;
-        background: rgba(4, 8, 16, 0.82);
-        border: 1px solid rgba(96, 170, 255, 0.35);
+        background: var(--sc-panel);
+        border: 1px solid var(--sc-border-bright);
         border-radius: 4px;
         backdrop-filter: blur(4px);
         -webkit-backdrop-filter: blur(4px);
@@ -166,15 +191,15 @@ import type {
         white-space: nowrap;
       }
       .sector-tooltip-name {
-        font: 700 11px/1.1 'Courier New', monospace;
+        font: 600 13px/1.2 var(--din-body);
         letter-spacing: 0.5px;
-        color: #d6e8ff;
+        color: var(--sc-text);
       }
       .sector-tooltip-desig {
-        font: 600 9px/1 'Courier New', monospace;
+        font: 500 12px/1 var(--din-body);
         letter-spacing: 1.5px;
         text-transform: uppercase;
-        color: rgba(120, 170, 235, 0.7);
+        color: var(--sc-text-dim);
       }
     `,
   ],
@@ -185,8 +210,7 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
   /** Galaxy radius in world units (matches backend GalaxyConstants.R_MAX). */
   readonly rMax = input<number>(1000);
 
-  private readonly canvasRef =
-    viewChild.required<ElementRef<HTMLCanvasElement>>('canvas');
+  private readonly canvasRef = viewChild.required<ElementRef<HTMLCanvasElement>>('canvas');
 
   private readonly camera = inject(CameraStore);
   private readonly overlay = inject(OverlayStore);
@@ -214,9 +238,32 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     x: number;
     y: number;
   } | null>(null);
+  /** True between a WebGL context loss and its restoration. */
+  readonly contextLost = signal(false);
+  /** True while visible star tiles are failing to load (a retry is pending). */
+  readonly tileError = signal(false);
   private rafId = 0;
   private lastFrame = 0;
   private running = false;
+  /** A frame is already scheduled with requestAnimationFrame. */
+  private frameQueued = false;
+  /** Time origin so the float32 shader clock keeps sub-ms precision. */
+  private timeOrigin = 0;
+  /** Frozen clock value used when the user prefers reduced motion. */
+  private frozenTime = 0;
+  /** `prefers-reduced-motion: reduce` — ambient animation is disabled. */
+  private reducedMotion = false;
+  private motionQuery: MediaQueryList | null = null;
+  private readonly onMotionChange = (e: MediaQueryListEvent): void => {
+    this.reducedMotion = e.matches;
+    this.requestFrame();
+  };
+  /** devicePixelRatio watcher (browser zoom / dragging between monitors). */
+  private dprQuery: MediaQueryList | null = null;
+  private readonly onDprChange = (): void => {
+    this.syncViewport();
+    this.watchDpr();
+  };
 
   // pointer drag state
   private dragging = false;
@@ -228,12 +275,24 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
   private downY = 0;
   private downT = 0;
   private moved = 0;
+  private dragPointerId = -1;
+
+  // touch pointers currently down (pinch-zoom) and the previous pinch sample
+  private readonly touches = new Map<number, { x: number; y: number }>();
+  private pinchDist = 0;
+  private pinchMid = { x: 0, y: 0 };
 
   // pending zoom anchor (consumed by stepFrame while easing)
   private anchor: ZoomAnchor | null = null;
 
   // resolved render-input from the most recent tile fetch
   private sceneStars: readonly RenderStar[] = [];
+  /** Memo of {@link joinedStars}: the tile stars stamped with their live system. */
+  private joinedMemo: {
+    stars: readonly RenderStar[];
+    systems: readonly SystemOverlay[];
+    value: readonly RenderStar[];
+  } | null = null;
   private sceneAggregates: readonly RenderAggregate[] = [];
 
   // sector grid hover (only tracked while the grid overlay is enabled)
@@ -244,7 +303,77 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
 
   // tile-fetch throttling: refetch only when the visible address set changes
   private lastFetchKey = '';
-  private fetchInFlight = false;
+  /** Inputs the fetch key was last derived from (skip the maths when idle). */
+  private fetchKeyCam: unknown = null;
+  private fetchKeyViewport: unknown = null;
+  private fetchKeySeed = '';
+  private fetchKeyRmax = 0;
+  /** Monotonic assemble ids: results older than the last applied are dropped. */
+  private fetchSeq = 0;
+  private appliedFetchSeq = 0;
+  private fetchRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private fetchRetryDelayMs = TILE_RETRY_MIN_MS;
+
+  // Per-frame scene parts memoised on their input identities, so an idle or
+  // merely-panning frame allocates nothing for layers whose inputs are unchanged.
+  private overlayMemo: {
+    systems: unknown;
+    routes: unknown;
+    stars: unknown;
+    factions: unknown;
+    flags: number;
+    value: ReturnType<GalaxyComponent['computeOverlay']>;
+  } | null = null;
+  private objectsMemo: {
+    bbox: unknown;
+    objects: unknown;
+    selectedId: string | null;
+    value: readonly RenderObject[];
+  } | null = null;
+  private sectorsMemo: {
+    bbox: unknown;
+    systems: unknown;
+    factions: unknown;
+    selectedId: string | null;
+    hoveredId: string | null;
+    rMax: number;
+    value: RenderSectors;
+  } | null = null;
+  private transformMemo: {
+    cam: unknown;
+    viewport: unknown;
+    origin: unknown;
+    value: ViewTransform;
+  } | null = null;
+
+  /**
+   * Wake the on-demand render loop whenever anything the scene is built from
+   * changes: the camera (also moved externally, e.g. by the minimap), the live
+   * overlay, faction colours, view toggles, the selection, or the inputs. The
+   * frame itself reads the stores directly; this effect only schedules it.
+   */
+  private readonly wake = effect(() => {
+    this.camera.state();
+    this.camera.viewport();
+    this.overlay.allSystems();
+    this.overlay.activeRoutes();
+    this.factions.factions();
+    this.settings.fogOfWar();
+    this.settings.showRoutes();
+    this.settings.showTerritories();
+    this.settings.showConflict();
+    this.settings.showObjects();
+    this.settings.showSectors();
+    this.selection.selectedObject();
+    this.selection.selectedSector();
+    this.demo.enabled();
+    this.seed();
+    const rMax = this.rMax();
+    untracked(() => {
+      this.camera.setRMax(rMax);
+      this.requestFrame();
+    });
+  });
 
   private resizeObserver: ResizeObserver | null = null;
 
@@ -260,7 +389,23 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
       this.backend.set('none');
       return;
     }
+    if (this.draw instanceof WebglDrawLayer) {
+      this.draw.onContextStateChange = (lost) => {
+        this.contextLost.set(lost);
+        if (!lost) {
+          // Fresh context: backing-store size + every buffer must be redone.
+          this.syncViewport(true);
+        }
+        this.requestFrame();
+      };
+    }
+    if (typeof matchMedia === 'function') {
+      this.motionQuery = matchMedia('(prefers-reduced-motion: reduce)');
+      this.reducedMotion = this.motionQuery.matches;
+      this.motionQuery.addEventListener?.('change', this.onMotionChange);
+    }
     this.syncViewport();
+    this.watchDpr();
 
     // Observe element size for responsive resize (zoneless-friendly).
     if (typeof ResizeObserver !== 'undefined') {
@@ -271,9 +416,9 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     // RAF loop runs outside Angular so it never triggers change detection.
     this.zone.runOutsideAngular(() => {
       this.running = true;
-      this.lastFrame =
-        typeof performance !== 'undefined' ? performance.now() : 0;
-      this.scheduleFrame();
+      this.lastFrame = typeof performance !== 'undefined' ? performance.now() : 0;
+      this.timeOrigin = this.lastFrame;
+      this.requestFrame();
     });
   }
 
@@ -300,36 +445,114 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.running = false;
+    this.frameQueued = false;
     if (this.rafId && typeof cancelAnimationFrame !== 'undefined') {
       cancelAnimationFrame(this.rafId);
     }
+    if (this.fetchRetryTimer !== null) {
+      clearTimeout(this.fetchRetryTimer);
+      this.fetchRetryTimer = null;
+    }
+    // Invalidate any assemble still in flight and abort its HTTP requests.
+    this.fetchSeq++;
+    this.appliedFetchSeq = this.fetchSeq;
+    this.tileManager.cancelPending();
+    this.motionQuery?.removeEventListener?.('change', this.onMotionChange);
+    this.motionQuery = null;
+    this.dprQuery?.removeEventListener?.('change', this.onDprChange);
+    this.dprQuery = null;
     this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     this.draw?.dispose();
     this.draw = null;
+    this.sceneStars = [];
+    this.sceneAggregates = [];
+    this.overlayMemo = null;
+    this.objectsMemo = null;
+    this.sectorsMemo = null;
+    this.transformMemo = null;
   }
 
   // --- viewport / dpr ---
 
-  private syncViewport(): void {
+  /**
+   * Match the canvas backing store to its CSS box × devicePixelRatio. No-op when
+   * nothing changed (assigning canvas.width clears the canvas, so an unguarded
+   * resync would flash). After a real resize the frame is redrawn synchronously
+   * — a ResizeObserver callback runs after this frame's rAF callbacks, so
+   * deferring the redraw would present one blank frame.
+   */
+  private syncViewport(force = false): void {
     const canvas = this.canvasRef().nativeElement;
-    const dpr = Math.min(
-      typeof devicePixelRatio !== 'undefined' ? devicePixelRatio : 1,
-      2,
-    );
+    const dpr = Math.min(typeof devicePixelRatio !== 'undefined' ? devicePixelRatio : 1, 2);
     const cssWidth = canvas.clientWidth || canvas.width || 800;
     const cssHeight = canvas.clientHeight || canvas.height || 600;
-    this.camera.setViewport({ cssWidth, cssHeight, dpr });
-    const widthPx = Math.round(cssWidth * dpr);
-    const heightPx = Math.round(cssHeight * dpr);
-    canvas.width = widthPx;
-    canvas.height = heightPx;
+    const widthPx = Math.max(1, Math.round(cssWidth * dpr));
+    const heightPx = Math.max(1, Math.round(cssHeight * dpr));
+    const vp = this.camera.viewport();
+    const sameViewport = vp.cssWidth === cssWidth && vp.cssHeight === cssHeight && vp.dpr === dpr;
+    const sameBacking = canvas.width === widthPx && canvas.height === heightPx;
+    if (sameViewport && sameBacking && !force) {
+      return;
+    }
+    if (!sameViewport) {
+      this.camera.setViewport({ cssWidth, cssHeight, dpr });
+    }
+    if (!sameBacking) {
+      canvas.width = widthPx;
+      canvas.height = heightPx;
+    }
     this.draw?.resize(widthPx, heightPx, dpr);
+    if (this.running) {
+      // Redraw now (see above) rather than on the next animation frame.
+      this.renderFrame(typeof performance !== 'undefined' ? performance.now() : this.lastFrame);
+    }
+  }
+
+  /**
+   * Re-arm a one-shot media query that fires when devicePixelRatio changes
+   * (browser zoom, moving the window between displays). A ResizeObserver does
+   * not fire for that when the CSS box is unchanged.
+   */
+  private watchDpr(): void {
+    this.dprQuery?.removeEventListener?.('change', this.onDprChange);
+    this.dprQuery = null;
+    if (typeof matchMedia !== 'function' || typeof devicePixelRatio === 'undefined') {
+      return;
+    }
+    this.dprQuery = matchMedia(`(resolution: ${devicePixelRatio}dppx)`);
+    this.dprQuery.addEventListener?.('change', this.onDprChange);
   }
 
   // --- pointer / wheel input -> camera store mutators ---
 
   onPointerDown(e: PointerEvent): void {
+    // One pointer drives the camera: ignore secondary touches and non-primary
+    // mouse buttons (they would otherwise corrupt the drag deltas).
+    if (e.pointerType === 'mouse' && e.button > 0) {
+      return;
+    }
+    if (e.pointerType === 'touch') {
+      this.touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
+      if (this.touches.size === 2) {
+        // Second finger down: the gesture becomes a pinch (never a tap).
+        this.dragging = false;
+        this.moved = Infinity;
+        this.pinchDist = this.touchSpread();
+        this.pinchMid = this.touchMid();
+        this.camera.resetMomentum();
+        this.requestFrame();
+        return;
+      }
+      if (this.touches.size > 2) {
+        return;
+      }
+    } else if (e.isPrimary === false) {
+      return;
+    }
     this.dragging = true;
+    this.dragPointerId = e.pointerId;
     this.lastX = e.clientX;
     this.lastY = e.clientY;
     this.lastT = e.timeStamp;
@@ -339,6 +562,7 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     this.moved = 0;
     this.camera.resetMomentum();
     (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
+    this.requestFrame();
   }
 
   onPointerMove(e: PointerEvent): void {
@@ -347,6 +571,13 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     const rect = this.canvasRef().nativeElement.getBoundingClientRect();
     this.hoverX = e.clientX - rect.left;
     this.hoverY = e.clientY - rect.top;
+    if (e.pointerType === 'touch' && this.touches.has(e.pointerId)) {
+      this.touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (this.touches.size >= 2) {
+        this.applyPinch(rect, e.timeStamp);
+        return;
+      }
+    }
     if (!this.dragging) {
       if (this.settings.showSectors()) {
         this.updateHoveredSector();
@@ -354,6 +585,9 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
         this.hoveredSectorId = null;
         this.hoveredSectorLabel.set(null);
       }
+      return;
+    }
+    if (e.pointerId !== this.dragPointerId) {
       return;
     }
     // While dragging, suppress the hover label (panning, not inspecting).
@@ -371,6 +605,12 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
   }
 
   onPointerUp(e: PointerEvent): void {
+    if (this.endTouch(e)) {
+      return;
+    }
+    if (!this.dragging || e.pointerId !== this.dragPointerId) {
+      return;
+    }
     this.dragging = false;
     (e.target as HTMLElement).releasePointerCapture?.(e.pointerId);
     // A short, low-movement press is a tap → select the system under it.
@@ -378,6 +618,133 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     if (this.moved < 6 && heldMs < 400) {
       this.handleSelectTap(e);
     }
+    this.requestFrame();
+  }
+
+  /** A cancelled gesture (OS took the pointer) ends the drag WITHOUT a tap. */
+  onPointerCancel(e: PointerEvent): void {
+    this.touches.delete(e.pointerId);
+    this.pinchDist = 0;
+    if (e.pointerId !== this.dragPointerId) {
+      return;
+    }
+    this.dragging = false;
+    this.camera.resetMomentum();
+    this.requestFrame();
+  }
+
+  /** Distance between the two active touches (CSS px). */
+  private touchSpread(): number {
+    const [a, b] = [...this.touches.values()];
+    return a && b ? Math.hypot(a.x - b.x, a.y - b.y) : 0;
+  }
+
+  /** Midpoint of the two active touches (client px). */
+  private touchMid(): { x: number; y: number } {
+    const [a, b] = [...this.touches.values()];
+    return a && b ? { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } : { x: 0, y: 0 };
+  }
+
+  /**
+   * Two-finger pinch: zoom about the fingers' midpoint by the change in their
+   * spread, and pan by the midpoint's travel. Uses only the camera store's
+   * public mutators (the zoom maths stays in the store).
+   */
+  private applyPinch(rect: DOMRect, timeStamp: number): void {
+    const spread = this.touchSpread();
+    const mid = this.touchMid();
+    if (this.pinchDist > 0 && spread > 0) {
+      const dz = Math.log(spread / this.pinchDist) / Math.log(CAMERA_BASE);
+      const dt = Math.max(1, timeStamp - this.lastT) / 1000;
+      this.camera.applyPanDelta(mid.x - this.pinchMid.x, mid.y - this.pinchMid.y, dt);
+      this.camera.resetMomentum();
+      if (Math.abs(dz) > 1e-4) {
+        this.anchor = this.camera.zoomTo(mid.x - rect.left, mid.y - rect.top, dz);
+      }
+    }
+    this.pinchDist = spread;
+    this.pinchMid = mid;
+    this.lastT = timeStamp;
+    this.requestFrame();
+  }
+
+  /**
+   * Bookkeeping for a lifted touch. Returns true when the lift was part of a
+   * pinch (so it must not be treated as a tap / drag end). When one finger
+   * remains it seamlessly takes over as a one-finger pan.
+   */
+  private endTouch(e: PointerEvent): boolean {
+    if (e.pointerType !== 'touch' || !this.touches.has(e.pointerId)) {
+      return false;
+    }
+    const wasPinch = this.touches.size >= 2;
+    this.touches.delete(e.pointerId);
+    (e.target as HTMLElement).releasePointerCapture?.(e.pointerId);
+    if (!wasPinch) {
+      return false;
+    }
+    this.pinchDist = 0;
+    const rest = [...this.touches.entries()][0];
+    if (rest && this.touches.size === 1) {
+      this.dragging = true;
+      this.dragPointerId = rest[0];
+      this.lastX = rest[1].x;
+      this.lastY = rest[1].y;
+      this.lastT = e.timeStamp;
+      this.moved = Infinity;
+    }
+    this.requestFrame();
+    return true;
+  }
+
+  /**
+   * Keyboard navigation for the map (the canvas is focusable): arrows pan,
+   * +/- zoom about the centre, 0/Home recentres at galaxy scale, Escape clears
+   * the selection. Mirrors the pointer gestures so the view is operable without
+   * a mouse.
+   */
+  onKeyDown(e: KeyboardEvent): void {
+    if (e.ctrlKey || e.metaKey || e.altKey) {
+      return;
+    }
+    const st = this.camera.state();
+    const stepWorld = KEY_PAN_PX / Math.max(this.camera.scaleT(), 1e-9);
+    const { cssWidth, cssHeight } = this.camera.viewport();
+    switch (e.key) {
+      case 'ArrowLeft':
+        this.camera.jumpTo(st.tx - stepWorld, st.ty, st.tz);
+        break;
+      case 'ArrowRight':
+        this.camera.jumpTo(st.tx + stepWorld, st.ty, st.tz);
+        break;
+      case 'ArrowUp':
+        this.camera.jumpTo(st.tx, st.ty - stepWorld, st.tz);
+        break;
+      case 'ArrowDown':
+        this.camera.jumpTo(st.tx, st.ty + stepWorld, st.tz);
+        break;
+      case '+':
+      case '=':
+        this.anchor = this.camera.zoomTo(cssWidth / 2, cssHeight / 2, KEY_ZOOM_STEP);
+        break;
+      case '-':
+      case '_':
+        this.anchor = this.camera.zoomTo(cssWidth / 2, cssHeight / 2, -KEY_ZOOM_STEP);
+        break;
+      case '0':
+      case 'Home':
+        this.anchor = null;
+        this.camera.jumpTo(0, 0, 0);
+        break;
+      case 'Escape':
+        this.selection.clearSelection();
+        break;
+      default:
+        return;
+    }
+    e.preventDefault();
+    this.camera.resetMomentum();
+    this.requestFrame();
   }
 
   /**
@@ -402,8 +769,8 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     const w2s = this.camera.w2s();
     let best: RenderStar | null = null;
     let bestD = 26 * 26; // screen px hit radius (squared)
-    for (const st of this.sceneStars) {
-      if (st.activeSystemId === null) {
+    for (const st of this.joinedStars()) {
+      if (activeSystemIdOf(st) === null) {
         continue;
       }
       const px = w2s.x(st.x);
@@ -416,6 +783,31 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     }
     if (best) {
       this.selection.selectSystem(this.toSelectedSystem(best));
+      return;
+    }
+    // No loaded tile star under the tap: fall back to the overlay's own system
+    // positions, so a live system is selectable at any zoom.
+    let bestSys: SystemOverlay | null = null;
+    for (const sys of this.overlay.allSystems()) {
+      if (sys.x === undefined || sys.y === undefined) {
+        continue;
+      }
+      const d = (w2s.x(sys.x) - sx) ** 2 + (w2s.y(sys.y) - sy) ** 2;
+      if (d < bestD) {
+        bestD = d;
+        bestSys = sys;
+      }
+    }
+    if (bestSys) {
+      this.selection.selectSystem({
+        systemId: bestSys.systemId,
+        name: systemName(bestSys.systemId),
+        ownerFactionId: bestSys.ownerFactionId,
+        starClass: '',
+        planets: [],
+        blockaded: bestSys.blockaded,
+        battle: bestSys.battle,
+      });
       return;
     }
 
@@ -515,7 +907,11 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     const wx = s2w.x(this.hoverX);
     const wy = s2w.y(this.hoverY);
     const cr = sectorColRow(wx, wy, this.rMax());
-    this.hoveredSectorId = cr ? sectorId(cr.col, cr.row) : null;
+    const nextId = cr ? sectorId(cr.col, cr.row) : null;
+    if (nextId !== this.hoveredSectorId) {
+      this.hoveredSectorId = nextId;
+      this.requestFrame(); // hover highlight is drawn by the renderer
+    }
     if (cr) {
       this.hoveredSectorLabel.set({
         name: sectorName(cr.col, cr.row),
@@ -530,11 +926,14 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
 
   /** Compose a SelectedSystemInfo for a tapped active star (display-only). */
   private toSelectedSystem(star: RenderStar): SelectedSystemInfo {
-    const idStr = String(star.activeSystemId);
+    const idStr = activeSystemIdOf(star) ?? '';
     const ov = this.overlay.getSystem(idStr);
     const demoSys = this.demo.systemById(idStr);
-    const name = demoSys?.name ?? `System ${idStr}`;
-    const planets = proceduralPlanets(star).map((_, i) => ({
+    const name = demoSys?.name ?? systemName(idStr);
+    // Planet rows are synthesised ONLY for the scripted demo world. A live
+    // system's planets come from the server (GET /api/galaxy/{seed}/system/{id})
+    // in the live inspector — never invented here.
+    const planets = (demoSys ? proceduralPlanets(star) : []).map((_, i) => ({
       planetId: `${idStr}-${i}`,
       name: `${name} ${ROMAN[i] ?? i + 1}`,
       biome: BIOMES[(star.id + i) % BIOMES.length],
@@ -575,6 +974,7 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     // while zooming (that drift reads as "strange" zoom).
     this.camera.resetMomentum();
     this.anchor = this.camera.zoomTo(sx, sy, dz);
+    this.requestFrame();
   }
 
   onDblClick(e: WheelEvent | MouseEvent): void {
@@ -599,88 +999,167 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     // (the PoC system-dive depth) that only ever raises the target, so a deeper
     // current zoom keeps zooming in instead of snapping out.
     const cur = this.camera.state().tz;
-    const target = best ? Math.max(cur + 2.4, 9) : cur + 2.4;
-    const tz = Math.min(CAMERA_ZMAX, target);
+    // The dive depth and the cap follow the galaxy's zoom range (9 / 15 for the
+    // small galaxy; a colossal one goes 11 levels deeper).
+    const zMax = this.camera.zMax();
+    const target = best ? Math.max(cur + 2.4, zMax - 6) : cur + 2.4;
+    const tz = Math.min(zMax, target);
     this.camera.jumpTo(best ? best.x : wx, best ? best.y : wy, tz);
     this.anchor = null;
+    this.requestFrame();
   }
 
-  // --- RAF loop ---
+  // --- render loop (on demand) ---
 
-  private scheduleFrame(): void {
-    if (!this.running || typeof requestAnimationFrame === 'undefined') {
+  /**
+   * Ask for a frame. Idempotent while one is queued. This is the ONLY way a
+   * frame is scheduled: the loop does not spin unconditionally — after each
+   * frame it re-arms itself only while something is still animating.
+   */
+  private requestFrame(): void {
+    if (!this.running || this.frameQueued || typeof requestAnimationFrame === 'undefined') {
       return;
     }
-    this.rafId = requestAnimationFrame((t) => this.tick(t));
+    this.frameQueued = true;
+    this.rafId = requestAnimationFrame((t) => {
+      this.frameQueued = false;
+      if (this.running) {
+        this.renderFrame(t);
+      }
+    });
   }
 
-  private tick(now: number): void {
-    const dt = Math.min(0.05, (now - this.lastFrame) / 1000);
+  private renderFrame(now: number): void {
+    const dt = Math.max(0, Math.min(0.05, (now - this.lastFrame) / 1000));
     this.lastFrame = now;
 
     // 1) advance the camera (reads/writes the store; clears anchor once settled)
-    this.camera.stepFrame(dt, this.anchor);
+    const cameraMoving = this.camera.stepFrame(dt, this.anchor);
     const st = this.camera.state();
-    if (Math.abs(st.tz - st.z) <= 1e-5) {
+    if (st.tz === st.z) {
       this.anchor = null;
     }
 
     // 2) refetch tiles if the visible address set changed (bounded per-frame)
     this.maybeFetchTiles();
 
-    // 3) assemble the decoupled render scene and draw
-    const scene = this.buildScene();
-    const view = this.buildTransform();
-    this.draw?.draw(scene, view, now / 1000);
+    // 3) assemble the decoupled render scene and draw. With reduced motion the
+    // shader clock is frozen, so twinkle / drift / pulses hold still.
+    if (!this.reducedMotion) {
+      this.frozenTime = (now - this.timeOrigin) / 1000;
+    }
+    if (!this.contextLost()) {
+      this.draw?.draw(this.buildScene(), this.buildTransform(), this.frozenTime);
+    }
 
-    this.scheduleFrame();
+    // 4) keep going only while something is animating: the camera is easing, or
+    // ambient shader animation is allowed. Otherwise the loop goes fully idle
+    // (zero CPU/GPU) until an input, store change or tile arrival wakes it.
+    const ambient = !this.reducedMotion && !this.contextLost();
+    if (cameraMoving || ambient) {
+      this.requestFrame();
+    }
   }
 
   // --- tile fetching (LOD by camera levelF + visibleBbox) ---
 
   private maybeFetchTiles(): void {
+    // The key can only change when the camera, the viewport or the inputs do —
+    // skip the key maths entirely on an idle frame.
+    const cam = this.camera.state();
+    const viewport = this.camera.viewport();
+    const rMax = this.rMax();
+    const seed = this.seed();
+    if (
+      cam === this.fetchKeyCam &&
+      viewport === this.fetchKeyViewport &&
+      seed === this.fetchKeySeed &&
+      rMax === this.fetchKeyRmax &&
+      this.lastFetchKey
+    ) {
+      return;
+    }
+    if (seed === '') {
+      return; // the host does not know its galaxy yet: fetch nothing
+    }
+    this.fetchKeyCam = cam;
+    this.fetchKeyViewport = viewport;
+    this.fetchKeySeed = seed;
+    this.fetchKeyRmax = rMax;
+
     const bbox = this.camera.visibleBbox();
     const levelF = this.camera.levelF();
-    const rMax = this.rMax();
     // Refetch/reassemble only when the visible tile set or the cross-fade blend
-    // meaningfully changes — never every frame. The key folds in:
-    //   - the active level pair + quantised fade weight (so the blend updates as
-    //     z eases through a zoom boundary, driving the cross-fade), and
-    //   - the tile-grid cell of the bbox centre (so panning across a tile edge
-    //     pulls the newly-visible tiles).
-    const t = lodTransition(levelF);
-    const fadeBucket = Math.round(t.secondaryWeight * 8); // quantised blend step
-    const cellInv = 16 / Math.max(1, rMax); // ~16 cells across the galaxy half-span
-    const key =
-      t.primary +
-      ':' +
-      (t.secondary ?? -1) +
-      ':' +
-      fadeBucket +
-      ':' +
-      Math.round(((bbox.minX + bbox.maxX) / 2) * cellInv) +
-      ':' +
-      Math.round(((bbox.minY + bbox.maxY) / 2) * cellInv);
-    if (key === this.lastFetchKey || this.fetchInFlight) {
+    // changes — never every frame. viewKey folds in the effective level pair,
+    // the covering tile-index range at each level (so panning across a tile
+    // edge at ANY zoom depth pulls the newly visible tiles) and the quantised
+    // fade weight (so the blend follows z through a zoom boundary).
+    const key = seed + '|' + rMax + '|' + viewKey(bbox, levelF, rMax);
+    if (key === this.lastFetchKey) {
       return;
     }
     this.lastFetchKey = key;
-    this.fetchInFlight = true;
+    const seq = ++this.fetchSeq;
+    // Map-style placeholders: draw what is already cached for this view RIGHT
+    // NOW (missing tiles stand in as their cached parent / children), then swap
+    // in the real tiles when they arrive — a slow tile is never a blank hole.
+    const cached = this.tileManager.snapshot(seed, bbox, levelF, rMax);
+    if (cached.ready + cached.placeholders > 0) {
+      this.sceneStars = cached.stars;
+      this.sceneAggregates = cached.aggregates;
+    }
+    // No "one at a time" gate: a newer view starts immediately. The manager
+    // aborts requests the new view no longer covers and shares the rest.
     this.tileManager
-      .assemble(this.seed(), bbox, levelF, rMax)
-      .then((layered) => this.ingestLayered(layered))
-      .catch(() => {
-        // swallow: a fetch failure leaves the previous scene in place
-      })
-      .finally(() => {
-        this.fetchInFlight = false;
-      });
+      .assemble(seed, bbox, levelF, rMax)
+      .then((layered) => this.ingestLayered(layered, seq, key))
+      .catch(() => this.onTileFailure(key));
   }
 
   /** Adopt the cross-faded render input assembled by the TileManager. */
-  private ingestLayered(layered: LayeredScene): void {
+  private ingestLayered(layered: LayeredScene, seq: number, key: string): void {
+    // Out-of-order protection: never let an older view overwrite a newer one.
+    if (!this.running || seq <= this.appliedFetchSeq) {
+      return;
+    }
+    this.appliedFetchSeq = seq;
     this.sceneStars = layered.stars;
     this.sceneAggregates = layered.aggregates;
+    if (layered.failedTiles > 0) {
+      this.onTileFailure(key);
+    } else if (seq === this.fetchSeq) {
+      this.fetchRetryDelayMs = TILE_RETRY_MIN_MS;
+      if (this.tileError()) {
+        this.tileError.set(false);
+      }
+    }
+    this.requestFrame();
+  }
+
+  /**
+   * Some (or all) tiles of the current view failed to load. Tell the user and
+   * retry the same view with exponential backoff; a camera move retries at once
+   * because it produces a new key.
+   */
+  private onTileFailure(key: string): void {
+    if (!this.running || key !== this.lastFetchKey) {
+      return; // a newer view superseded the failed one
+    }
+    if (!this.tileError()) {
+      this.tileError.set(true);
+    }
+    if (this.fetchRetryTimer !== null) {
+      clearTimeout(this.fetchRetryTimer);
+    }
+    const delay = this.fetchRetryDelayMs;
+    this.fetchRetryDelayMs = Math.min(TILE_RETRY_MAX_MS, delay * 2);
+    this.fetchRetryTimer = setTimeout(() => {
+      this.fetchRetryTimer = null;
+      if (this.running && key === this.lastFetchKey) {
+        this.lastFetchKey = '';
+        this.requestFrame();
+      }
+    }, delay);
   }
 
   // --- render-input assembly (decoupled from the draw backend) ---
@@ -704,7 +1183,7 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     }
     const overlay = this.buildOverlay();
     return {
-      stars: this.sceneStars,
+      stars: this.joinedStars(),
       aggregates: this.sceneAggregates,
       routes: overlay.routes,
       overlayMarks: overlay.marks,
@@ -736,7 +1215,9 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     // dwarfing the disc). Fade them in only once you have zoomed toward them, on
     // the same regime where individual systems start to resolve. zoomFactor is
     // relative to fit (1 = whole galaxy on screen); fade 0→1 across 3×..8×.
-    const zf = this.camera.zoomFactor();
+    // (physical: the equivalent small-galaxy zoom factor, so a larger galaxy
+    // gates landmarks at the same pixels per world unit.)
+    const zf = this.camera.physicalZoomFactor();
     const t = Math.min(1, Math.max(0, (zf - 3) / (8 - 3)));
     const objAlpha = t * t * (3 - 2 * t); // smoothstep(3, 8, zoomFactor)
     if (objAlpha <= 0.001) {
@@ -744,6 +1225,12 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     }
     const bbox = this.camera.visibleBbox();
     const selectedId = this.selection.selectedObject()?.objectId ?? null;
+    // objAlpha is a pure function of the camera, so (bbox, roster, selection)
+    // identity fully determines the result — reuse it while those are unchanged.
+    const om = this.objectsMemo;
+    if (om && om.bbox === bbox && om.objects === objects && om.selectedId === selectedId) {
+      return om.value;
+    }
     const out: RenderObject[] = [];
     for (const o of objects) {
       if (
@@ -756,6 +1243,7 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
       }
       out.push({ ...toRenderObject(o, selectedId), a: objAlpha });
     }
+    this.objectsMemo = { bbox, objects, selectedId, value: out };
     return out;
   }
 
@@ -770,6 +1258,21 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     }
     const rMax = this.rMax();
     const bbox = this.camera.visibleBbox();
+    const overlaySystems = this.overlay.allSystems();
+    const factionList = this.factions.factions();
+    const selectedSectorId = this.selection.selectedSector()?.sectorId ?? null;
+    const sm = this.sectorsMemo;
+    if (
+      sm &&
+      sm.bbox === bbox &&
+      sm.systems === overlaySystems &&
+      sm.factions === factionList &&
+      sm.selectedId === selectedSectorId &&
+      sm.hoveredId === this.hoveredSectorId &&
+      sm.rMax === rMax
+    ) {
+      return sm.value;
+    }
     const nodes: SectorNode[] = [];
     for (const sys of this.demo.worldSystems()) {
       const owner = this.overlay.getSystem(String(sys.id))?.ownerFactionId ?? null;
@@ -780,15 +1283,34 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
         tint: owner ? hexToRgb01(this.factions.getById(owner)?.colour) : null,
       });
     }
-    const selectedId = this.selection.selectedSector()?.sectorId ?? null;
-    const cells = buildVisibleSectors(
+    const cells = buildVisibleSectors(bbox, rMax, nodes, selectedSectorId, this.hoveredSectorId);
+    const value: RenderSectors = { enabled: true, cells };
+    this.sectorsMemo = {
       bbox,
+      systems: overlaySystems,
+      factions: factionList,
+      selectedId: selectedSectorId,
+      hoveredId: this.hoveredSectorId,
       rMax,
-      nodes,
-      selectedId,
-      this.hoveredSectorId,
-    );
-    return { enabled: true, cells };
+      value,
+    };
+    return value;
+  }
+
+  /**
+   * The visible tile stars, with those that are live systems stamped with their
+   * system id (joined to the overlay on the catalog star id). Memoised on the
+   * star-set and overlay identities, so it is rebuilt only when either changes.
+   */
+  private joinedStars(): readonly RenderStar[] {
+    const systems = this.overlay.allSystems();
+    const m = this.joinedMemo;
+    if (m && m.stars === this.sceneStars && m.systems === systems) {
+      return m.value;
+    }
+    const value = activateStars(this.sceneStars, systems);
+    this.joinedMemo = { stars: this.sceneStars, systems, value };
+    return value;
   }
 
   /**
@@ -797,19 +1319,54 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
    * helpers to produce ownership/fleet/blockade marks and route segments. The
    * faction colour for ownership tint is resolved from the FactionStore.
    */
-  private buildOverlay(): {
+  private buildOverlay(): ReturnType<GalaxyComponent['computeOverlay']> {
+    const systems = this.overlay.allSystems();
+    const routes = this.overlay.activeRoutes();
+    const factionList = this.factions.factions();
+    const flags =
+      (this.settings.fogOfWar() ? 1 : 0) |
+      (this.settings.showConflict() ? 2 : 0) |
+      (this.settings.showRoutes() ? 4 : 0) |
+      (this.settings.showTerritories() ? 8 : 0);
+    // The overlay join is in WORLD space, so it depends only on the overlay /
+    // faction / star-set identities and the view toggles — not on the camera.
+    // Rebuild on change; otherwise hand the renderer the same arrays.
+    const m = this.overlayMemo;
+    if (
+      m &&
+      m.systems === systems &&
+      m.routes === routes &&
+      m.stars === this.sceneStars &&
+      m.factions === factionList &&
+      m.flags === flags
+    ) {
+      return m.value;
+    }
+    const value = this.computeOverlay(systems, routes, (flags & 1) !== 0);
+    this.overlayMemo = {
+      systems,
+      routes,
+      stars: this.sceneStars,
+      factions: factionList,
+      flags,
+      value,
+    };
+    return value;
+  }
+
+  private computeOverlay(
+    systems: readonly SystemOverlay[],
+    routes: readonly RouteOverlay[],
+    fogEnabled: boolean,
+  ): {
     marks: readonly RenderOverlayMark[];
     routes: readonly RenderRoute[];
     territories: readonly RenderTerritory[];
     fog: RenderFog;
   } {
-    const fogEnabled = this.settings.fogOfWar();
-    const systems = this.overlay.allSystems();
-    const routes = this.overlay.activeRoutes();
-    // Camera world centre — the fog reveal helper anchors a local disk here when
-    // camRevealRadius > 0; we pass 0 so only known systems are revealed.
-    const camState = this.camera.state();
-    const camWorld = { x: camState.x, y: camState.y };
+    // camRevealRadius is 0, so only known systems are revealed and the camera
+    // position is irrelevant to the result (keeps this memoisable).
+    const camWorld = { x: 0, y: 0 };
 
     if (systems.length === 0 && routes.length === 0) {
       // No overlay state in view: still honour the fog veil (everything hidden
@@ -821,23 +1378,17 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
         fog: { enabled: fogEnabled, reveals: [] },
       };
     }
-    const byId = indexStarsBySystemId(this.sceneStars);
+    const byId = positionIndex(systems, indexStarsBySystemId(this.sceneStars, systems));
     const colourOf = (id: string) => this.factions.getById(id)?.colour;
     return {
       marks: this.settings.showConflict()
         ? buildOverlayMarks(systems, byId, colourOf)
         : this.buildOwnershipOnlyMarks(systems, byId, colourOf),
-      routes: this.settings.showRoutes()
-        ? buildOverlayRoutes(routes, byId)
-        : [],
-      territories: this.settings.showTerritories()
-        ? buildTerritories(systems, byId, colourOf)
-        : [],
+      routes: this.settings.showRoutes() ? buildOverlayRoutes(routes, byId) : [],
+      territories: this.settings.showTerritories() ? buildTerritories(systems, byId, colourOf) : [],
       fog: {
         enabled: fogEnabled,
-        reveals: fogEnabled
-          ? buildFogReveals(systems, byId, camWorld, 0)
-          : [],
+        reveals: fogEnabled ? buildFogReveals(systems, byId, camWorld, 0) : [],
       },
     };
   }
@@ -848,7 +1399,7 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
    */
   private buildOwnershipOnlyMarks(
     systems: readonly SystemOverlay[],
-    byId: ReadonlyMap<string, RenderStar>,
+    byId: ReadonlyMap<string, { readonly x: number; readonly y: number }>,
     colourOf: (id: string) => string | undefined,
   ): readonly RenderOverlayMark[] {
     return buildOverlayMarks(systems, byId, colourOf).map((m) => ({
@@ -859,6 +1410,19 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
   }
 
   private buildTransform(): ViewTransform {
+    const cam = this.camera.state();
+    const viewport = this.camera.viewport();
+    const origin = this.camera.origin();
+    const tm = this.transformMemo;
+    if (tm && tm.cam === cam && tm.viewport === viewport && tm.origin === origin) {
+      return tm.value;
+    }
+    const value = this.computeTransform();
+    this.transformMemo = { cam, viewport, origin, value };
+    return value;
+  }
+
+  private computeTransform(): ViewTransform {
     const scale = this.camera.scale();
     const { dpr, cssWidth, cssHeight } = this.camera.viewport();
     const w2s = this.camera.w2s();
@@ -885,6 +1449,14 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     };
   }
 }
+
+/** Keyboard pan step in CSS pixels per key press. */
+const KEY_PAN_PX = 80;
+/** Keyboard zoom step in zoom-exponent units per key press. */
+const KEY_ZOOM_STEP = 0.5;
+/** Backoff bounds for retrying a view whose tiles failed to load. */
+const TILE_RETRY_MIN_MS = 1000;
+const TILE_RETRY_MAX_MS = 30000;
 
 /** Roman numerals for synthesised planet names (display-only). */
 const ROMAN = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII'];

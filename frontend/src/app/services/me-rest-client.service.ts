@@ -14,6 +14,8 @@ export interface MyGameView {
   readonly gameId: string;
   readonly factionId: string;
   readonly seatId: string;
+  /** The name the seat is shown under (display name, else `Sovereign-N`). Text only. */
+  readonly name?: string;
   readonly status: string;
   readonly tick: number;
   readonly gameSeed: number;

@@ -1,5 +1,6 @@
 import {
   SPECTRAL_PALETTE,
+  activeSystemIdOf,
   type GalaxyDrawLayer,
   type RenderScene,
   type RenderStar,
@@ -68,7 +69,7 @@ export class CanvasDrawLayer implements GalaxyDrawLayer {
     this.drawFog(ctx, scene, view, s);
     // Sector grid is a navigational UI overlay: the LAST thing drawn, on top of
     // the fog veil, so it stays readable everywhere.
-    this.drawSectors(ctx, scene, view, s, timeSeconds);
+    this.drawSectors(ctx, scene, view, s);
   }
 
   dispose(): void {
@@ -140,12 +141,7 @@ export class CanvasDrawLayer implements GalaxyDrawLayer {
       const B = Math.round(cb * 255);
       for (const node of t.nodes) {
         const p = view.w2s(node.x, node.y);
-        if (
-          p.x < -radius ||
-          p.x > W + radius ||
-          p.y < -radius ||
-          p.y > H + radius
-        ) {
+        if (p.x < -radius || p.x > W + radius || p.y < -radius || p.y > H + radius) {
           continue;
         }
         // Centre-weighted fill PLUS a faint mid-radius rim so a faction reads
@@ -191,7 +187,9 @@ export class CanvasDrawLayer implements GalaxyDrawLayer {
     // detail. Mirrors the WebGL fog pass. (Fog-correctness comes from the
     // overlay store, already server-side fog-filtered; the veil is visual only.)
     const rMax = scene.rMax || 1000;
-    const fitScaleCss = Math.min(W, H) / Math.max(view.dpr, 1e-6) / (rMax * 2.4);
+    // Physical zoom factor: relative to the fit of a SMALL (rMax = 1000) galaxy,
+    // so a larger galaxy veils at the same pixels per world unit.
+    const fitScaleCss = Math.min(W, H) / Math.max(view.dpr, 1e-6) / (Math.min(rMax, 1000) * 2.4);
     const zoomFactor = view.scale / Math.max(fitScaleCss, 1e-6);
     const veilStrength = Math.min(1, Math.max(0, (zoomFactor - 1.5) / 2.5));
     if (veilStrength <= 0.001) {
@@ -472,7 +470,7 @@ export class CanvasDrawLayer implements GalaxyDrawLayer {
     const DPR = view.dpr;
     ctx.save();
     for (const st of scene.stars) {
-      if (st.activeSystemId === null) {
+      if (activeSystemIdOf(st) === null) {
         continue;
       }
       const p = view.w2s(st.x, st.y);
@@ -494,9 +492,7 @@ export class CanvasDrawLayer implements GalaxyDrawLayer {
         const ang = pl.ph + now * pl.sp;
         const Px = p.x + Math.cos(ang) * or;
         const Py = p.y + Math.sin(ang) * or;
-        const pr =
-          Math.max(2 * DPR, pl.r * 2.4 * DPR * Math.min(1.6, s * 0.05)) *
-          detailA;
+        const pr = Math.max(2 * DPR, pl.r * 2.4 * DPR * Math.min(1.6, s * 0.05)) * detailA;
         if (pr < 1.2) {
           continue;
         }
@@ -904,7 +900,10 @@ export class CanvasDrawLayer implements GalaxyDrawLayer {
     const ly = y + Math.sin(la) * pr * 0.6;
     const g = ctx.createRadialGradient(lx, ly, pr * 0.1, x, y, pr);
     g.addColorStop(0, `rgba(${r1},${g1},${b1},${0.95 * fade})`);
-    g.addColorStop(0.5, `rgba(${Math.round(r1 * 0.6)},${Math.round(g1 * 0.6)},${Math.round(b1 * 0.6)},${0.85 * fade})`);
+    g.addColorStop(
+      0.5,
+      `rgba(${Math.round(r1 * 0.6)},${Math.round(g1 * 0.6)},${Math.round(b1 * 0.6)},${0.85 * fade})`,
+    );
     g.addColorStop(1, 'rgba(2,3,7,1)');
     ctx.fillStyle = g;
     ctx.beginPath();
@@ -974,7 +973,6 @@ export class CanvasDrawLayer implements GalaxyDrawLayer {
     scene: RenderScene,
     view: ViewTransform,
     s: number,
-    now: number,
   ): void {
     const sectors = scene.sectors;
     if (!sectors || !sectors.enabled || sectors.cells.length === 0) {
@@ -1084,14 +1082,8 @@ export function hashStr(id: string, index: number): number {
 }
 
 /** Convert a 0..1 RGB tint to integer 0..255 channels. */
-export function rgb255(
-  c: readonly [number, number, number],
-): [number, number, number] {
-  return [
-    Math.round(c[0] * 255),
-    Math.round(c[1] * 255),
-    Math.round(c[2] * 255),
-  ];
+export function rgb255(c: readonly [number, number, number]): [number, number, number] {
+  return [Math.round(c[0] * 255), Math.round(c[1] * 255), Math.round(c[2] * 255)];
 }
 
 export interface ProceduralPlanet {

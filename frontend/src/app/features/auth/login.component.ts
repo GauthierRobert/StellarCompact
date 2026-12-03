@@ -6,12 +6,12 @@ import {
   inject,
   signal,
 } from '@angular/core';
-import { FormsModule } from '@angular/forms';
-import { ActivatedRoute, Router } from '@angular/router';
+import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { AuthService } from '../../services/auth.service';
+import { safeReturnUrl } from '../../guards/auth.guard';
 
 /** Regex that must match the backend username validation rule (^[A-Za-z0-9_.-]{1,32}$). */
-const USERNAME_REGEX = /^[A-Za-z0-9_.\-]{1,32}$/;
+const USERNAME_REGEX = /^[A-Za-z0-9_.-]{1,32}$/;
 
 /**
  * Login component -- username-only dev auth (feat/dev-jwt-auth).
@@ -29,175 +29,69 @@ const USERNAME_REGEX = /^[A-Za-z0-9_.\-]{1,32}$/;
 @Component({
   selector: 'app-login',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  standalone: true,
-  imports: [FormsModule],
+  imports: [RouterLink],
   template: `
-    <div class="login-root">
-      <div class="login-box">
-        <div class="login-title">STELLAR COMPACT</div>
-        <div class="login-subtitle">Commander Identification</div>
-
-        <form class="login-form" (ngSubmit)="onSubmit()" novalidate>
-          <label class="login-label" for="username-input">Username</label>
+    <div class="sc-page sc-page--narrow wrap">
+      <form class="sc-panel sc-panel--solid card" (submit)="$event.preventDefault(); onSubmit()" novalidate>
+        <span class="sc-eyebrow">Development sign-in</span>
+        <h1 class="sc-h1">Sign in</h1>
+        <p class="sc-lead">
+          Pick a commander name to own Sovereigns and create matches. There is no password in this
+          development build — watching matches never needs an account.
+        </p>
+        <label class="sc-field" for="username-input">
+          <span class="sc-label">Commander name</span>
           <input
             id="username-input"
-            class="login-input"
-            [class.login-input--error]="!!validationError()"
+            class="sc-input"
             type="text"
-            autocomplete="username"
-            autocapitalize="none"
-            spellcheck="false"
-            placeholder="e.g. alice"
-            [ngModel]="usernameValue()"
-            (ngModelChange)="onUsernameChange($event)"
             name="username"
-            [disabled]="loading()"
-            aria-describedby="login-error"
+            autocomplete="username"
+            autocapitalize="off"
+            spellcheck="false"
+            maxlength="32"
+            placeholder="e.g. ada"
+            [value]="usernameValue()"
+            (input)="onUsernameChange($any($event.target).value)"
+            [attr.aria-invalid]="validationError() ? 'true' : null"
+            aria-describedby="username-help"
           />
-
-          @if (validationError()) {
-            <div id="login-error" class="login-error" role="alert" aria-live="polite">
-              {{ validationError() }}
-            </div>
+          @if (validationError(); as e) {
+            <span id="username-help" class="sc-error login-error" role="alert">{{ e }}</span>
+          } @else {
+            <span id="username-help" class="sc-hint">1–32 characters: letters, digits, underscore, dot or hyphen.</span>
           }
-
-          <button
-            type="submit"
-            class="login-btn"
-            [disabled]="loading() || !canSubmit()"
-          >
-            @if (loading()) {
-              <span class="login-spinner" aria-hidden="true"></span>
-              Authenticating...
-            } @else {
-              Enter
-            }
-          </button>
-        </form>
-      </div>
+        </label>
+        <button type="submit" class="sc-btn sc-btn--primary" [disabled]="!canSubmit()">
+          {{ loading() ? 'Signing in…' : 'Sign in' }}
+        </button>
+        <a class="back" routerLink="/matches">Continue without signing in →</a>
+      </form>
     </div>
   `,
-  styles: [`
-    :host {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      width: 100%;
-      height: 100%;
-      background: #000308;
-      font-family: 'Courier New', monospace;
-    }
-    .login-root {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      width: 100%;
-      height: 100%;
-    }
-    .login-box {
-      text-align: center;
-      padding: 40px 48px;
-      border: 1px solid rgba(80, 180, 255, 0.2);
-      border-radius: 6px;
-      background: rgba(0, 3, 10, 0.85);
-      min-width: 320px;
-      max-width: 400px;
-      width: 100%;
-    }
-    .login-title {
-      font-size: 13px;
-      letter-spacing: 4px;
-      color: rgba(80, 180, 255, 0.7);
-      text-transform: uppercase;
-      margin-bottom: 6px;
-    }
-    .login-subtitle {
-      font-size: 10px;
-      letter-spacing: 1.5px;
-      color: rgba(80, 180, 255, 0.4);
-      text-transform: uppercase;
-      margin-bottom: 28px;
-    }
-    .login-form {
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-      text-align: left;
-    }
-    .login-label {
-      font-size: 9px;
-      letter-spacing: 2px;
-      text-transform: uppercase;
-      color: rgba(80, 180, 255, 0.5);
-    }
-    .login-input {
-      width: 100%;
-      box-sizing: border-box;
-      background: rgba(0, 3, 10, 0.9);
-      border: 1px solid rgba(80, 180, 255, 0.25);
-      border-radius: 3px;
-      color: #b0d8f0;
-      font-family: 'Courier New', monospace;
-      font-size: 13px;
-      padding: 8px 10px;
-      outline: none;
-      transition: border-color 0.15s;
-    }
-    .login-input:focus {
-      border-color: rgba(80, 180, 255, 0.6);
-    }
-    .login-input--error {
-      border-color: rgba(240, 96, 96, 0.7);
-    }
-    .login-input:disabled {
-      opacity: 0.5;
-      cursor: not-allowed;
-    }
-    .login-error {
-      font-size: 10px;
-      color: #f06060;
-      min-height: 14px;
-    }
-    .login-btn {
-      margin-top: 8px;
-      width: 100%;
-      padding: 9px 0;
-      background: rgba(80, 180, 255, 0.12);
-      border: 1px solid rgba(80, 180, 255, 0.35);
-      border-radius: 3px;
-      color: #b0d8f0;
-      font-family: 'Courier New', monospace;
-      font-size: 11px;
-      letter-spacing: 2px;
-      text-transform: uppercase;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 8px;
-      transition: background 0.15s, border-color 0.15s;
-    }
-    .login-btn:hover:not(:disabled) {
-      background: rgba(80, 180, 255, 0.2);
-      border-color: rgba(80, 180, 255, 0.55);
-    }
-    .login-btn:disabled {
-      opacity: 0.45;
-      cursor: not-allowed;
-    }
-    .login-spinner {
-      display: inline-block;
-      width: 12px;
-      height: 12px;
-      border: 2px solid rgba(80, 180, 255, 0.2);
-      border-top-color: rgba(80, 180, 255, 0.8);
-      border-radius: 50%;
-      animation: spin 0.8s linear infinite;
-    }
-    @keyframes spin {
-      to { transform: rotate(360deg); }
-    }
-  `],
+  styles: [
+    `
+      .wrap {
+        min-height: 100%;
+        justify-content: center;
+      }
+      .card {
+        display: flex;
+        flex-direction: column;
+        gap: var(--sp-4);
+        padding: var(--sp-6);
+      }
+      .back {
+        font-size: var(--fs-sm);
+        color: var(--sc-text-dim);
+      }
+      @media (max-width: 520px) {
+        .card {
+          padding: var(--sp-5) var(--sp-4);
+        }
+      }
+    `,
+  ],
 })
 export class LoginComponent implements OnInit {
   private readonly auth = inject(AuthService);
@@ -212,15 +106,12 @@ export class LoginComponent implements OnInit {
   readonly validationError = signal<string | null>(null);
 
   /** True when the field passes the regex and we are not already loading. */
-  readonly canSubmit = computed(
-    () => USERNAME_REGEX.test(this.usernameValue()) && !this.loading(),
-  );
+  readonly canSubmit = computed(() => USERNAME_REGEX.test(this.usernameValue()) && !this.loading());
 
   ngOnInit(): void {
     // Skip straight to the destination if already authenticated.
     if (this.auth.isAuthenticated()) {
-      const returnUrl =
-        this.route.snapshot.queryParamMap.get('returnUrl') ?? '/me';
+      const returnUrl = safeReturnUrl(this.route.snapshot.queryParamMap.get('returnUrl'));
       void this.router.navigateByUrl(returnUrl);
     }
   }
@@ -238,9 +129,7 @@ export class LoginComponent implements OnInit {
 
     // Client-side guard -- mirrors backend regex to give immediate feedback.
     if (!USERNAME_REGEX.test(username)) {
-      this.validationError.set(
-        'Username must be 1-32 characters: letters, digits, _ . -',
-      );
+      this.validationError.set('Username must be 1-32 characters: letters, digits, _ . -');
       return;
     }
 
@@ -249,19 +138,14 @@ export class LoginComponent implements OnInit {
 
     try {
       await this.auth.login(username);
-      const returnUrl =
-        this.route.snapshot.queryParamMap.get('returnUrl') ?? '/me';
+      const returnUrl = safeReturnUrl(this.route.snapshot.queryParamMap.get('returnUrl'));
       void this.router.navigateByUrl(returnUrl);
     } catch (err: unknown) {
       const status = (err as { status?: number }).status;
       if (status === 400) {
-        this.validationError.set(
-          'Invalid username. Use 1-32 characters: letters, digits, _ . -',
-        );
+        this.validationError.set('Invalid username. Use 1-32 characters: letters, digits, _ . -');
       } else {
-        this.validationError.set(
-          'Could not reach the authentication service. Try again.',
-        );
+        this.validationError.set('Could not reach the authentication service. Try again.');
       }
     } finally {
       this.loading.set(false);

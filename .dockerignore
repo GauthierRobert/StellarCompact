@@ -1,0 +1,19 @@
+# Only backend/, frontend/ sources and scripts/docker-healthcheck.rs are needed by the build.
+.git
+.github
+.claude
+docs
+poc
+*.md
+docker-compose*.yml
+Dockerfile
+.dockerignore
+
+**/node_modules
+**/dist
+**/.angular
+**/target
+frontend/e2e
+**/*.log
+**/.env
+**/.env.*

@@ -1,10 +1,10 @@
 # Game Design 03 — Actions Catalog (the closed action set)
 
-This is **the contract between Sovereign and Engine**. Every move a Sovereign can make is one of these typed actions. The set is **closed** (a sealed hierarchy in code) so the resolver handles every case exhaustively and the agent's output schema is fully constrained. Anything not in this list cannot happen.
+This is **the contract between Sovereign and Engine**. Every move a Sovereign can make is one of these typed actions. The set is **closed** (the `Action` enum in the `stellar-engine` crate) so the resolver handles every case exhaustively and the agent's output schema is fully constrained. Anything not in this list cannot happen.
 
 Each action lists: who may issue it, required fields, validation rules, and resolution effect. Invalid actions are rejected with a reason; the Sovereign gets **one** re-prompt, then idles for that action.
 
-> Notation: fields are conceptual, not Java. The concrete JSON schema lives in `docs/specs/agent-io-schema.md`.
+> Notation: fields are conceptual, not Rust. The concrete JSON schema lives in `docs/specs/agent-io-schema.md`.
 
 ## A. Environment actions (agent ↔ world)
 
@@ -15,6 +15,7 @@ Each action lists: who may issue it, required fields, validation rules, and reso
 ### Colonize(planet, viaFleet)
 - **Requires:** planet in a known, unowned (or owned-by-self) system; a colony ship that can reach it; resources for colonisation cost (scales with biome difficulty); planet not Toxic unless terraformed.
 - **Resolves:** establishes a colony with starter population; system becomes owned if previously neutral. Hostile biomes carry a seeded failure/attrition risk.
+- **As implemented (doc 11 §2.2):** ownership is per *system*. `Colonize` needs the actor's own fleet parked — not under way — at the planet's system, and that system must be unowned; it then becomes the actor's, once, with one `ColonyFounded`. A `Colonize` on a system the actor already owns is rejected (there is nothing left to found). If two factions colonise the same system in one tick, the lower faction id wins. Colonisation cost, starter population and biome risk are not implemented yet.
 
 ### Build(planet, slot, buildingType)
 - **Requires:** owned planet with a free slot; Minerals (+Tech) cost; for Shipyard/Market, tech prerequisites.
@@ -25,12 +26,12 @@ Each action lists: who may issue it, required fields, validation rules, and reso
 - **Resolves:** unlocks the tech after research time, applying its multipliers/unlocks (see 06).
 
 ### Terraform(planet)
-- **Requires:** owned planet with a Terraformer; sustained Energy upkeep.
-- **Resolves:** advances the planet's biome one step toward habitable over many ticks (Toxic→Arid→Terran…), raising yields and population cap.
+- **Requires:** owned planet with a finished Terraformer that is not mid-step; the per-step cost (`construction.terraformStepCost`).
+- **Resolves:** one order pays for and starts **one** biome step (Toxic→Arid→Terran…), which completes after `terraformerStep` ticks (`PlanetTerraformed`), raising yields and population cap. The next step needs a new order.
 
 ### BuildFleet(system, shipSpec)
-- **Requires:** owned system with a Shipyard; Minerals + Tech per ship; population to crew.
-- **Resolves:** adds ships to a fleet at that system after build time. Ship tiers gated by tech.
+- **Requires:** owned system with an active Shipyard, room in its build queue, the hull's cost (`shipyard.costs`, paid up front) and a fleet slot or a fleet in dock.
+- **Resolves:** the hull launches after its build time and joins the owner's fleet parked there, or founds a new one. A sabotaged yard pauses; a captured one scraps its queue.
 
 ### MoveFleet(fleet, viaRoute|viaLane, destination)
 - **Requires:** fleet under faction control; a path of lanes/routes to destination; Energy for the move.
@@ -49,6 +50,10 @@ Each action lists: who may issue it, required fields, validation rules, and reso
 ### ProposeTrade(toFaction, give, receive, [expiresIn])
 - **Requires:** the `give` resources/assets are owned and currently unencumbered.
 - **Resolves:** creates a **pending offer**. If the target issues `AcceptTrade` before expiry, the engine escrows and executes atomically. Either side may `Withdraw`/decline.
+
+### PlaceOrder(hub, side, resource, [quantity], [price], [expiresIn])
+- **Requires:** a Market Hub system the actor owns or may trade at through a Trade Pact / Alliance; a free order slot.
+- **Resolves:** rests an anonymous limit order on that hub's book. Books are crossed every tick by price-time priority; fills settle in the market currency. `WithdrawTrade` cancels it.
 
 ### AcceptTrade(offerId) / DeclineTrade(offerId) / WithdrawTrade(offerId)
 - **Resolves:** completes, rejects, or cancels a pending trade. Acceptance triggers escrowed settlement.
@@ -76,6 +81,7 @@ Each action lists: who may issue it, required fields, validation rules, and reso
 
 ### Attack(fleet, targetSystem|targetFleet)
 - **Requires:** state of war (or target is neutral/pirate); fleet in range.
+- **In range** means: parked — not under way — at the target system or one lane hop from it (for a target fleet: of the system that fleet is at). The same rule positions a `Blockade` (system, or either endpoint of a route) and a `Raid` (either endpoint of the route). Out of range is rejected `NOT_ADJACENT`; a strike that is illegal anyway keeps its diplomatic reason. A match without a lane graph does not model range.
 - **Resolves:** combat (see 05). Outcomes: damage/destroy fleets; on winning a system assault, capture it (transfers ownership + surviving buildings).
 
 ### Blockade(fleet, route|system)

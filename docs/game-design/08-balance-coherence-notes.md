@@ -81,6 +81,9 @@ the engine itself applies a floor of consequence so that even a careless agent p
 
 ### 3.2 `gainHonourTreaty` validated but never awarded (ENGINE GAP — not config)
 
+> **Closed.** An `ACTIVE` treaty that reaches its `expiresTick` unbroken now gives every signatory
+> `gainHonourTreaty` (11 §6, "Honoured treaties"). The text below is the original finding.
+
 `diplomacy.reputation.gainHonourTreaty` (5.0 in both profiles) is required `> 0` by the
 loader and documented as "awarded for honouring a treaty **to term** (on expiry)". No
 resolver applies it: `DiplomacyResolution` only ever flips treaties to `EXPIRED` on a
@@ -99,6 +102,9 @@ ACTIVE treaty reaching `expiresTick` and credits the honour reward.
 - **No config change.**
 
 ### 3.3 `warExhaustionPerLoss` validated but not accrued (KNOWN-DEFERRED — not config)
+
+> **Partly addressed.** Exhaustion per loss is still not accrued, but a war nobody fights now ends
+> by itself (white peace, `war.whitePeaceQuietTicks`; 11 §6). The text below is the original finding.
 
 `combat.warExhaustionPerLoss` (1.0) is validated `> 0` and the `BalanceProfile.Combat`
 doc explicitly says "later cards surface it for war termination". `CombatResolution`
@@ -290,8 +296,9 @@ determinism baseline (items 4–5). The profiles are coherent as shipped.
 - [ ] Re-confirm the E10-05 starting-economy floor (§8) still leaves the bulge region able
       to seat `factionCount` homes after any change to biome weights, planet sizing, or
       `homePlacement.*`.
-- [ ] (E11, §9) If `MatchBootstrap` ever changes how many neutrals it materialises (currently
-      up to `factionCount`), re-derive the small-default DOMINATION `systemPct` against the new
+- [ ] (E11, §9) If `MatchBootstrap` ever changes how many neutrals it materialises (at the time
+      up to `factionCount`; since §10 it is `bootstrap.neutralsPerFaction` and the thresholds are
+      measured on that map), re-derive the small-default DOMINATION `systemPct` against the new
       active-system count so 0.6 stays reachable-but-not-trivial (and still fires the golden
       replay only post-conquest).
 - [ ] (E11, §9) If `oceanic.energy` or `homePlacement.homeBiome` changes, re-check that a
@@ -470,3 +477,311 @@ the E10-05 floor did), and the victory reconciliation leaves all win lines exact
 documented them — now genuinely reachable because the map, not the number, was the blocker. Force
 still pays its built-in costs (variance, two-sided attrition, occupation unrest, reputation,
 exhaustion) per §2.
+
+---
+
+## 10. Measured balance (completed mechanics, Rust engine)
+
+**Which map these numbers come from: the server's.** Every match below is laid out by
+`stellar_orchestrator::bootstrap::build_in` — the function the match service calls for
+`POST /api/games` — from `(seed, galaxy shape, seat count, profile, size)`: homes through the
+fairness guard, `bootstrap.neutralsPerFaction` neutral systems per faction grown around them, the
+profile's starter stockpile and starter fleet (one scout), the active-region lane network. Nothing
+is a test-only map. Earlier versions of this section were measured on a test scenario
+(`frontier`: every lane neighbour of a home a planeted neutral, two scouts and a freighter parked
+next door) that the server never built; its numbers did not describe real matches and are gone
+from this section (the first table below is what real matches did under them).
+
+Reproduce: `cd backend && cargo test --release -p stellar-orchestrator --test balance_sim -- --ignored --nocapture`
+(about half a minute; it prints every match and asserts the targets below). The light half of the
+same file runs in every `cargo test` on the duel and the four-seat match. Matches are played by
+the two scripted bots (`S` = `ScriptedSovereign`, the builder the server seats by default; `A` =
+`AggressiveScriptedSovereign`; the lineup string is the seating order) and checked every tick:
+strict validation of the state, resource conservation through the audit, and a bot asked twice
+gives the same answer. Per seat count the lineups are all `S`, all `A`, the two alternations
+(`SASA…`, `ASAS…`) and, from four seats, builders then aggressors (`SSAA…`); seeds 7, 99,
+20260517, 31337, 424242. `stellar-server/tests/matches_live.rs`
+(`default_bot_matches_are_decided_before_the_hard_limit`) plays the default duel and the default
+four-seat match of seed 7 through the real service — bootstrap, four-phase tick with negotiation
+rounds, store — and they conclude on the same ticks as here (139 and 332).
+
+**Targets** (asserted by the heavy sweep for `small-default` at its default size): at every seat
+count from 2 to 8 at least 75 % of the matches end by a victory condition rather than the hard
+limit; median length within 150–350 ticks at every seat count; no match over before tick 100; no
+bot kind above 65 % of the wins; no rejected bot action; every event kind occurs.
+
+### 10.1 Before: real matches under the previous numbers
+
+The same sweep on the same real map, before this pass (`size` SMALL = 1 neutral system per
+faction, hard-coded in the server; domination held 50 ticks; Influence lead from 750):
+
+| seats | matches | by a victory condition | domination | prestige | last standing | hard limit | ticks min / median / max | wins S / A |
+|---|---|---|---|---|---|---|---|---|
+| 2 | 20 | 14 (70 %) | 5 | 0 | 9 | 6 | 58 / 92 / 401 | 6 / 14 |
+| 3 | 20 | 12 (60 %) | 4 | 0 | 8 | 8 | 51 / 156 / 401 | 8 / 13 |
+| 4 | 25 | 11 (44 %) | 7 | 0 | 4 | 14 | 69 / 401 / 401 | 7 / 18 |
+| 5 | 25 | 12 (48 %) | 8 | 0 | 4 | 13 | 102 / 401 / 401 | 8 / 19 |
+| 6 | 25 | 9 (36 %) | 8 | 0 | 1 | 16 | 111 / 401 / 401 | 6 / 19 |
+| 7 | 25 | 8 (32 %) | 5 | 2 | 1 | 17 | 126 / 401 / 401 | 6 / 19 |
+| 8 | 25 | 6 (24 %) | 4 | 2 | 0 | 19 | 133 / 401 / 401 | 5 / 20 |
+
+93 of 165 matches ran to the hard limit (tick 400). Every all-builder match did — the server's
+default seating — at every seat count: each faction settled its one neutral system and sat on two
+systems, 55 % of the map was out of reach, and an Influence stock that levels off at about 100 per
+system never came near the 750 the lead needs, so no victory hold ever started. The matches that
+did end were aggressors rolling a neighbour in 51–133 ticks (`A` took 122 of 168 wins, 73 %).
+
+### 10.2 What was changed, and why
+
+| Symptom measured on the real map | Change |
+|---|---|
+| The layout numbers were literals in the server (`GalaxySize` 1 / 2 / 3 neutrals, the starter scout, region slack, bridge travel time) and the simulation could not reach them | the bootstrap moved to `stellar_orchestrator::bootstrap` (the server re-exports it); its numbers are the profile's `bootstrap` group (`docs/specs/balance-config.md`) |
+| Two systems each: nothing to dominate, nothing to race for | `bootstrap.neutralsPerFaction` 1 / 2 / 3 → **3 / 5 / 7** (`small-default`): a default duel has 8 active systems, a default 8-seat match 32 |
+| A builder parked at a world it could not pay for yet spent the same Minerals on a Mine each time it had 50, and never reached the colony's 60: some factions stayed on one system all match (with the freighter-next-door test map the first colony was founded on tick 0 and this never showed) | bots: a colony the bot is parked at is saved for before anything else is bought (both bots) |
+| Even splits (four systems each) levelled off at 670–730 Influence, just under the 750 the lead needs: peaceful duels and all-aggressor stand-offs ran to tick 400 | `victory.economic.orTopMinShare` 0.5 → **0.3** (`small-default`): the lead counts from 450 Influence |
+| On an 8-system duel map a builder that out-settles its rival holds 5 systems by tick 35–40 and won at tick 87–99 | `victory.domination.holdTicks` 50 → **65** (`small-default`) |
+| An aggressor that signed a pact with an enemy while their war still ran kept ordering raids on its routes (`TREATY_FORBIDS`, 78 rejections in one MEDIUM match) | bots: the aggressor leaves the routes of an enemy it has a pact with alone |
+
+Nothing in the engine's rules changed. `large-persistent` keeps its numbers (its `bootstrap` group
+spells out the historical 1 / 2 / 3 and the scout). The earlier balance passes (measured on the
+test map) set the rest of the profile — system base yield, storage, colony cost growth, militia,
+the alternate Economic condition, white peace, raid escorts, trade standing, leader denial — and
+those numbers are unchanged.
+
+**The server's bootstrap output changes for existing parameters**: a `small-default` match of
+the same seed, seat count and size now has three (five, seven) neutral systems per faction where
+it had one (two, three), so its opening state hash differs. There are no production matches;
+persisted matches resume from their snapshots and recompute only the lane scene, which a resumed
+match created before this change would get wrong (more systems than its snapshot) — acceptable
+only because none exist. Galaxy generation is untouched (the TS/Rust parity vectors are the same).
+
+### 10.3 After: `small-default` at its default size (SMALL), small galaxy — 165 matches
+
+"Ended by": `domination` (the primary condition, held for its 65 ticks), `prestige` (the alternate
+Economic condition: the Influence target or the 100-tick lead), `last standing`, or `hard limit`
+(tick 400, decided on score).
+
+| seats | matches | by a victory condition | domination | prestige | last standing | hard limit | ticks min / median / max | wins S / A |
+|---|---|---|---|---|---|---|---|---|
+| 2 | 20 | 18 (90 %) | 11 | 2 | 5 | 2 | 102 / 168 / 401 | 7 / 13 |
+| 3 | 20 | 20 (100 %) | 12 | 8 | 0 | 0 | 147 / 214 / 326 | 12 / 10 |
+| 4 | 25 | 22 (88 %) | 10 | 12 | 0 | 3 | 147 / 255 / 401 | 12 / 14 |
+| 5 | 25 | 22 (88 %) | 1 | 21 | 0 | 3 | 168 / 240 / 401 | 11 / 14 |
+| 6 | 25 | 25 (100 %) | 0 | 25 | 0 | 0 | 181 / 240 / 354 | 14 / 11 |
+| 7 | 25 | 24 (96 %) | 0 | 24 | 0 | 1 | 186 / 248 / 401 | 13 / 12 |
+| 8 | 25 | 25 (100 %) | 0 | 25 | 0 | 0 | 172 / 232 / 390 | 15 / 10 |
+
+- **How matches end:** 156 of 165 (95 %) by a victory condition — 34 by domination, 117 on
+  prestige, 5 last standing — and 9 at the hard limit; at least 88 % at every seat count. Six of
+  the nine are all-aggressor stand-offs in which every hold is broken before it runs out.
+- **Match length:** min 102 / p25 206 / median 235 / p75 284 / max 401. No match ends before tick
+  100: a domination share has to be held for 65 ticks and the Influence lead for 100.
+- **Win share by bot kind** (a shared alliance win counts once per winner): `S` 84, `A` 84. In
+  mixed lineups it is 49 / 49; three matches are shared wins of two allied builders. The duel is
+  the exception: in the ten mixed duels the aggressor wins eight.
+- **By lineup:** all-builder matches (35; the server's default seating) all end by a victory
+  condition — 31 on prestige, 4 by domination (a duel won by out-settling the rival), ticks 103 /
+  219 / 354 (min / median / max). All-aggressor matches (35): 21 prestige, 7 domination, 1 last
+  standing, 6 hard limit. Mixed (95): 65 prestige, 23 domination, 4 last standing, 3 hard limit.
+- **Domination needs a small table.** It decides 11 of 20 duels and 12 of 20 three-seat matches,
+  10 of 25 at four seats, and 1 of 100 from five seats up: 55 % of a 20–32-system map is not held
+  for 65 ticks against that many neighbours, and the Influence lead decides instead.
+- **Economy:** mean final wealth per faction 1,405–15,385; peak single stockpile 982–9,850. It
+  grows through the match and is bounded by storage (no runaway).
+- **Wars:** 9,581 battles and 6,144 captures over 165 matches, 871 declarations, 97 eliminations.
+- **Rejections:** 0 of 271,513 proposed actions.
+
+The twenty duels (the default and cheapest match to create):
+
+| match | ticks | ended by | winner | eliminated | systems held / active | wealth/faction | peak stockpile | rejected/proposed |
+|---|---|---|---|---|---|---|---|---|
+| SS seed 7 | 140 | domination | S | 0 | S3 S5/8 | 1405 | 1000 | 0/313 |
+| SS seed 99 | 256 | prestige | S | 0 | S4 S4/8 | 7417 | 2708 | 0/565 |
+| SS seed 20260517 | 114 | domination | S | 0 | S3 S5/8 | 6240 | 2992 | 0/273 |
+| SS seed 31337 | 103 | domination | S | 0 | S6 S2/8 | 7122 | 3591 | 0/260 |
+| SS seed 424242 | 152 | domination | S | 0 | S5 S3/8 | 3029 | 1882 | 0/329 |
+| AA seed 7 | 401 | hard limit | A | 0 | A4 A4/8 | 7311 | 3182 | 0/984 |
+| AA seed 99 | 191 | domination | A | 0 | A3 A5/8 | 7226 | 3395 | 0/509 |
+| AA seed 20260517 | 401 | hard limit | A | 0 | A3 A4/8 | 6616 | 3000 | 0/955 |
+| AA seed 31337 | 234 | last standing | A | 1 | A0 A6/8 | 9496 | 3271 | 0/582 |
+| AA seed 424242 | 172 | domination | A | 0 | A3 A5/8 | 6670 | 3000 | 0/436 |
+| SA seed 7 | 117 | last standing | A | 1 | S0 A8/8 | 2576 | 982 | 0/270 |
+| SA seed 99 | 133 | last standing | A | 1 | S0 A8/8 | 8565 | 4327 | 0/328 |
+| SA seed 20260517 | 168 | domination | A | 0 | S1 A6/8 | 6219 | 3585 | 0/416 |
+| SA seed 31337 | 102 | domination | S | 0 | S6 A2/8 | 7112 | 3591 | 0/269 |
+| SA seed 424242 | 350 | prestige | S | 0 | S3 A4/8 | 3211 | 2090 | 0/733 |
+| AS seed 7 | 190 | domination | A | 0 | A7 S1/8 | 7987 | 4191 | 0/520 |
+| AS seed 99 | 144 | last standing | A | 1 | A8 S0/8 | 11912 | 4222 | 0/395 |
+| AS seed 20260517 | 216 | domination | A | 0 | A5 S3/8 | 7414 | 3000 | 0/577 |
+| AS seed 31337 | 278 | last standing | A | 1 | A5 S0/8 | 7573 | 2683 | 0/619 |
+| AS seed 424242 | 127 | domination | A | 0 | A7 S1/8 | 7711 | 3773 | 0/323 |
+
+**Out of sample.** The same sweep on twenty other seeds (660 matches; `BALANCE_SEEDS=…`) gives 91 /
+91 / 94 / 90 / 90 / 91 / 95 % by a victory condition at 2–8 seats, medians 149 / 230 / 235 / 246 /
+246 / 251 / 241, wins `A` 349 / `S` 320 (52 % / 48 %), no rejection. Four of the 660 end before
+tick 100 (81–93): duels in which an aggressor eliminates its rival. The duel median sits at the
+low edge of the band (149 there, 168 on the recorded seeds).
+
+### 10.4 Other sizes and bigger galaxies (`small-default`, seeds 7 and 99, 66 matches each)
+
+Not tuned to the targets; the sweep asserts only that they are sane (at least two matches in three
+decided, none before tick 100, envelopes, no rejection).
+
+**MEDIUM** (5 neutral systems per faction), small galaxy:
+
+| seats | matches | by a victory condition | domination | prestige | last standing | hard limit | ticks min / median / max | wins S / A |
+|---|---|---|---|---|---|---|---|---|
+| 2 | 8 | 8 (100 %) | 7 | 0 | 1 | 0 | 138 / 185 / 233 | 3 / 5 |
+| 3 | 8 | 7 (88 %) | 3 | 4 | 0 | 1 | 169 / 245 / 401 | 4 / 5 |
+| 4 | 10 | 7 (70 %) | 0 | 7 | 0 | 3 | 156 / 285 / 401 | 4 / 6 |
+| 5 | 10 | 6 (60 %) | 0 | 6 | 0 | 4 | 140 / 273 / 401 | 3 / 7 |
+| 6 | 10 | 8 (80 %) | 0 | 8 | 0 | 2 | 155 / 270 / 401 | 4 / 6 |
+| 7 | 10 | 10 (100 %) | 0 | 10 | 0 | 0 | 159 / 187 / 373 | 7 / 3 |
+| 8 | 10 | 8 (80 %) | 0 | 8 | 0 | 2 | 155 / 187 / 401 | 5 / 5 |
+
+**LARGE** (7 per faction), small galaxy:
+
+| seats | matches | by a victory condition | domination | prestige | last standing | hard limit | ticks min / median / max | wins S / A |
+|---|---|---|---|---|---|---|---|---|
+| 2 | 8 | 8 (100 %) | 5 | 3 | 0 | 0 | 164 / 230 / 304 | 4 / 4 |
+| 3 | 8 | 7 (88 %) | 2 | 5 | 0 | 1 | 190 / 264 / 401 | 3 / 5 |
+| 4 | 10 | 10 (100 %) | 0 | 10 | 0 | 0 | 151 / 220 / 372 | 6 / 4 |
+| 5 | 10 | 10 (100 %) | 0 | 10 | 0 | 0 | 140 / 179 / 385 | 8 / 2 |
+| 6 | 10 | 9 (90 %) | 0 | 9 | 0 | 1 | 136 / 168 / 401 | 7 / 3 |
+| 7 | 10 | 9 (90 %) | 0 | 9 | 0 | 1 | 136 / 192 / 401 | 7 / 3 |
+| 8 | 10 | 9 (90 %) | 0 | 9 | 0 | 1 | 135 / 179 / 401 | 6 / 4 |
+
+**SMALL in the `medium` galaxy shape** (the region is cut around a seed-chosen dense anchor):
+
+| seats | matches | by a victory condition | domination | prestige | last standing | hard limit | ticks min / median / max | wins S / A |
+|---|---|---|---|---|---|---|---|---|
+| 2 | 8 | 8 (100 %) | 2 | 2 | 4 | 0 | 116 / 168 / 270 | 2 / 6 |
+| 3 | 8 | 6 (75 %) | 3 | 2 | 1 | 2 | 159 / 234 / 401 | 2 / 6 |
+| 4 | 10 | 10 (100 %) | 0 | 10 | 0 | 0 | 174 / 209 / 239 | 5 / 5 |
+| 5 | 10 | 10 (100 %) | 0 | 10 | 0 | 0 | 174 / 240 / 350 | 4 / 6 |
+| 6 | 10 | 10 (100 %) | 0 | 10 | 0 | 0 | 168 / 267 / 370 | 6 / 4 |
+| 7 | 10 | 9 (90 %) | 0 | 9 | 0 | 1 | 174 / 227 / 401 | 4 / 6 |
+| 8 | 10 | 9 (90 %) | 0 | 9 | 0 | 1 | 172 / 266 / 401 | 4 / 6 |
+
+**SMALL in the `colossal` galaxy shape:**
+
+| seats | matches | by a victory condition | domination | prestige | last standing | hard limit | ticks min / median / max | wins S / A |
+|---|---|---|---|---|---|---|---|---|
+| 2 | 8 | 6 (75 %) | 1 | 3 | 2 | 2 | 106 / 187 / 401 | 4 / 4 |
+| 3 | 8 | 8 (100 %) | 3 | 4 | 1 | 0 | 127 / 177 / 269 | 7 / 3 |
+| 4 | 10 | 9 (90 %) | 2 | 7 | 0 | 1 | 172 / 199 / 401 | 6 / 4 |
+| 5 | 10 | 10 (100 %) | 4 | 6 | 0 | 0 | 127 / 226 / 270 | 8 / 4 |
+| 6 | 10 | 9 (90 %) | 0 | 9 | 0 | 1 | 195 / 261 / 401 | 5 / 5 |
+| 7 | 10 | 10 (100 %) | 0 | 10 | 0 | 0 | 205 / 235 / 299 | 4 / 6 |
+| 8 | 10 | 6 (60 %) | 0 | 6 | 0 | 4 | 157 / 276 / 401 | 2 / 8 |
+
+More neutral space does not make matches longer (medians 234 at MEDIUM and 215 at LARGE against
+235 at SMALL): the Influence lead comes sooner when there is more territory to hold, and
+domination all but disappears above three seats. MEDIUM at four and five seats is the weakest cell
+(7 and 6 of 10 decided). The bigger galaxy shapes play like the small one — the bootstrap cuts
+the same kind of bounded region out of them.
+
+### 10.5 `large-persistent` — first 2,000 ticks of 14 matches (LARGE, its default size)
+
+| match | ticks | ended by | winner | eliminated | systems held / active | wealth/faction | peak stockpile | rejected/proposed |
+|---|---|---|---|---|---|---|---|---|
+| SS seed 7 | 2000 | tick budget |  | 0 | S5 S3/8 | 29064 | 27180 | 0/4054 |
+| AA seed 7 | 2000 | tick budget |  | 0 | A7 A1/8 | 20870 | 23045 | 0/4112 |
+| SA seed 7 | 2000 | tick budget |  | 0 | S4 A4/8 | 21586 | 25184 | 0/4487 |
+| AS seed 7 | 167 | last standing | A | 1 | A8 S0/8 | 31460 | 10799 | 0/391 |
+| SSSS seed 7 | 2000 | tick budget |  | 0 | S5 S3 S4 S4/16 | 22075 | 27786 | 0/8114 |
+| AAAA seed 7 | 2000 | tick budget |  | 1 | A6 A0 A7 A2/16 | 22906 | 46171 | 0/8145 |
+| SASA seed 7 | 2000 | tick budget |  | 0 | S1 A6 S4 A5/16 | 25687 | 31070 | 0/8242 |
+| ASAS seed 7 | 2000 | tick budget |  | 0 | A1 S2 A9 S4/16 | 23517 | 27996 | 0/8778 |
+| SSAA seed 7 | 2000 | tick budget |  | 0 | S3 S3 A1 A8/16 | 24544 | 27582 | 0/8396 |
+| SSSSSS seed 7 | 2000 | tick budget |  | 0 | S5 S4 S5 S3 S4 S3/24 | 32125 | 31413 | 0/12437 |
+| AAAAAA seed 7 | 2000 | tick budget |  | 0 | A2 A4 A12 A1 A4 A1/24 | 21430 | 31806 | 0/12357 |
+| SASASA seed 7 | 2000 | tick budget |  | 1 | S2 A10 S3 A0 S4 A5/24 | 33241 | 39434 | 0/13813 |
+| ASASAS seed 7 | 2000 | tick budget |  | 0 | A6 S4 A8 S2 A1 S3/24 | 23062 | 31526 | 0/13426 |
+| SSSAAA seed 7 | 2000 | tick budget |  | 0 | S1 S4 S3 A2 A9 A5/24 | 24813 | 31413 | 0/13883 |
+
+The profile plays Survival to tick 5,000 by design, with no alternate condition: nobody wins on a
+condition in the window, and the one match that ends is a duel in which the aggressor eliminates
+the builder at tick 167. Wealth per faction stays in the tens of thousands (storage 1,500 per
+system), wars are rarer and slower (hulls take 8–30 ticks) and a war nobody fights for 400 ticks
+ends in a 200-tick ceasefire.
+
+### 10.6 Event and action histograms
+
+| Event | small-default, default map (165 matches) | other sizes and shapes (264 matches) | large-persistent (14 x 2,000 ticks) |
+|---|---|---|---|
+| `AllianceFormed` | 98 | 117 | 7 |
+| `BattleResolved` | 9581 | 12831 | 1014 |
+| `ColonyFounded` | 2496 | 5862 | 172 |
+| `FactionEliminated` | 97 | 137 | 3 |
+| `FirstContact` | 932 | 1418 | 70 |
+| `PlanetTerraformed` | 1003 | 1443 | 54 |
+| `RouteBlockaded` | 710 | 1050 | 172 |
+| `RouteEstablished` | 1185 | 1798 | 81 |
+| `RouteRaided` | 1347 | 1249 | 129 |
+| `SystemCaptured` | 6144 | 8539 | 669 |
+| `TechUnlocked` | 6381 | 10028 | 593 |
+| `TradeCompleted` | 945 | 1752 | 1625 |
+| `TreatyBroken` | 354 | 636 | 22 |
+| `TreatySigned` | 1454 | 2204 | 126 |
+| `VictoryAchieved` | 168 | 269 | 1 |
+| `VictoryImminent` | 792 | 1093 | 0 |
+| `WarDeclared` | 871 | 1459 | 72 |
+
+| Action accepted | small-default, default map | other sizes and shapes | large-persistent |
+|---|---|---|---|
+| `AcceptTrade` | 947 | 1759 | 1625 |
+| `AcceptTreaty` | 1032 | 1467 | 75 |
+| `Attack` | 9172 | 12324 | 998 |
+| `Blockade` | 953 | 1431 | 181 |
+| `BreakTreaty` | 358 | 650 | 22 |
+| `Build` | 64197 | 111836 | 5263 |
+| `BuildFleet` | 34343 | 52832 | 4093 |
+| `Colonize` | 2667 | 6089 | 193 |
+| `DeclareWar` | 892 | 1495 | 73 |
+| `DeclineTrade` | 2225 | 5169 | 882 |
+| `DeclineTreaty` | 3291 | 4612 | 2669 |
+| `DemandTribute` | 1877 | 2803 | 230 |
+| `Espionage` | 5327 | 8754 | 2278 |
+| `EstablishRoute` | 1199 | 1812 | 81 |
+| `Explore` | 932 | 1418 | 70 |
+| `Hold` | 107992 | 159800 | 92536 |
+| `MoveFleet` | 13433 | 22501 | 1491 |
+| `PlaceOrder` | 790 | 1800 | 237 |
+| `ProposeTrade` | 3176 | 6941 | 2507 |
+| `ProposeTreaty` | 4875 | 6854 | 2784 |
+| `Raid` | 1875 | 2028 | 294 |
+| `Research` | 6649 | 10500 | 620 |
+| `SendMessage` | 989 | 1485 | 73 |
+| `Terraform` | 1012 | 1456 | 54 |
+| `Tribute` | 1303 | 1330 | 1306 |
+| `WithdrawTrade` | 7 | 39 | 0 |
+
+All 17 event kinds and all 26 action types occur on the default map. `VictoryImminent` does not
+occur in the large profile: it plays Survival, which has no hold, with no alternate.
+
+### 10.7 Open balance questions
+
+- Prestige decides most matches from five seats up (domination: 1 of 100). Levers, none pulled
+  here: a domination share that falls with the seat count, a shorter hold, or a longer Influence
+  lead (`orTopForTicks`).
+- The mixed duel favours the aggressor (8 of 10 on the recorded seeds, 34 of 40 out of sample):
+  with one neighbour there is nobody to turn on it. Overall the kinds are even.
+- A few duels still end before tick 100 on other seeds (4 of 660, by elimination at ticks 81–93).
+  Stronger militia (`combat.militiaDefensePerPop` 0.6–0.7) moves them to 91–96 at the price of
+  more stand-offs at seven and eight seats; left at 0.5.
+- The nine matches at the hard limit are stand-offs (six of them all-aggressor): every hold is
+  broken before it runs out, and the hard limit decides them on score.
+- `influenceTarget` 1,500 itself is out of reach on these maps (a faction's Influence levels off
+  near 100 per system plus Monuments); every prestige win is the 100-tick lead. The target is kept
+  as the ceiling a runaway empire would hit.
+- An aggressor can sign a Non-Aggression pact with a faction it is still at war with: the pact
+  then forbids its raids while the war stays on the books until a white peace. The bot now honours
+  it; whether signing should end the war, as a Ceasefire does, is a rule question (11 §6), not
+  decided here.
+- A leader's change of hands is announced every time (792 `VictoryImminent` in 165 matches); the
+  frontend shows the running holds as meters and words the event by what the hold is about.
+- The bots see who leads on Influence but not by how much (stockpiles are private).
+- `combat.warExhaustionPerLoss` is still not accrued (§3.3); white peace is the only way a war
+  ends without a Ceasefire or an elimination.
+- The large profile was left on its numbers.

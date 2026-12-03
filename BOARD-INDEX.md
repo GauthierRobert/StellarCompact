@@ -1,5 +1,10 @@
 # Stellar Compact — Board Index (quick scan)
 
+> **Historical note.** The cards below were originally implemented against a Spring Boot/Java backend
+> (hence "Maven", `ChatClient`, Flyway, `@SpringBootTest` in card titles). The backend now lives in the
+> Rust Cargo workspace under `backend/` — see `CLAUDE.md` and `docs/architecture/04-rust-backend.md`
+> for the current stack and build commands. Cards are kept as written.
+
 One line per card. Full detail (read-first links, do, done-when, 🔒 flags) lives in **`BOARD.md`**.
 Pick the lowest-id `☐` card whose deps are all `✅`. Build tool is **Maven** (multi-module reactor).
 

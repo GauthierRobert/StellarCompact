@@ -13,11 +13,11 @@ Two things make this project unusual and must never be lost:
 
 ## Tech stack (fixed — do not substitute)
 
-- **Frontend:** Angular 21 (standalone components, signals, zoneless change detection). Rendering via WebGL2 (regl or raw) for the galaxy; canvas/DOM for HUD.
-- **Backend:** Spring Boot 4 (Java 25 — virtual threads, structured concurrency, records, sealed interfaces, pattern matching).
-- **AI orchestration:** Spring AI 2.0.0-M8. Default model provider is **local Ollama**; provider is pluggable (OpenAI etc.) behind a Spring AI `ChatClient`.
-- **Transport:** REST for config/CRUD; WebSocket (STOMP) for the live tick event stream.
-- **Persistence:** PostgreSQL (game state, catalog metadata) + object storage / served tiles for the galaxy spatial index.
+- **Frontend:** Angular 21 (standalone components, signals, zoneless change detection). Rendering via WebGL2 for the galaxy; canvas/DOM for HUD.
+- **Backend:** Rust (edition 2024) — a Cargo workspace under `backend/`: pure `engine` + `galaxy` crates, tokio/axum server, sqlx/PostgreSQL. See `docs/architecture/04-rust-backend.md`.
+- **AI orchestration:** the `stellar-agent` crate's provider-neutral `ChatModel` trait. Default model provider is **local Ollama**; provider is pluggable (any OpenAI-compatible endpoint) by configuration only.
+- **Transport:** REST for config/CRUD/tiles; WebSocket (STOMP 1.2) for the live tick event stream.
+- **Persistence:** PostgreSQL (game state snapshots, append-only action/event log) + cacheable served tiles for the galaxy spatial index.
 
 ## Repository layout
 
@@ -37,34 +37,30 @@ stellar-compact/
 │   ├── architecture/         ← system + billion-star scaling architecture
 │   └── specs/                ← component specs, schemas, API contracts (NO code)
 ├── poc/                      ← the HTML galaxy-navigator proof of concept (v8)
-├── frontend/                 ← Angular 21 app (to be built)
-└── backend/                  ← Spring Boot 4 app (to be built)
+├── frontend/                 ← Angular 21 app
+└── backend/                  ← Rust workspace (crates: engine, galaxy, agent, orchestrator, persistence, server)
 ```
 
 ## Current status
 
-This is a **specification + skeleton** drop. There is **no application code yet** — by design. What exists:
-- Complete game-design documents (rules, economy, diplomacy, combat, win conditions).
-- Architecture documents, including the billion-star LOD/tiling strategy.
-- Component specs and data-schema/API contracts (described, not implemented).
-- The `.claude` harness (skills + agents + rules) to drive implementation.
-- The HTML PoC under `poc/` demonstrating the rendering approach.
+The game is **implemented end to end**: deterministic engine, procedural galaxy + tile service, scripted and LLM Sovereigns, four-phase tick orchestration, PostgreSQL persistence with resume, REST + STOMP API, and the Angular spectator/config client. The backend was rewritten from Spring Boot/Java to Rust (ADR: `docs/architecture/04-rust-backend.md`); rules and wire contracts were preserved.
 
-When implementation begins, **read the relevant skill in `.claude/skills/` before writing code** for that area. Each skill encodes constraints that are easy to get wrong.
+**Read the relevant skill in `.claude/skills/` before writing code** for an area. Each skill encodes constraints that are easy to get wrong.
 
 ## Non-negotiable principles
 
 1. **Determinism.** Same seed + same agent outputs ⇒ identical resolution. Seed all RNG from `gameSeed + tickNumber`. Never use wall-clock or unseeded randomness in the engine.
 2. **Engine authority.** The frontend and the agents are untrusted. All rules live server-side. Agents propose; the engine disposes.
 3. **Scale discipline.** Never load or iterate the full star catalog on the client. Detail is always a function of zoom (see lod-tiling skill).
-4. **Provider neutrality.** Never hardcode an LLM vendor. Always go through the Spring AI `ChatClient` abstraction so Ollama/OpenAI/etc. are swappable by config.
-5. **Strict agent I/O.** Agent output is validated against a closed schema (sealed `Action` types). Invalid ⇒ one re-prompt with the rejection reason, then the faction idles that tick.
+4. **Provider neutrality.** Never hardcode an LLM vendor. Always go through the `ChatModel` trait so Ollama/OpenAI-compatible providers are swappable by config.
+5. **Strict agent I/O.** Agent output is validated against a closed schema (the `Action` enum). Invalid ⇒ one re-prompt with the rejection reason, then the faction idles that tick.
 
 ## How to work here
 
-- **Start from the board.** `BOARD.md` (repo root) is the ordered, card-by-card implementation plan derived from these docs/specs/PoC. Pick the lowest-id `☐ Todo` card whose dependencies are `✅ Done`; `BOARD-INDEX.md` is the one-line-per-card quick scan.
+- **The board is history + backlog.** `BOARD.md` / `BOARD-INDEX.md` record how the game was built card by card (originally in Java) and list remaining ideas.
+- **Build/test:** backend `cd backend && cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`; frontend `cd frontend && npm run lint && npm test -- --watch=false && npm run build`.
 - Planning a feature → use the `planner` subagent / `/plan`.
 - Touching rendering → read `.claude/skills/galaxy-rendering` and `lod-tiling` first.
-- Touching the agent loop → read `.claude/skills/agent-sovereign` and `spring-ai-agent`.
+- Touching the agent loop → read `.claude/skills/agent-sovereign` and `llm-agent`.
 - Touching the rules engine → read `.claude/skills/game-engine-determinism`.
 - Always prefer editing specs in `docs/specs/` before implementing; keep them in sync.

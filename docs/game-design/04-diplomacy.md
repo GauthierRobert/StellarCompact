@@ -49,3 +49,13 @@ Sovereigns negotiate with imperfect information. You may not know a rival's true
 ## 6. Agent guidance (non-binding, persona-shaped)
 
 A human configures a Sovereign with constraints like "never break a treaty" or "honour all defensive pacts" or "expand by trade, not conquest". These shape but do not hard-limit behaviour beyond what the engine enforces — a "treacherous" persona *may* break treaties (and eat the reputation cost); a "principled" one will refuse to. This is where personality produces emergent politics.
+
+## 7. As implemented (rule summary)
+
+- Breaking a treaty costs `penaltyBreakTreaty x enforcement weight x min(ticks remaining,
+  breakPenaltyMaxTicks)` reputation.
+- A war ends only when its two sides sign a **Ceasefire**; accepting one removes the war state.
+- A completed directed trade earns both sides a little reputation (capped); an accepted offer the
+  proposer can no longer deliver costs the proposer reputation.
+- A Trade Pact or Alliance opens the partner's Market Hubs and lets a route end in the partner's
+  system (the partner receives `routes.partnerShare` of its yield).

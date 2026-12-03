@@ -47,15 +47,18 @@ const MAP_SIZE = 260;
       [height]="size"
       class="minimap-canvas"
       (click)="onCanvasClick($event)"
-      title="Click to jump to location"
+      role="img"
+      aria-label="Galaxy minimap: territory by faction colour. Click to move the view."
+      title="Click to move the view"
     ></canvas>
   `,
   styles: [`
     :host { display: block; }
     .minimap-canvas {
       display: block;
-      width: 260px;
-      height: 260px;
+      width: 100%;
+      height: auto;
+      aspect-ratio: 1;
       cursor: crosshair;
       border-radius: var(--rounded-xs);
     }
@@ -121,9 +124,10 @@ export class GalaxyMinimapComponent implements OnDestroy {
     const size = MAP_SIZE;
     const worldSystems = this.demo.worldSystems();
 
-    // Galaxy extent = the catalog radius, so the minimap shows the full spiral
-    // disc (the colonised systems sit within the bright core region).
-    const rMax = CATALOG_CONSTANTS.R_MAX;
+    // Galaxy extent = the radius of THIS match's galaxy (its shape), so the
+    // minimap shows the full spiral disc at any size. Nothing here enumerates
+    // stars: the backdrop is the density field, the marks are active systems.
+    const rMax = this.camera.rMax();
 
     // World-to-canvas coordinate helpers: galaxy [-rMax, rMax] → canvas [0, size].
     const toCanvasX = (wx: number) => (wx / rMax) * (size / 2) + size / 2;
@@ -136,7 +140,9 @@ export class GalaxyMinimapComponent implements OnDestroy {
     // warm core → blue arm gradient (mirrors the main renderer). Built once and
     // cached (static for a seed); blitted scaled each redraw.
     if (!this.backdrop) {
-      this.backdrop = this.buildBackdrop(rMax);
+      // Built in normalised coordinates: the field is scale-invariant, so the
+      // same backdrop serves every galaxy shape.
+      this.backdrop = this.buildBackdrop(CATALOG_CONSTANTS.R_MAX);
     }
     ctx.imageSmoothingEnabled = true;
     ctx.drawImage(this.backdrop, 0, 0, size, size);
@@ -167,6 +173,18 @@ export class GalaxyMinimapComponent implements OnDestroy {
     }
 
     // (c) Interstellar objects as slightly larger kind-tinted dots.
+    // Live matches: the overlay carries each active system's position.
+    if (worldSystems.length === 0) {
+      for (const sys of this.overlay.allSystems()) {
+        if (sys.x === undefined || sys.y === undefined) continue;
+        ctx.beginPath();
+        ctx.arc(toCanvasX(sys.x), toCanvasY(sys.y), sys.ownerFactionId ? 2.6 : 1.6, 0, Math.PI * 2);
+        ctx.fillStyle = sys.ownerFactionId
+          ? (factionColours.get(sys.ownerFactionId) ?? 'rgba(255,255,255,0.6)')
+          : 'rgba(255,255,255,0.35)';
+        ctx.fill();
+      }
+    }
     for (const obj of this.demo.objects()) {
       const sx = toCanvasX(obj.x);
       const sy = toCanvasY(obj.y);
@@ -238,9 +256,12 @@ export class GalaxyMinimapComponent implements OnDestroy {
 
   /** Convert a canvas click position to galaxy world coordinates. */
   private canvasToWorld(cx: number, cy: number): { worldX: number; worldY: number } {
-    const rMax = CATALOG_CONSTANTS.R_MAX;
-    const worldX = ((cx - MAP_SIZE / 2) / (MAP_SIZE / 2)) * rMax;
-    const worldY = ((cy - MAP_SIZE / 2) / (MAP_SIZE / 2)) * rMax;
+    const rMax = this.camera.rMax();
+    const rect = this.canvasRef.nativeElement.getBoundingClientRect();
+    const w = rect.width || MAP_SIZE;
+    const h = rect.height || MAP_SIZE;
+    const worldX = ((cx - w / 2) / (w / 2)) * rMax;
+    const worldY = ((cy - h / 2) / (h / 2)) * rMax;
     return { worldX, worldY };
   }
 }

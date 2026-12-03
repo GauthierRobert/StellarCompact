@@ -5,6 +5,7 @@ import {
   HttpTestingController,
   provideHttpClientTesting,
 } from '@angular/common/http/testing';
+import { starIdHash } from './render-model';
 import {
   TileService,
   TILE_MAX_LEVEL,
@@ -120,16 +121,18 @@ describe('tileUrl', () => {
 describe('render-input mapping', () => {
   it('maps a StarDto to a RenderStar with palette + normalised attrs', () => {
     const dto: StarDto = {
-      localId: 7,
+      // A real 64-bit catalog id: beyond 2^53, so it only survives as a string.
+      localId: '18446744073709551557',
       x: 12,
       y: -3,
       spectral: 'G',
       brightness: 1,
       size: 1,
-      activeSystemId: null,
     };
     const r = toRenderStar(dto);
-    expect(r.id).toBe(7);
+    expect(r.starId).toBe('18446744073709551557');
+    expect(r.id).toBe(starIdHash('18446744073709551557'));
+    expect(Number.isSafeInteger(r.id)).toBe(true);
     expect(r.x).toBe(12);
     expect(r.y).toBe(-3);
     expect(r.k).toBe(4); // G -> index 4
@@ -142,7 +145,7 @@ describe('render-input mapping', () => {
 
   it('flags bright early-class large stars as giants', () => {
     const o: StarDto = {
-      localId: 1,
+      localId: '1',
       x: 0,
       y: 0,
       spectral: 'O',
@@ -154,6 +157,15 @@ describe('render-input mapping', () => {
     expect(r.k).toBe(0); // O -> index 0
     expect(r.g).toBe(1);
     expect(r.activeSystemId).toBe(99);
+  });
+
+  it('keeps ids that differ only beyond 2^53 distinct', () => {
+    const base = { x: 0, y: 0, spectral: 'M', brightness: 0.1, size: 0.4 };
+    const a = toRenderStar({ ...base, localId: '9007199254740992' });
+    const b = toRenderStar({ ...base, localId: '9007199254740993' });
+    // As JSON numbers these two collapse to the same double.
+    expect(a.starId).not.toBe(b.starId);
+    expect(a.id).not.toBe(b.id);
   });
 
   it('maps aggregate impostors to RenderAggregate points', () => {
@@ -168,7 +180,7 @@ describe('render-input mapping', () => {
         { x: 3, y: 4, weight: 0.9 },
       ],
       colorStats: { avgDensity: 0.2, peakDensity: 0.9, sampleCount: 64 },
-      schemaVersion: 1,
+      schemaVersion: 2,
     };
     const aggs = toRenderAggregates(t);
     expect(aggs).toEqual([
@@ -205,7 +217,7 @@ describe('TileService (HTTP)', () => {
       y: 4,
       bbox: { minX: 0, minY: 0, maxX: 250, maxY: 250 },
       stars: [],
-      schemaVersion: 1,
+      schemaVersion: 2,
     };
     const p = svc.fetchTile('s1', { level: 3, x: 4, y: 4 });
     const req = http.expectOne('/api/galaxy/s1/tile/3/4/4');
@@ -226,7 +238,7 @@ describe('TileService (HTTP)', () => {
       y: 2,
       bbox: { minX: 0, minY: 0, maxX: 1, maxY: 1 },
       stars: [],
-      schemaVersion: 1,
+      schemaVersion: 2,
     } satisfies StarListTileDto);
     await Promise.all([p1, p2]);
     // a second expectOne would fail in verify() if a duplicate request fired
@@ -250,7 +262,7 @@ describe('TileService (HTTP)', () => {
         y: 0,
         bbox: { minX: 0, minY: 0, maxX: 1, maxY: 1 },
         stars: [],
-        schemaVersion: 1,
+        schemaVersion: 2,
       } satisfies StarListTileDto);
     }
     const out = await promise;
@@ -266,7 +278,7 @@ describe('TileService (HTTP)', () => {
       y: 4,
       bbox: { minX: 0, minY: 0, maxX: 250, maxY: 250 },
       stars: [],
-      schemaVersion: 1,
+      schemaVersion: 2,
     };
     const p1 = svc.fetchTile('s1', addr);
     http.expectOne('/api/galaxy/s1/tile/3/4/4').flush(tile);
@@ -296,7 +308,7 @@ describe('TileService (HTTP)', () => {
         y: 0,
         bbox: { minX: 0, minY: 0, maxX: 1, maxY: 1 },
         stars: [],
-        schemaVersion: 1,
+        schemaVersion: 2,
       } satisfies StarListTileDto);
     }
     await Promise.all(promises);

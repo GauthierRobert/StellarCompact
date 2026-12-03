@@ -1,7 +1,7 @@
 import { Injectable, computed, inject, signal } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { firstValueFrom } from 'rxjs';
-import { EventsStore, type PublicEvent, type PublicEventType } from '../stores/events.store';
+import { EventsStore, normalizePublicEvent, type PublicEvent } from '../stores/events.store';
 import type { LeaderboardResponse } from './match-rest-client.service';
 
 /**
@@ -26,7 +26,7 @@ import type { LeaderboardResponse } from './match-rest-client.service';
 
 export interface ReplayManifest {
   readonly gameId: string;
-  readonly gameSeed: string;
+  readonly gameSeed: number | string;
   readonly profile: string;
   readonly firstTick: number;
   readonly lastTick: number;
@@ -38,7 +38,7 @@ export interface ReplayFrameEvent {
   readonly seq: number;
   readonly type: string;
   readonly parties: readonly string[];
-  readonly systemId?: string | null;
+  readonly systemId?: string | number | null;
 }
 
 export interface ReplayLeaderboardEntry {
@@ -102,8 +102,23 @@ export class ReplayClientService {
   /** Whether the current tick is at the end of the timeline. */
   readonly atEnd = computed<boolean>(() => this.currentTick() >= this.lastTick());
 
+  /**
+   * Set when the manifest or a frame could not be loaded (unknown match, no
+   * resolved ticks, network error); null while healthy. Shown by the spectator
+   * view instead of an empty, silent screen.
+   */
+  readonly error = signal<string | null>(null);
+
+  /** Playback speed multiplier (1 = one tick per {@link PLAYBACK_INTERVAL_MS}). */
+  readonly speed = signal<number>(1);
+
+
   private gameId = '';
   private playTimer: ReturnType<typeof setInterval> | null = null;
+  /** Monotonic seek id: only the most recent seek may apply its frame. */
+  private seekSeq = 0;
+  /** A step request is on the wire (auto-play must not stack requests). */
+  private stepInFlight = false;
 
   /**
    * Load the replay manifest for a match and seek to its first tick. Returns true if the
@@ -111,18 +126,28 @@ export class ReplayClientService {
    */
   async load(gameId: string): Promise<boolean> {
     this.gameId = gameId;
+    this.error.set(null);
     try {
       const manifest = await firstValueFrom(
         this.http.get<ReplayManifest>(`/api/games/${encodeURIComponent(gameId)}/replay`),
       );
+      if (this.gameId !== gameId) return false; // superseded by another load/reset
       this.manifest.set(manifest);
-      if (manifest.tickCount > 0) {
+      if (manifest && manifest.tickCount > 0) {
         await this.seek(manifest.firstTick);
         return true;
       }
+      this.error.set('This match has no recorded ticks to replay yet.');
       return false;
-    } catch {
+    } catch (err) {
+      if (this.gameId !== gameId) return false;
       this.manifest.set(null);
+      const status = (err as { status?: number } | null)?.status;
+      this.error.set(
+        status === 404
+          ? 'No replay is available for this match.'
+          : 'Could not load the replay. Check your connection and reload.',
+      );
       return false;
     }
   }
@@ -137,6 +162,9 @@ export class ReplayClientService {
     const m = this.manifest();
     if (!m || m.tickCount === 0) return;
     const clamped = Math.max(m.firstTick, Math.min(m.lastTick, Math.round(tick)));
+    // Dragging the scrub bar fires many seeks; responses can arrive out of
+    // order. Only the latest request may paint, or the view would jump back.
+    const seq = ++this.seekSeq;
     let frame: ReplayFrame;
     try {
       frame = await firstValueFrom(
@@ -145,8 +173,18 @@ export class ReplayClientService {
         ),
       );
     } catch {
-      return; // best-effort; keep the previous frame on a transient error
+      if (seq === this.seekSeq) {
+        // Keep the previous frame on screen, but say so and stop auto-play
+        // (otherwise the timer would hammer a failing endpoint).
+        this.error.set(`Could not load tick ${clamped}.`);
+        this.pause();
+      }
+      return;
     }
+    if (seq !== this.seekSeq || !frame || typeof frame.tick !== 'number') {
+      return;
+    }
+    this.error.set(null);
     this.applyFrame(frame);
   }
 
@@ -170,8 +208,14 @@ export class ReplayClientService {
         this.pause();
         return;
       }
-      void this.stepForward();
-    }, PLAYBACK_INTERVAL_MS);
+      if (this.stepInFlight) {
+        return; // a slow frame is still loading: skip this beat, do not stack
+      }
+      this.stepInFlight = true;
+      void this.stepForward().finally(() => {
+        this.stepInFlight = false;
+      });
+    }, PLAYBACK_INTERVAL_MS / this.speed());
   }
 
   /** Pause auto-play. */
@@ -180,6 +224,17 @@ export class ReplayClientService {
     if (this.playTimer !== null) {
       clearInterval(this.playTimer);
       this.playTimer = null;
+    }
+  }
+
+  /** Change the playback speed; an in-progress playback continues at the new rate. */
+  setSpeed(multiplier: number): void {
+    const next = Math.min(8, Math.max(0.25, multiplier));
+    if (next === this.speed()) return;
+    this.speed.set(next);
+    if (this.playing()) {
+      this.pause();
+      this.play();
     }
   }
 
@@ -192,6 +247,8 @@ export class ReplayClientService {
   /** Tear down: stop playback and clear state. */
   reset(): void {
     this.pause();
+    this.seekSeq++; // discard any frame still in flight
+    this.error.set(null);
     this.manifest.set(null);
     this.currentTick.set(0);
     this.status.set('-');
@@ -215,19 +272,18 @@ export class ReplayClientService {
     // a frame carries that tick's events. We reset then append so scrubbing back never leaves
     // future events on screen.
     this.eventsStore.reset();
-    const events: PublicEvent[] = frame.events.map((e) => ({
-      type: e.type as PublicEventType,
-      parties: e.parties,
-      systemId: e.systemId ?? undefined,
-      tick: e.tick,
-    }));
+    const events: PublicEvent[] = [];
+    for (const raw of Array.isArray(frame.events) ? frame.events : []) {
+      const e = normalizePublicEvent(raw);
+      if (e) events.push(e);
+    }
     if (events.length > 0) this.eventsStore.appendEvents(events);
-    this.eventsStore.applyTick({ tick: frame.tick, phase: 'RESOLUTION', startedAt: '0' });
+    this.eventsStore.applyTick({ tick: frame.tick, status: frame.status, startedAt: 0 });
 
     this.leaderboard.set({
       gameId: frame.gameId,
       tick: frame.tick,
-      entries: frame.leaderboard.map((e) => ({
+      entries: (Array.isArray(frame.leaderboard) ? frame.leaderboard : []).map((e) => ({
         rank: e.rank,
         factionId: e.factionId,
         score: e.score,

@@ -2,6 +2,33 @@
 
 Every number in the game-design docs lives here, never hardcoded. Loaded per match as a named "balance profile" so matches are tunable and reproducible.
 
+## Strict loading
+
+A profile is validated when it is loaded, and a profile that fails does not load. Besides the range
+checks on individual numbers, **every table keyed by an enum or by another table's ids must use
+exactly the known keys** — an unknown key is an error, never a silently ignored entry (a typo in a
+key used to leave the real entry at its default, e.g. a biome that yields nothing):
+
+| Table | Keys must be |
+|---|---|
+| `resources.biomeYields` | **every** biome, by its config key, and nothing else: `oceanic`, `terran`, `arid`, `desert`, `volcanic`, `frozen`, `toxic`, `gasGiant`. A missing biome is an error too |
+| `resources.upkeep` | building config keys or ship specs |
+| `population.capByBuilding`, `construction.costs` | building config keys |
+| `construction.buildTimes` | building config keys, plus `terraformerStep` |
+| `construction.terraformChain` | biome config keys, on both sides |
+| `combat.shipAttack`, `combat.shipDefense` | ship specs (the keys of `combat.tierMultipliers`) |
+| `combat.stanceAttackMod`, `combat.stanceDefenseMod` | fleet stance names |
+| `tech.times`, `tech.multipliers`, `tech.prereqs`, `tech.unlocks` | tech ids (the keys of `tech.costs`); a prerequisite must itself be a tech id, and an unlocked capability must be a building config key or a ship spec |
+| `tech.costs` | values finite and `>= 0` |
+| `diplomacy.treatyEnforcement` | treaty type config keys |
+| `espionage.successBase`, `espionage.detectionBase`, `espionage.cost` | espionage operation keys; `espionage.counterIntelTech` must be a tech id |
+| `kardashev.wattsPerBuilding` | building config keys |
+| `kardashev.techWattMultipliers` | tech ids |
+| `homePlacement.homeBiome` | a biome config key (or blank) |
+
+The gas-giant biome's key is **`gasGiant`** (the `Biome` enum's config key). Profiles written for the
+Java engine spelled it `gas`; that spelling is now rejected as an unknown biome — rename the key.
+
 ## Shape (conceptual)
 
 ```
@@ -117,6 +144,18 @@ balanceProfile:
 **Home placement (E2-04, + E10-05 starting-economy floor).** A pure function of `(gameSeed, lane graph, homePlacement config)` chooses one home system per faction such that (a) every pair of homes is at least `minSeparationHops` lane hops apart, and (b) the chosen homes' neighbourhood-quality scores — colonisable build capacity + habitable cradles + resource accessibility within `neighbourhoodHops` hops — all fall inside a band of width `qualityToleranceFraction × maxChosenQuality`, so no faction is gifted a runaway start. **E10-05 layers a starting-economy floor on the candidate set** (3-agent-sim F4: the sim dealt a 1-planet home against a 7-planet home — a 7× gap from the seed alone): before quality scoring, a cradle candidate is admitted only if its OWN system carries `>= minHomePlanetCount` planets AND its aggregate base biome yield (summed over its planets, across all four resources) is `>= minHomeBiomeYield`. A starved home is therefore filtered out of the pool, so it can be neither the high-quality anchor nor a band member — the floor bounds the *absolute* economic floor while `qualityToleranceFraction` continues to bound the *relative* spread. If the galaxy cannot satisfy the request (too few cradle candidates **clearing the floor**, or no separated+balanced set exists) placement fails deterministically rather than cramming factions together or dealing a starved start. The authoritative numbers live here; the framework-free `galaxy` module receives them via a mirror `HomePlacementConfig` (it cannot depend on the engine).
 
 ### Economic-victory reachability (E10-05 / 3-agent-sim F6)
+
+> **Superseded for `small-default` by the measured pass (game-design 08 §10).** Economic is now that
+> profile's *alternate* condition (`victory.alternate`), with `influenceTarget = 1500`,
+> `orTopForTicks = 100`, `orTopMinShare = 0.3`, and Influence weighted towards territory
+> (`perCapitalSystem = 2`, `perTradeVolume = 0.25`): a 10-system faction accrues about 25 / tick
+> (ceiling `25 / 0.02 = 1250`), so the target itself needs territory *and* a prestige economy, and
+> most Influence wins come from the lead (450 held as strict leader for 100 ticks). The floor is
+> sized to the map the server deals (`bootstrap.neutralsPerFaction`, below): an even split leaves a
+> faction four systems, whose Influence levels off near 700 (8 / tick from territory, the rest from
+> Monuments, treaties and trade), so the earlier floor of 750 (`orTopMinShare = 0.5`) sat just above
+> what a faction could reach and such matches ran to the hard limit. The numbers below are the
+> record of the earlier passes.
 The 3-agent sim observed all factions converging to Influence ≈ 49 against an `economic.influenceTarget` of 1000 — a ~20× gap, because a do-nothing 1-capital faction's Influence asymptotes at `perCapitalSystem / decayRate` (small-default: `1.0 / 0.02 = 50`). That is **by design**: ECONOMIC is the *prestige/specialist* win, not the idle baseline. The fix is to make the target the explicit **ceiling of a documented expansion+monument+trade build**, verified against the `A/d` identity (a steady per-tick accrual `A` against decay `d` converges to `A/d`).
 
 - **small-default** retuned to `influenceTarget = 700` (was 1000), `orTopForTicks` unchanged (40). Documented path that reaches it: a committed prestige faction holding ~5 owned systems (`5 × 1.0 = 5`), 2 active Monuments (`2 × 3.0 = 6`), ~6 units of owned active-route trade volume (`6 × 0.5 = 3`) and ~2 active treaties (`2 × 0.5 = 1`) accrues `A ≈ 15/tick`, ceiling `15 / 0.02 = 750 ≥ 700`. So a single-capital faction cannot reach it (its ceiling is 50), but an expansion-plus-monuments-plus-trade specialist clears it with headroom. Note `active = DOMINATION` on small-default, so 700 is the informational/alternative line, not the primary win — but it is now internally coherent (a number a competent agent can actually walk).
@@ -195,6 +234,75 @@ on `GameState`, so it adds no state-hash surface and the replay contract is unch
   `kardashev.ascensionRequiredTier`. The parameters live in the `kardashev` block (so the `Victory` record is
   unchanged); only the `VictoryKind.ASCENSION` constant + the evaluator case are added. K also folds into the
   weighted ranking score via `kardashev.scoreWeight`.
+
+## Completed mechanics (game-design 11 §6)
+
+Every group below is optional in a profile file: an absent group or key takes the default noted, so
+profiles written before it still load. Both shipped profiles set every key.
+
+```
+shipyard:                                   # BuildFleet
+  costs:      { scout, freighter, corvette, cruiser, capital: ResourceBundle }
+  buildTimes: { <spec>: ticks > 0 }
+  fallbackCost / fallbackBuildTicks         # a spec with no entry
+  maxQueuePerSystem: >= 1                   # hulls one system's yard works on
+  maxFleetsPerFaction: >= 1                 # at the cap a hull waits in dock for a parked fleet
+trade:                                      # ProposeTrade / PlaceOrder
+  offerDefaultTicks, offerMaxTicks, maxOpenOffersPerFaction
+  reputationGainPerTrade, reputationGainCap, reputationPenaltyFailedDelivery
+  orderDefaultTicks, maxOpenOrdersPerFaction
+  reputationFullValue: >= 0                 # smaller leg (physical units) that earns the full gain; less earns in proportion; default 0 = always full
+routes:                                     # EstablishRoute
+  yieldPerVolume, maxVolume
+  baseRoutesPerFaction, routesPerMarketHub  # route slots
+  setupCostPerVolume, upkeepPerVolume: ResourceBundle
+  partnerShare: [0,1]                       # what the partner at a foreign end also receives
+  raidCooldownTicks: >= 0                   # a raided route cannot be raided again for this long; default 0
+bootstrap:                                  # match layout before tick 0 (read by the match bootstrap only, never by resolution)
+  neutralsPerFaction: { small, medium, large }   # neutral systems dealt per faction at each match size (`size` of POST /api/games); each 0..=12, non-decreasing; default 1 / 2 / 3
+  starterFleets: [ { <ship spec>: count >= 1 } ] # the fleets every faction starts with at its home, in order (ids fleet-N, fleet-N-2, ...); at least one; default [ { scout: 1 } ]
+  regionStarsPerFaction: >= 1               # stars the generated region must hold per faction before neutrals: the home and room for the fairness guard; default 2
+  regionSpareStars: >= 0                    # further stars it must hold whatever the seat count; default 4
+  unreachableBridgeTicks: >= 1              # travel time of a bridge between two parts of the region the lane graph does not connect at all; default 32
+war:                                        # white peace
+  whitePeaceQuietTicks: >= 0                # a war with no battle or raid between its parties this long ends; default 0 = never
+  whitePeaceCeasefireTicks: >= 0            # the Ceasefire a white peace leaves behind; default 0 = none
+colonisation:
+  cost: ResourceBundle                      # the first colony
+  costGrowthPerSystem: >= 0                 # cost x (1 + g x (owned systems - 1)); default 0
+  starterPopulation, minGrowthPerTick       # a colony starts populated and always grows to its cap
+  systemBaseYield: ResourceBundle           # subsistence yield of every owned system; default zero
+  storagePerSystem: >= 0                    # E/M/F production stops at this x owned systems; 0 = unlimited
+combat.captureMinAttackPower                # an assault below it wins the battle but not the system
+combat.militiaDefensePerPop                 # population x this x terrainDefenseMod joins the defence; default 0
+construction.terraformStepCost: ResourceBundle   # one Terraform order = one paid step
+diplomacy.reputation.breakPenaltyMaxTicks   # caps "ticks remaining" in the break penalty
+espionage.sabotageRepairTicks               # a sabotaged building returns after this; 0 = never
+victory.domination.holdTicks, victory.diplomatic.holdTicks, victory.wonder.holdTicks,
+kardashev.ascensionHoldTicks                # the condition must be kept this long
+victory.economic.orTopForTicks, victory.economic.orTopMinShare   # the Influence-lead variant
+victory.alternate: <VictoryKind>            # a second condition that also wins (must differ from victory.active); default none
+```
+
+**Match bootstrap (`bootstrap`).** The opening state and lane network of a match are a pure
+function of `(seed, galaxy shape, factionCount, profile, size)`
+(`stellar_orchestrator::bootstrap`, used unchanged by the server's match service and by the
+balance simulation). Every gameplay number of that layout is in the profile: the homes come from
+`homePlacement`, the stockpile from `progression.starterStockpile`, and the neutral space, the
+starting fleets and the region bounds from `bootstrap`. The match size a request may name
+(`SMALL` | `MEDIUM` | `LARGE`; default by `progression.sizeClass`) only selects a key of
+`neutralsPerFaction`. Neutral systems are dealt round-robin — each faction in turn takes the
+lowest-id planeted star adjacent to its territory — so a map has `factionCount x (1 +
+neutralsPerFaction[size])` active systems. Shipped: `small-default` deals 3 / 5 / 7 (a default
+duel has 8 active systems, a default 8-seat match 32), `large-persistent` 1 / 2 / 3; both start
+every faction with one scout. Not in the profile, because they are not gameplay numbers: the
+bounds of the region search (cell rings 2..=12 around the anchor) and the anchor draw of a bigger
+galaxy shape (24 candidates within 0.6 of the radius) — generation constants like the galaxy's
+own, documented in `docs/architecture/02-galaxy-scale.md`.
+
+The loader range-checks each (`backend/crates/engine/src/config/`); a broken range is a load error.
+The numbers the shipped profiles use, and what they were tuned against, are in game-design 08,
+"Measured balance".
 
 ## Rules
 - Two named profiles to ship: `small-default` and `large-persistent`.

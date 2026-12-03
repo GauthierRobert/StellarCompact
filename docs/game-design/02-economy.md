@@ -67,3 +67,16 @@ Slots are limited per planet, so every colony is a small optimisation puzzle: sp
 Because Influence accrues from capitals, trade volume, monuments and honoured diplomacy, a Sovereign can pursue an **economic/prestige path**: out-trade and out-build rivals, lead the commercial web, and win on accumulated Influence without ever winning a major battle — provided it can keep its routes alive. That "provided" is where the military and diplomatic systems bite.
 
 > All numbers above (yields, costs, upkeep, throughput) are **balance config**, externalised, never hardcoded.
+
+## 8. As implemented (rule summary)
+
+- **Subsistence and storage.** Every owned system yields `colonisation.systemBaseYield` whatever is
+  built on it, so a faction can always afford its first building. Energy, Minerals and Food
+  production stops at `colonisation.storagePerSystem x owned systems`; a surplus must be spent or
+  traded. Trade, tribute and plunder are not capped.
+- **Colonies cost and grow.** A colony costs `colonisation.cost`, dearer by `costGrowthPerSystem` for
+  every system already owned, starts with `starterPopulation` and grows by at least
+  `minGrowthPerTick` while fed.
+- **Trade** is either a directed offer settled atomically on acceptance or an anonymous limit order
+  on a Market Hub's book; **routes** pay a per-tick yield for a setup cost and upkeep. Exact rules:
+  11 §6; keys: `docs/specs/balance-config.md`.

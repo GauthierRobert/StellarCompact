@@ -15,15 +15,13 @@
 
 import { TestBed } from '@angular/core/testing';
 import { provideZonelessChangeDetection } from '@angular/core';
-import {
-  HttpClientTestingModule,
-  HttpTestingController,
-} from '@angular/common/http/testing';
+import { HttpClientTestingModule, HttpTestingController } from '@angular/common/http/testing';
 
 import {
   StompClientService,
   STOMP_CLIENT_FACTORY,
   mapResyncDtoToOverlayDelta,
+  toWebSocketUrl,
   WorldView,
 } from './stomp-client.service';
 import { EventsStore } from '../stores/events.store';
@@ -51,9 +49,12 @@ class MockStompClient {
   subscriptions: { destination: string; handler: (msg: { body: string }) => void }[] = [];
 
   private readonly callbacks: StompCallbacks;
+  /** The raw client configuration (URL, CONNECT headers) the service built. */
+  readonly config: { brokerURL?: string; connectHeaders?: Record<string, string> };
 
   constructor(config: StompCallbacks) {
     this.callbacks = config;
+    this.config = config as { brokerURL?: string; connectHeaders?: Record<string, string> };
   }
 
   activate(): void {
@@ -67,9 +68,16 @@ class MockStompClient {
     this.connected = false;
   }
 
-  subscribe(destination: string, handler: (msg: { body: string }) => void): { unsubscribe: () => void } {
+  subscribe(
+    destination: string,
+    handler: (msg: { body: string }) => void,
+  ): { unsubscribe: () => void } {
     this.subscriptions.push({ destination, handler });
-    return { unsubscribe: () => { /* unsubscribe is a no-op in the mock */ } };
+    return {
+      unsubscribe: () => {
+        /* unsubscribe is a no-op in the mock */
+      },
+    };
   }
 
   publish(options: { destination: string; body: string }): void {
@@ -93,6 +101,18 @@ class MockStompClient {
 }
 
 let lastMockClient: MockStompClient | null = null;
+
+/** Absorb the public-event backfill requests issued on every (re)connect. */
+function flushEvents(http: HttpTestingController): void {
+  for (const req of http.match((r) => r.url.includes('/events'))) {
+    req.flush({ events: [], nextFromTick: -1 });
+  }
+}
+
+/** Let promise continuations (REST sync completion handlers) run. */
+async function settle(): Promise<void> {
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+}
 
 // ---------------------------------------------------------------------------
 // Test setup
@@ -151,7 +171,7 @@ describe('StompClientService', () => {
 
   it('transitions to connected after broker activates', () => {
     const { service } = buildService();
-    service.connect({ gameId: 'game-1', principal: 'alice' });
+    service.connect({ gameId: 'game-1' });
     expect(service.connectionState()).toBe('connected');
   });
 
@@ -166,7 +186,7 @@ describe('StompClientService', () => {
 
   it('subscribes to all three public topics on connect', () => {
     const { service, http } = buildService();
-    service.connect({ gameId: 'game-42', principal: 'alice' });
+    service.connect({ gameId: 'game-42' });
 
     const mock = lastMockClient!;
     const destinations = mock.subscriptions.map((s) => s.destination);
@@ -176,9 +196,17 @@ describe('StompClientService', () => {
     expect(destinations).toContain('/topic/games/game-42/overlay');
 
     // Absorb the REST resync request triggered by onConnected.
-    http.expectOne((req) => req.url.includes('/overlay')).flush({
-      gameId: 'game-42', asOfTick: 0, sinceTick: 0, bbox: '', systems: [], blockades: [],
-    });
+    http
+      .expectOne((req) => req.url.includes('/overlay'))
+      .flush({
+        gameId: 'game-42',
+        asOfTick: 0,
+        sinceTick: 0,
+        bbox: '',
+        systems: [],
+        blockades: [],
+      });
+    flushEvents(http);
     http.verify();
   });
 
@@ -190,9 +218,17 @@ describe('StompClientService', () => {
     const destinations = mock.subscriptions.map((s) => s.destination);
     expect(destinations).toContain('/user/queue/faction/faction-7/view');
 
-    http.expectOne((req) => req.url.includes('/overlay')).flush({
-      gameId: 'g1', asOfTick: 0, sinceTick: 0, bbox: '', systems: [], blockades: [],
-    });
+    http
+      .expectOne((req) => req.url.includes('/overlay'))
+      .flush({
+        gameId: 'g1',
+        asOfTick: 0,
+        sinceTick: 0,
+        bbox: '',
+        systems: [],
+        blockades: [],
+      });
+    flushEvents(http);
     http.verify();
   });
 
@@ -206,9 +242,17 @@ describe('StompClientService', () => {
     );
     expect(ownerSubs.length).toBe(0);
 
-    http.expectOne((req) => req.url.includes('/overlay')).flush({
-      gameId: 'g2', asOfTick: 0, sinceTick: 0, bbox: '', systems: [], blockades: [],
-    });
+    http
+      .expectOne((req) => req.url.includes('/overlay'))
+      .flush({
+        gameId: 'g2',
+        asOfTick: 0,
+        sinceTick: 0,
+        bbox: '',
+        systems: [],
+        blockades: [],
+      });
+    flushEvents(http);
     http.verify();
   });
 
@@ -220,14 +264,22 @@ describe('StompClientService', () => {
 
     lastMockClient!.deliver(
       '/topic/games/gx/ticks',
-      JSON.stringify({ tick: 5, phase: 'RESOLUTION', startedAt: '2026-01-01T00:00:00Z' }),
+      JSON.stringify({ tick: 5, status: 'RUNNING', startedAt: 1767225600000 }),
     );
 
     expect(eventsStore.latestTick()!.tick).toBe(5);
 
-    http.expectOne((req) => req.url.includes('/overlay')).flush({
-      gameId: 'gx', asOfTick: 0, sinceTick: 0, bbox: '', systems: [], blockades: [],
-    });
+    http
+      .expectOne((req) => req.url.includes('/overlay'))
+      .flush({
+        gameId: 'gx',
+        asOfTick: 0,
+        sinceTick: 0,
+        bbox: '',
+        systems: [],
+        blockades: [],
+      });
+    flushEvents(http);
     http.verify();
   });
 
@@ -243,9 +295,17 @@ describe('StompClientService', () => {
     expect(eventsStore.events().length).toBe(1);
     expect(eventsStore.events()[0].type).toBe('WarDeclared');
 
-    http.expectOne((req) => req.url.includes('/overlay')).flush({
-      gameId: 'gy', asOfTick: 0, sinceTick: 0, bbox: '', systems: [], blockades: [],
-    });
+    http
+      .expectOne((req) => req.url.includes('/overlay'))
+      .flush({
+        gameId: 'gy',
+        asOfTick: 0,
+        sinceTick: 0,
+        bbox: '',
+        systems: [],
+        blockades: [],
+      });
+    flushEvents(http);
     http.verify();
   });
 
@@ -257,7 +317,14 @@ describe('StompClientService', () => {
       '/topic/games/gz/overlay',
       JSON.stringify({
         changedSystems: [
-          { systemId: 'S1', ownerFactionId: 'F1', activityLevel: 1, blockaded: false, battle: false, asOfTick: 2 },
+          {
+            systemId: 'S1',
+            ownerFactionId: 'F1',
+            activityLevel: 1,
+            blockaded: false,
+            battle: false,
+            asOfTick: 2,
+          },
         ],
         changedRoutes: [],
         asOfTick: 2,
@@ -268,9 +335,17 @@ describe('StompClientService', () => {
     expect(overlayStore.allSystems()[0].systemId).toBe('S1');
     expect(overlayStore.asOfTick()).toBe(2);
 
-    http.expectOne((req) => req.url.includes('/overlay')).flush({
-      gameId: 'gz', asOfTick: 0, sinceTick: 0, bbox: '', systems: [], blockades: [],
-    });
+    http
+      .expectOne((req) => req.url.includes('/overlay'))
+      .flush({
+        gameId: 'gz',
+        asOfTick: 0,
+        sinceTick: 0,
+        bbox: '',
+        systems: [],
+        blockades: [],
+      });
+    flushEvents(http);
     http.verify();
   });
 
@@ -284,17 +359,22 @@ describe('StompClientService', () => {
       visibleSystems: [],
       diplomacy: [],
     };
-    lastMockClient!.deliver(
-      '/user/queue/faction/f99/view',
-      JSON.stringify(view),
-    );
+    lastMockClient!.deliver('/user/queue/faction/f99/view', JSON.stringify(view));
 
-    expect(service.ownerWorldView()!.factionId).toBe('f99');
+    expect(service.ownerWorldView()!['factionId']).toBe('f99');
     expect(service.ownerWorldView()!.tick).toBe(10);
 
-    http.expectOne((req) => req.url.includes('/overlay')).flush({
-      gameId: 'g3', asOfTick: 0, sinceTick: 0, bbox: '', systems: [], blockades: [],
-    });
+    http
+      .expectOne((req) => req.url.includes('/overlay'))
+      .flush({
+        gameId: 'g3',
+        asOfTick: 0,
+        sinceTick: 0,
+        bbox: '',
+        systems: [],
+        blockades: [],
+      });
+    flushEvents(http);
     http.verify();
   });
 
@@ -308,26 +388,44 @@ describe('StompClientService', () => {
 
     expect(eventsStore.events().length).toBe(0);
 
-    http.expectOne((req) => req.url.includes('/overlay')).flush({
-      gameId: 'gm', asOfTick: 0, sinceTick: 0, bbox: '', systems: [], blockades: [],
-    });
+    http
+      .expectOne((req) => req.url.includes('/overlay'))
+      .flush({
+        gameId: 'gm',
+        asOfTick: 0,
+        sinceTick: 0,
+        bbox: '',
+        systems: [],
+        blockades: [],
+      });
+    flushEvents(http);
     http.verify();
   });
 
   // ---- reconnect + resync ----
 
-  it('on reconnect: resubscribes to all public topics', () => {
+  it('on reconnect: resubscribes to all public topics', async () => {
     const { service, http } = buildService();
     service.connect({ gameId: 'gr' });
 
     // Flush initial resync.
-    http.expectOne((req) => req.url.includes('/overlay')).flush({
-      gameId: 'gr', asOfTick: 0, sinceTick: 0, bbox: '', systems: [], blockades: [],
-    });
+    http
+      .expectOne((req) => req.url.includes('/overlay'))
+      .flush({
+        gameId: 'gr',
+        asOfTick: 0,
+        sinceTick: 0,
+        bbox: '',
+        systems: [],
+        blockades: [],
+      });
+
+    await settle();
 
     const beforeCount = lastMockClient!.subscriptions.length;
     // Simulate disconnect + reconnect.
     lastMockClient!.simulateReconnect();
+    await settle();
 
     // After reconnect: fresh subscriptions (old ones cleared, new ones added).
     expect(lastMockClient!.subscriptions.length).toBe(beforeCount);
@@ -337,9 +435,17 @@ describe('StompClientService', () => {
     expect(destinations).toContain('/topic/games/gr/overlay');
 
     // REST resync request issued after reconnect.
-    http.expectOne((req) => req.url.includes('/overlay')).flush({
-      gameId: 'gr', asOfTick: 0, sinceTick: 0, bbox: '', systems: [], blockades: [],
-    });
+    http
+      .expectOne((req) => req.url.includes('/overlay'))
+      .flush({
+        gameId: 'gr',
+        asOfTick: 0,
+        sinceTick: 0,
+        bbox: '',
+        systems: [],
+        blockades: [],
+      });
+    flushEvents(http);
     http.verify();
   });
 
@@ -351,19 +457,36 @@ describe('StompClientService', () => {
     overlayStore.applyOverlayDelta({ changedSystems: [], changedRoutes: [], asOfTick: 7 });
 
     // Flush initial resync.
-    http.expectOne((req) => req.url.includes('/overlay')).flush({
-      gameId: 'grsync', asOfTick: 0, sinceTick: 0, bbox: '', systems: [], blockades: [],
-    });
+    http
+      .expectOne((req) => req.url.includes('/overlay'))
+      .flush({
+        gameId: 'grsync',
+        asOfTick: 0,
+        sinceTick: 0,
+        bbox: '',
+        systems: [],
+        blockades: [],
+      });
     await Promise.resolve();
 
+    await settle();
     // Simulate reconnect.
     lastMockClient!.simulateReconnect();
+    await settle();
 
     const req = http.expectOne((r) => r.url.includes('/overlay'));
     expect(req.request.urlWithParams).toContain('sinceTick=7');
-    req.flush({ gameId: 'grsync', asOfTick: 7, sinceTick: 7, bbox: '', systems: [], blockades: [] });
+    req.flush({
+      gameId: 'grsync',
+      asOfTick: 7,
+      sinceTick: 7,
+      bbox: '',
+      systems: [],
+      blockades: [],
+    });
     await Promise.resolve();
 
+    flushEvents(http);
     http.verify();
   });
 
@@ -372,23 +495,25 @@ describe('StompClientService', () => {
     service.connect({ gameId: 'gmap' });
 
     // Flush the HTTP response for the resync request.
-    http.expectOne((req) => req.url.includes('/overlay')).flush({
-      gameId: 'gmap',
-      asOfTick: 3,
-      sinceTick: 0,
-      bbox: '',
-      systems: [
-        {
-          systemId: 'SYS-A',
-          owner: 'faction-1',
-          tint: null,
-          contested: true,
-          fleets: [{ factionId: 'faction-1', count: 5 }],
-          routes: [],
-        },
-      ],
-      blockades: [{ systemId: 'SYS-A' }],
-    });
+    http
+      .expectOne((req) => req.url.includes('/overlay'))
+      .flush({
+        gameId: 'gmap',
+        asOfTick: 3,
+        sinceTick: 0,
+        bbox: '',
+        systems: [
+          {
+            systemId: 'SYS-A',
+            owner: 'faction-1',
+            tint: null,
+            contested: true,
+            fleets: [{ factionId: 'faction-1', count: 5 }],
+            routes: [],
+          },
+        ],
+        blockades: [{ systemId: 'SYS-A' }],
+      });
 
     // Allow the async resyncOverlay() Promise chain to settle.
     await Promise.resolve();
@@ -401,7 +526,218 @@ describe('StompClientService', () => {
     expect(sys.activityLevel).toBe(1);
     expect(overlayStore.asOfTick()).toBe(3);
 
+    flushEvents(http);
     http.verify();
+  });
+
+  it('thin overlay pointer (ids only) triggers a coalesced REST overlay sync', async () => {
+    const { service, overlayStore, http } = buildService();
+    service.connect({ gameId: 'gthin' });
+    http
+      .expectOne((req) => req.url.includes('/overlay'))
+      .flush({
+        gameId: 'gthin',
+        asOfTick: 1,
+        sinceTick: 0,
+        bbox: '',
+        systems: [],
+        blockades: [],
+      });
+    await settle();
+
+    // Server contract: OverlayDelta { asOfTick, changedSystems: number[] }.
+    const pointer = JSON.stringify({ asOfTick: 4, changedSystems: [11, 12] });
+    lastMockClient!.deliver('/topic/games/gthin/overlay', pointer);
+    lastMockClient!.deliver('/topic/games/gthin/overlay', pointer);
+    lastMockClient!.deliver('/topic/games/gthin/overlay', pointer);
+
+    // Three pointers while one sync is in flight ⇒ exactly one request now…
+    const first = http.expectOne((req) => req.url.includes('/overlay'));
+    expect(first.request.urlWithParams).toContain('sinceTick=1');
+    first.flush({
+      gameId: 'gthin',
+      asOfTick: 4,
+      sinceTick: 1,
+      bbox: '',
+      systems: [
+        {
+          systemId: 11,
+          owner: 'F1',
+          tint: '#ff0000',
+          contested: false,
+          fleets: ['F1'],
+          routes: [],
+        },
+      ],
+      blockades: [],
+    });
+    await settle();
+    expect(overlayStore.getSystem('11')?.ownerFactionId).toBe('F1');
+
+    // …and at most one trailing request for the pointers that arrived meanwhile.
+    const trailing = http.match((req) => req.url.includes('/overlay'));
+    expect(trailing.length).toBe(1);
+    trailing[0].flush({
+      gameId: 'gthin',
+      asOfTick: 4,
+      sinceTick: 4,
+      bbox: '',
+      systems: [],
+      blockades: [],
+    });
+    await settle();
+
+    flushEvents(http);
+    http.verify();
+  });
+
+  it('backfills public events over REST on connect', async () => {
+    const { service, eventsStore, http } = buildService();
+    service.connect({ gameId: 'gback' });
+
+    const req = http.expectOne((r) => r.url.includes('/api/games/gback/events'));
+    expect(req.request.urlWithParams).toContain('fromTick=0');
+    req.flush({
+      events: [
+        { seq: 1, type: 'WarDeclared', parties: ['F1', 'F2'], systemId: null, tick: 2 },
+        { seq: 2, type: 'ColonyFounded', parties: ['F1'], systemId: 42, tick: 3 },
+        { seq: 3, type: 'FutureEventKind', parties: [], systemId: null, tick: 3 },
+        { seq: 4, parties: [], tick: 3 },
+      ],
+      nextFromTick: -1,
+    });
+    await settle();
+
+    // Unknown kinds are kept (forward compatible); shapeless rows are dropped.
+    expect(eventsStore.events().map((e) => e.type)).toEqual([
+      'WarDeclared',
+      'ColonyFounded',
+      'FutureEventKind',
+    ]);
+
+    // The same event arriving live is not duplicated.
+    lastMockClient!.deliver(
+      '/topic/games/gback/events',
+      JSON.stringify({ type: 'ColonyFounded', parties: ['F1'], systemId: 42, tick: 3 }),
+    );
+    expect(eventsStore.events().length).toBe(3);
+
+    http
+      .match((r) => r.url.includes('/overlay'))
+      .forEach((r) =>
+        r.flush({
+          gameId: 'gback',
+          asOfTick: 0,
+          sinceTick: 0,
+          bbox: '',
+          systems: [],
+          blockades: [],
+        }),
+      );
+    flushEvents(http);
+    http.verify();
+  });
+
+  it('frames with the wrong shape are ignored', () => {
+    const { service, eventsStore, http } = buildService();
+    service.connect({ gameId: 'gbad' });
+
+    lastMockClient!.deliver('/topic/games/gbad/ticks', JSON.stringify({ tick: 'nope' }));
+    lastMockClient!.deliver('/topic/games/gbad/events', JSON.stringify({ type: 42 }));
+    lastMockClient!.deliver('/topic/games/gbad/events', JSON.stringify([1, 2, 3]));
+
+    expect(eventsStore.latestTick()).toBeNull();
+    expect(eventsStore.events().length).toBe(0);
+
+    http
+      .match((r) => r.url.includes('/overlay'))
+      .forEach((r) =>
+        r.flush({
+          gameId: 'gbad',
+          asOfTick: 0,
+          sinceTick: 0,
+          bbox: '',
+          systems: [],
+          blockades: [],
+        }),
+      );
+    flushEvents(http);
+    http.verify();
+  });
+
+  it('a REST response that lands after disconnect is discarded', async () => {
+    const { service, overlayStore, http } = buildService();
+    service.connect({ gameId: 'glate' });
+    const pending = http.expectOne((req) => req.url.includes('/overlay'));
+    service.disconnect();
+
+    if (!pending.cancelled) {
+      pending.flush({
+        gameId: 'glate',
+        asOfTick: 9,
+        sinceTick: 0,
+        bbox: '',
+        systems: [
+          { systemId: 1, owner: 'F1', tint: null, contested: false, fleets: [], routes: [] },
+        ],
+        blockades: [],
+      });
+    }
+    await settle();
+
+    expect(overlayStore.allSystems().length).toBe(0);
+    http
+      .match(() => true)
+      .forEach((r) => {
+        if (!r.cancelled) r.flush({ events: [], nextFromTick: -1 });
+      });
+  });
+});
+
+describe('StompClientService handshake credentials', () => {
+  afterEach(() => TestBed.resetTestingModule());
+
+  it('sends the token in the STOMP CONNECT frame and never in the URL', () => {
+    const { service, http } = buildService();
+    service.connect({ gameId: 'game-1', accessToken: 'header.payload.signature' });
+
+    const config = lastMockClient!.config;
+    expect(config.connectHeaders).toEqual({ Authorization: 'Bearer header.payload.signature' });
+    expect(config.brokerURL).toContain('?gameId=game-1');
+    expect(config.brokerURL).not.toContain('access_token');
+    expect(config.brokerURL).not.toContain('header.payload.signature');
+    expect(config.brokerURL).not.toContain('principal');
+    http.match(() => true).forEach((r) => {
+      if (!r.cancelled) r.flush({ events: [], nextFromTick: -1 });
+    });
+  });
+
+  it('an anonymous spectator sends no credential at all', () => {
+    const { service, http } = buildService();
+    service.connect({ gameId: 'game-1' });
+
+    expect(lastMockClient!.config.connectHeaders).toEqual({});
+    expect(lastMockClient!.config.brokerURL).not.toContain('access_token');
+    http.match(() => true).forEach((r) => {
+      if (!r.cancelled) r.flush({ events: [], nextFromTick: -1 });
+    });
+  });
+});
+
+describe('toWebSocketUrl', () => {
+  it('leaves absolute ws URLs alone', () => {
+    expect(toWebSocketUrl('ws://host:8080/ws')).toBe('ws://host:8080/ws');
+    expect(toWebSocketUrl('wss://host/ws?x=1')).toBe('wss://host/ws?x=1');
+  });
+
+  it('maps http(s) to ws(s)', () => {
+    expect(toWebSocketUrl('http://host/ws')).toBe('ws://host/ws');
+    expect(toWebSocketUrl('https://host/ws')).toBe('wss://host/ws');
+  });
+
+  it('resolves a relative path against the page origin', () => {
+    const url = toWebSocketUrl('/ws?gameId=g');
+    expect(url).toMatch(/^wss?:\/\/[^/]+\/ws\?gameId=g$/);
   });
 });
 
@@ -410,10 +746,34 @@ describe('StompClientService', () => {
 // ---------------------------------------------------------------------------
 
 describe('mapResyncDtoToOverlayDelta', () => {
+  it('carries the catalog star id (string only) as the tile join key', () => {
+    const delta = mapResyncDtoToOverlayDelta({
+      gameId: 'g',
+      asOfTick: 5,
+      systems: [
+        { systemId: 'sys-1', starId: '18446744073709551615', owner: 'F1' },
+        { systemId: 'sys-2', starId: 12345, owner: null },
+        { systemId: 'sys-3', starId: 'not-a-number', owner: null },
+        { systemId: 'sys-4', owner: null },
+      ],
+    });
+    expect(delta.changedSystems.map((s) => s.starId)).toEqual([
+      '18446744073709551615',
+      undefined,
+      undefined,
+      undefined,
+    ]);
+  });
+
   it('maps a system with no fleets to activityLevel 0', () => {
     const delta = mapResyncDtoToOverlayDelta({
-      gameId: 'g', asOfTick: 5, sinceTick: 0, bbox: '',
-      systems: [{ systemId: 'S1', owner: 'F1', tint: null, contested: false, fleets: [], routes: [] }],
+      gameId: 'g',
+      asOfTick: 5,
+      sinceTick: 0,
+      bbox: '',
+      systems: [
+        { systemId: 'S1', owner: 'F1', tint: null, contested: false, fleets: [], routes: [] },
+      ],
       blockades: [],
     });
     expect(delta.changedSystems[0].activityLevel).toBe(0);
@@ -424,8 +784,13 @@ describe('mapResyncDtoToOverlayDelta', () => {
 
   it('marks blockaded system correctly', () => {
     const delta = mapResyncDtoToOverlayDelta({
-      gameId: 'g', asOfTick: 2, sinceTick: 0, bbox: '',
-      systems: [{ systemId: 'S2', owner: null, tint: null, contested: false, fleets: [], routes: [] }],
+      gameId: 'g',
+      asOfTick: 2,
+      sinceTick: 0,
+      bbox: '',
+      systems: [
+        { systemId: 'S2', owner: null, tint: null, contested: false, fleets: [], routes: [] },
+      ],
       blockades: [{ systemId: 'S2' }],
     });
     expect(delta.changedSystems[0].blockaded).toBe(true);
@@ -433,8 +798,13 @@ describe('mapResyncDtoToOverlayDelta', () => {
 
   it('uses contested field as battle flag', () => {
     const delta = mapResyncDtoToOverlayDelta({
-      gameId: 'g', asOfTick: 1, sinceTick: 0, bbox: '',
-      systems: [{ systemId: 'S3', owner: 'F2', tint: null, contested: true, fleets: [], routes: [] }],
+      gameId: 'g',
+      asOfTick: 1,
+      sinceTick: 0,
+      bbox: '',
+      systems: [
+        { systemId: 'S3', owner: 'F2', tint: null, contested: true, fleets: [], routes: [] },
+      ],
       blockades: [],
     });
     expect(delta.changedSystems[0].battle).toBe(true);
@@ -442,17 +812,32 @@ describe('mapResyncDtoToOverlayDelta', () => {
 
   it('produces empty changedRoutes (REST endpoint does not carry routes)', () => {
     const delta = mapResyncDtoToOverlayDelta({
-      gameId: 'g', asOfTick: 1, sinceTick: 0, bbox: '', systems: [], blockades: [],
+      gameId: 'g',
+      asOfTick: 1,
+      sinceTick: 0,
+      bbox: '',
+      systems: [],
+      blockades: [],
     });
     expect(delta.changedRoutes).toEqual([]);
   });
 
   it('maps multiple systems independently', () => {
     const delta = mapResyncDtoToOverlayDelta({
-      gameId: 'g', asOfTick: 4, sinceTick: 0, bbox: '',
+      gameId: 'g',
+      asOfTick: 4,
+      sinceTick: 0,
+      bbox: '',
       systems: [
-        { systemId: 'A', owner: 'F1', tint: null, contested: false, fleets: [{ factionId: 'F1', count: 3 }], routes: [] },
-        { systemId: 'B', owner: 'F2', tint: null, contested: true,  fleets: [], routes: [] },
+        {
+          systemId: 'A',
+          owner: 'F1',
+          tint: null,
+          contested: false,
+          fleets: [{ factionId: 'F1', count: 3 }],
+          routes: [],
+        },
+        { systemId: 'B', owner: 'F2', tint: null, contested: true, fleets: [], routes: [] },
       ],
       blockades: [{ systemId: 'A' }],
     });

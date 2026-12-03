@@ -1,0 +1,23 @@
+[package]
+name = "stellar-galaxy"
+description = "Pure procedural galaxy: catalog, systems, lane graph, home placement and quadtree/Hilbert tile addressing. Bit-identical to the TypeScript client generator."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Pure library: no I/O, async or framework dependencies may be added here
+# (docs/architecture/04-rust-backend.md section 2).
+[dependencies]
+libm = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+libm = { workspace = true }
+# `float_roundtrip`: the golden fixtures compare decimal doubles bit-for-bit.
+serde_json = { workspace = true, features = ["float_roundtrip"] }

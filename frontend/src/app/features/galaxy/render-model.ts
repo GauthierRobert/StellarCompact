@@ -72,9 +72,31 @@ export function normalizeSize(rawRadius: number): number {
 // Render-input records
 // ---------------------------------------------------------------------------
 
+/**
+ * Stable small-int hash (FNV-1a, < 2^31) of a catalog star id string. Catalog ids
+ * are 64-bit and travel as unsigned decimal STRINGS (a JS number is only exact
+ * to 2^53); the renderer only needs a small, stable per-star number to seed its
+ * twinkle phase / pseudo-random details, which is what this provides.
+ */
+export function starIdHash(idStr: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < idStr.length; i++) {
+    h ^= idStr.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h % 2147483647;
+}
+
 /** A single star to draw (world coords + perceptual draw attributes). */
 export interface RenderStar {
+  /** Small stable per-star number for the draw layers (starIdHash of the catalog id). */
   readonly id: number;
+  /**
+   * The exact catalog star id (unsigned decimal string) when the star came from
+   * a tile — the tile `localId`, the key of `GET /api/galaxy/{seed}/system/{id}`
+   * and the join key the overlay layer references. Absent for synthetic stars.
+   */
+  readonly starId?: string;
   readonly x: number;
   readonly y: number;
   /** Spectral palette index (0=O .. 6=M). */
@@ -85,8 +107,19 @@ export interface RenderStar {
   readonly sz: number;
   /** Giant flag: 1 if a luminous giant (longer diffraction spikes), else 0. */
   readonly g: number;
-  /** Live system id if promoted (activeSystemId), else null (procedural scenery). */
+  /**
+   * Live system id stamped by the in-process demo world only, else null. Server
+   * tiles never carry it (an immutable tile cannot hold a pointer that changes
+   * during a match): a server star becomes active through the overlay join on
+   * `starId`, which sets {@link RenderStar.systemId}.
+   */
   readonly activeSystemId: number | null;
+  /**
+   * The live system this star currently is, set by joining the overlay's
+   * `starId` to this star's `starId` (see overlay-layer `activateStars`).
+   * Absent for pure scenery.
+   */
+  readonly systemId?: string;
   /**
    * LOD cross-fade weight in [0,1]. 1 = fully shown; <1 during a zoom-boundary
    * transition while this star's tile-level fades in/out. Defaults to 1 (no
@@ -96,12 +129,30 @@ export interface RenderStar {
   readonly a?: number;
 }
 
+/**
+ * The live system id of a rendered star, or null for pure scenery: the overlay
+ * join (`systemId`) for server stars, the demo world's `activeSystemId` otherwise.
+ */
+export function activeSystemIdOf(star: RenderStar): string | null {
+  if (star.systemId !== undefined) {
+    return star.systemId;
+  }
+  return star.activeSystemId === null ? null : String(star.activeSystemId);
+}
+
 /** A density impostor from an aggregate (coarse-zoom) tile. */
 export interface RenderAggregate {
   readonly x: number;
   readonly y: number;
   /** Relative density weight, drives glow intensity. */
   readonly weight: number;
+  /**
+   * World-unit spacing of the tile's impostor sample grid, for impostors of the
+   * larger galaxy shapes: the draw layer sizes the blob to the spacing (so
+   * neighbours merge into continuous haze at any zoom) instead of the fixed
+   * small-galaxy blob. Absent/0 = the historical fixed-size blob.
+   */
+  readonly spacing?: number;
   /**
    * LOD cross-fade weight in [0,1] (see RenderStar.a). Defaults to 1. Lets the
    * coarse aggregate layer fade out as the fine star layer fades in across a
@@ -121,7 +172,7 @@ export interface RenderColorStats {
  * A single active-overlay mark to composite ON TOP of a rendered star (E8-06).
  *
  * Built by joining an `OverlayStore` `SystemOverlay` to the rendered star that
- * carries the matching `activeSystemId` (join-by-system-id), so the mark always
+ * is that system (joined on the catalog star id), so the mark always
  * sits at the star's *world* position. The renderer draws these in a separate
  * compositing pass over the instanced star field — the heavy star tiles never
  * carry this live state (they stay CDN-cacheable; see lod-tiling skill).
@@ -261,6 +312,35 @@ export interface RenderSectors {
   readonly cells: readonly RenderSector[];
 }
 
+/** One planet of a {@link RenderSystem} (data from the catalog roster). */
+export interface RenderPlanet {
+  /** Orbit index, innermost = 0. */
+  readonly orbit: number;
+  /** Biome index into `SYSTEM_BIOMES` (system-layout.ts). */
+  readonly biome: number;
+  /** Size class 0..2 (small, medium, large). */
+  readonly size: number;
+}
+
+/**
+ * A star drawn as a place once it is large on screen: an HDR sun, its orbits
+ * and its planets. Built by the component for the few stars near the view
+ * centre at system zoom, from the procedural roster the server derives for
+ * that star (`GET /api/galaxy/{seed}/system/{id}`) — never invented here. A
+ * star whose roster has not arrived yet has no planets.
+ */
+export interface RenderSystem {
+  /** Small stable per-star number (RenderStar.id) — animation phases. */
+  readonly id: number;
+  readonly x: number;
+  readonly y: number;
+  /** Spectral palette index (0=O .. 6=M). */
+  readonly k: number;
+  /** Perceptual size ~0.3..1.4. */
+  readonly sz: number;
+  readonly planets: readonly RenderPlanet[];
+}
+
 /** A trade-lane overlay segment (world endpoints already resolved). */
 export interface RenderRoute {
   readonly id: string;
@@ -317,6 +397,11 @@ export interface RenderScene {
    * legacy behaviour (no veil). See {@link RenderFog}.
    */
   readonly fog?: RenderFog;
+  /**
+   * Stars to draw as systems (sun + orbits + planets), nearest the view centre
+   * first. Only present at system zoom; empty/undefined otherwise.
+   */
+  readonly systems?: readonly RenderSystem[];
   /** Galaxy radius (world units) for the nebula glow + dust arms. */
   readonly rMax: number;
 }
@@ -361,4 +446,9 @@ export interface GalaxyDrawLayer {
   draw(scene: RenderScene, view: ViewTransform, timeSeconds: number): void;
   /** Release GPU/canvas resources. */
   dispose(): void;
+  /**
+   * True while the layer still has deferred work (a progressive bake, a
+   * cross-fade): the host keeps requesting frames even when nothing animates.
+   */
+  readonly busy?: boolean;
 }

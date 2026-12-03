@@ -92,7 +92,7 @@ import { FactionStore } from '../../stores/faction.store';
       border-bottom: 1px solid var(--sc-border);
     }
     .panel-title {
-      font: 400 10px/1 var(--din-body);
+      font: 400 12px/1 var(--din-body);
       letter-spacing: 1.6px;
       text-transform: uppercase;
       color: var(--sc-text-dim);
@@ -144,7 +144,7 @@ import { FactionStore } from '../../stores/faction.store';
       color: var(--sc-text);
     }
     .stat-lbl {
-      font: 400 9px/1 var(--din-body);
+      font: 400 12px/1 var(--din-body);
       letter-spacing: 1.17px;
       text-transform: uppercase;
       color: var(--sc-text-faint);
@@ -152,7 +152,7 @@ import { FactionStore } from '../../stores/faction.store';
     }
     .section-label {
       padding: 7px 12px 3px;
-      font: 400 10px/1 var(--din-body);
+      font: 400 12px/1 var(--din-body);
       letter-spacing: 1.6px;
       text-transform: uppercase;
       color: var(--sc-text-dim);
@@ -165,7 +165,7 @@ import { FactionStore } from '../../stores/faction.store';
       border-bottom: 1px solid var(--sc-border);
     }
     .uncontested {
-      font: 400 11px/1 var(--din-body);
+      font: 400 12px/1 var(--din-body);
       color: var(--sc-text-faint);
       font-style: italic;
     }
@@ -182,14 +182,14 @@ import { FactionStore } from '../../stores/faction.store';
     }
     .owner-name {
       flex: 1;
-      font: 600 11px/1 var(--din-body);
+      font: 600 12px/1 var(--din-body);
       color: var(--sc-text);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
     .owner-count {
-      font: 600 11px/1 var(--sc-mono);
+      font: 600 12px/1 var(--sc-mono);
       font-variant-numeric: tabular-nums;
       color: var(--sc-text-dim);
       flex-shrink: 0;
@@ -203,7 +203,7 @@ import { FactionStore } from '../../stores/faction.store';
       gap: 3px;
     }
     .system-item {
-      font: 400 11px/1.4 var(--din-body);
+      font: 400 12px/1.4 var(--din-body);
       color: var(--sc-text-dim);
       padding: 1px 0;
     }

@@ -86,7 +86,7 @@ const KIND_GLYPHS: Record<string, string> = {
       line-height: 1;
     }
     .kind-label {
-      font: 700 9px/1 var(--din-body);
+      font: 700 12px/1 var(--din-body);
       letter-spacing: 1.6px;
       text-transform: uppercase;
       flex-shrink: 0;
@@ -117,13 +117,13 @@ const KIND_GLYPHS: Record<string, string> = {
     }
     .obj-description {
       padding: 4px 12px 8px;
-      font: 400 11px/1.55 var(--din-body);
+      font: 400 12px/1.55 var(--din-body);
       color: var(--sc-text-dim);
       border-bottom: 1px solid var(--sc-border);
     }
     .section-label {
       padding: 6px 12px 3px;
-      font: 400 10px/1 var(--din-body);
+      font: 400 12px/1 var(--din-body);
       letter-spacing: 1.6px;
       text-transform: uppercase;
       color: var(--sc-text-dim);
@@ -141,12 +141,12 @@ const KIND_GLYPHS: Record<string, string> = {
       gap: 8px;
     }
     .stat-label {
-      font: 400 10px/1 var(--din-body);
+      font: 400 12px/1 var(--din-body);
       color: var(--sc-text-faint);
       flex-shrink: 0;
     }
     .stat-value {
-      font: 600 10px/1 var(--sc-mono);
+      font: 600 12px/1 var(--sc-mono);
       color: var(--sc-text);
       text-align: right;
       font-variant-numeric: tabular-nums;

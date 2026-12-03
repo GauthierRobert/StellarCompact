@@ -1,0 +1,70 @@
+# Rust-golden form of resolver_replay_reference.txt (which stays JVM-exact).
+# Regenerate with: BLESS=1 cargo test -p stellar-engine --test resolver_reference
+# JVM-EXACT golden 0
+SCENARIO golden 51807969571 14
+INIT 05394db6dd1ccf375ac74268c7ce27a37e9dc9fb0cece1160890b465f9f766a3
+TICK 0 3e93dec83932803de25b19b406b22a2610bbceec0180fb7c420764d8ef9458eb
+TICK 1 873b8744b5684973baa155456b8f14e9fe991ea300bd7e4b0f27848e6330eaeb
+EVENT 1 TreatySigned{signatories=[FactionId{value=String(alpha)},FactionId{value=String(gamma)}],tick=Long(1)}
+EVENT 1 AllianceFormed{signatories=[FactionId{value=String(alpha)},FactionId{value=String(gamma)}],tick=Long(1)}
+TICK 2 0e2f41b6546cc79c1ad1863a54562a410dc97eda5312dff21b67f2c8178a2399
+EVENT 2 TreatyBroken{signatories=[FactionId{value=String(alpha)},FactionId{value=String(beta)}],tick=Long(2)}
+EVENT 2 WarDeclared{declarer=FactionId{value=String(alpha)},target=FactionId{value=String(beta)},tick=Long(2)}
+EVENT 2 RouteRaided{raider=FactionId{value=String(gamma)},victim=FactionId{value=String(beta)},tick=Long(2)}
+EVENT 2 RouteBlockaded{blockader=FactionId{value=String(gamma)},victim=FactionId{value=String(beta)},endpoint=SystemId{value=String(sys-beta-front)},tick=Long(2)}
+TICK 3 f7e8df022c45faf4f281aeb7ba8c4f17e10ad7990a6f5aa2275539d872706d72
+EVENT 3 BattleResolved{attacker=FactionId{value=String(alpha)},defender=FactionId{value=String(beta)},system=SystemId{value=String(sys-beta-front)},tick=Long(3)}
+EVENT 3 SystemCaptured{newOwner=FactionId{value=String(alpha)},system=SystemId{value=String(sys-beta-front)},tick=Long(3)}
+EVENT 3 RouteEstablished{owner=FactionId{value=String(alpha)},endpoint=SystemId{value=String(sys-alpha-home)},tick=Long(3)}
+TICK 4 d8b46a9b81d4a2f8ce3fb2da5ed98e2643ee8009ef53f9fe69d42f9432e7dc73
+TICK 5 f1daa2523617fd2ad2504f7f5383882e9d10eab2e9d621cb68bcabe890b3dcf2
+TICK 6 66ee904e58606fe0129527a8915fc653b37a16ea7232b4de5a69338a02b69ab4
+EVENT 6 BattleResolved{attacker=FactionId{value=String(alpha)},defender=FactionId{value=String(beta)},system=SystemId{value=String(sys-beta-home)},tick=Long(6)}
+EVENT 6 SystemCaptured{newOwner=FactionId{value=String(alpha)},system=SystemId{value=String(sys-beta-home)},tick=Long(6)}
+EVENT 6 PlanetTerraformed{faction=FactionId{value=String(delta)},system=SystemId{value=String(sys-delta-home)},tick=Long(6)}
+EVENT 6 TechUnlocked{faction=FactionId{value=String(alpha)},techId=String(diplomaticCorps),tick=Long(6)}
+EVENT 6 FactionEliminated{faction=FactionId{value=String(beta)},tick=Long(6)}
+EVENT 6 VictoryAchieved{winner=FactionId{value=String(alpha)},tick=Long(6)}
+EVENT 6 VictoryAchieved{winner=FactionId{value=String(gamma)},tick=Long(6)}
+TICK 7 3023609c19506b8348f4ede3d2efc1641c33849a2b9811fb9e12fb269201520f
+TICK 8 79d419d2961e3a38ce83068990ff2eccbe1f15207b6489337c58909d46bf2b63
+TICK 9 1bbf75befe55f535a2709c2938292bdffcd0e10236c262d7e4226c27e8c42968
+TICK 10 51bf153c49979da77d37e57af657031506a4ebde4c7139c912c04e3561080098
+TICK 11 e6097ce6a3e1ea8eb3d2af50283c517c6f6f0d692be7fa3f02c144889cd76cdf
+TICK 12 4bd05cc053389194f00383ca57a7475b8e5b33ca9d21441ef3f97d44bd4ae818
+TICK 13 f564cae3691cc62832cbb1af616b6dcb88de2bcdd655417e833449847ebf490e
+FINAL e9482a1ea8f7f7771ccc8dc7bcb41daeb65968329cc9b5fac51bce2c520e1894
+# JVM-EXACT flipped 0
+SCENARIO flipped 51807969570 14
+INIT 05394db6dd1ccf375ac74268c7ce27a37e9dc9fb0cece1160890b465f9f766a3
+TICK 0 3e93dec83932803de25b19b406b22a2610bbceec0180fb7c420764d8ef9458eb
+TICK 1 873b8744b5684973baa155456b8f14e9fe991ea300bd7e4b0f27848e6330eaeb
+EVENT 1 TreatySigned{signatories=[FactionId{value=String(alpha)},FactionId{value=String(gamma)}],tick=Long(1)}
+EVENT 1 AllianceFormed{signatories=[FactionId{value=String(alpha)},FactionId{value=String(gamma)}],tick=Long(1)}
+TICK 2 92570f5d96076f490f9f28bb52f3fac885d8b6f4a3a3805be78d054caf04d5c8
+EVENT 2 TreatyBroken{signatories=[FactionId{value=String(alpha)},FactionId{value=String(beta)}],tick=Long(2)}
+EVENT 2 WarDeclared{declarer=FactionId{value=String(alpha)},target=FactionId{value=String(beta)},tick=Long(2)}
+EVENT 2 RouteRaided{raider=FactionId{value=String(gamma)},victim=FactionId{value=String(beta)},tick=Long(2)}
+EVENT 2 RouteBlockaded{blockader=FactionId{value=String(gamma)},victim=FactionId{value=String(beta)},endpoint=SystemId{value=String(sys-beta-front)},tick=Long(2)}
+TICK 3 aa0957e881cd6236f79baecc599920f69a00a5622371ad8a3676c8c4fec4d053
+EVENT 3 BattleResolved{attacker=FactionId{value=String(alpha)},defender=FactionId{value=String(beta)},system=SystemId{value=String(sys-beta-front)},tick=Long(3)}
+EVENT 3 SystemCaptured{newOwner=FactionId{value=String(alpha)},system=SystemId{value=String(sys-beta-front)},tick=Long(3)}
+EVENT 3 RouteEstablished{owner=FactionId{value=String(alpha)},endpoint=SystemId{value=String(sys-alpha-home)},tick=Long(3)}
+TICK 4 9a5267619185cf7080e94a418738611c8565cb8a17f627361354c9193ef79679
+TICK 5 23957b61eadde4c4a1eb49977a09cc502626eb907e694be419f52e4291715f5c
+TICK 6 f1e71ad4d9e398c32c511cc8d1f80bbd623bd66c40058ec7f3ea2e9ed15ff4b8
+EVENT 6 BattleResolved{attacker=FactionId{value=String(alpha)},defender=FactionId{value=String(beta)},system=SystemId{value=String(sys-beta-home)},tick=Long(6)}
+EVENT 6 SystemCaptured{newOwner=FactionId{value=String(alpha)},system=SystemId{value=String(sys-beta-home)},tick=Long(6)}
+EVENT 6 PlanetTerraformed{faction=FactionId{value=String(delta)},system=SystemId{value=String(sys-delta-home)},tick=Long(6)}
+EVENT 6 TechUnlocked{faction=FactionId{value=String(alpha)},techId=String(diplomaticCorps),tick=Long(6)}
+EVENT 6 FactionEliminated{faction=FactionId{value=String(beta)},tick=Long(6)}
+EVENT 6 VictoryAchieved{winner=FactionId{value=String(alpha)},tick=Long(6)}
+EVENT 6 VictoryAchieved{winner=FactionId{value=String(gamma)},tick=Long(6)}
+TICK 7 f6c6676e6a42d7c6e8a7fec88f65af3dd1df298eae083327fccfd780f5a153a9
+TICK 8 858660d0c8d9728dce0083bdbcf4b1fdbeedf0bd046565c0c8d443f5cfdb080f
+TICK 9 ff3433b180a3353f030cea2474c28dbbc46c94bb046f2a4f033dc50728d6c37f
+TICK 10 4305a3a907e73cc1e09d1fb864834ecfd321b98570ba9166e4903f3cf8101129
+TICK 11 4a24f47bdc8d18ff2835f006c4114010b8b80f3cae6ab2c0715ce3b47ce84518
+TICK 12 1eae49d4c4bc4d6e0eac57102bc974ef8e194b72b684e8a84f0e8bdcc0fd6689
+TICK 13 39f6ba1e6210d0d383b45cd2ea9de550ea6fc444d8e3d9996146f90934ecc7ba
+FINAL 1736dd2a327e017b1874e714332fb6fac787a68b0ef4d2a9ddec399c152d880f

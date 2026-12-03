@@ -1,10 +1,7 @@
 import { Injectable, InjectionToken, inject } from '@angular/core';
-import {
-  HttpClient,
-  HttpHeaders,
-  HttpErrorResponse,
-} from '@angular/common/http';
+import { HttpClient, HttpHeaders, HttpErrorResponse } from '@angular/common/http';
 import { firstValueFrom } from 'rxjs';
+import { displayNameMessage, displayNameProblem, type DisplayNameCode } from '../util/display-name';
 
 // ---------------------------------------------------------------------------
 // Dev owner-token injection token — stand-in until session auth lands.
@@ -31,6 +28,12 @@ export interface CreateFactionRequest {
   goals: string[];
   hardConstraints: string[];
   modelTier: ModelTier;
+  /**
+   * The Sovereign's display name: a string sets it, `null` clears it (back to
+   * `Sovereign-N`), absent leaves it alone. Only writable before the match
+   * first starts.
+   */
+  displayName?: string | null;
 }
 
 /** Response from POST /api/games/{gameId}/factions */
@@ -38,6 +41,10 @@ export interface AttachFactionResponse {
   factionId: string;
   gameId: string;
   seatId: string;
+  /** The name the seat is shown under (display name, else `Sovereign-N`). */
+  name?: string;
+  /** The owner's display name as stored (normalised); `null` when unset. */
+  displayName?: string | null;
 }
 
 /** Full / redacted view from GET /api/factions/{factionId} */
@@ -48,6 +55,10 @@ export interface FactionConfigView {
   configured: boolean;
   /** true when the requester is the registered owner. */
   owner: boolean;
+  /** Public: the name the seat is shown under. Untrusted text — render as text only. */
+  name?: string;
+  /** Public: the owner's display name; `null` while the seat uses its default. */
+  displayName?: string | null;
   /** null when redacted */
   persona: string | null;
   goals: string[];
@@ -62,12 +73,22 @@ export interface UpdateDirectivesRequest {
   hardConstraints?: string[];
   modelTier?: ModelTier;
   customPersona?: string;
+  /** A string sets the display name, `null` clears it; only before the first start. */
+  displayName?: string | null;
 }
 
-/** Structured error for the between-matches lifecycle gate (409). */
+/** The server refused a display name (`400`/`409` with a `displayName:` detail). */
+export class DisplayNameException extends Error {
+  constructor(readonly code: DisplayNameCode) {
+    super(displayNameMessage(code));
+    this.name = 'DisplayNameException';
+  }
+}
+
+/** Structured error for the lifecycle gate (409): frozen from first start to conclusion. */
 export class DirectivesLockedException extends Error {
   constructor() {
-    super('Faction directives are locked while the match is RUNNING.');
+    super('Faction directives are locked from the first start until the match concludes.');
     this.name = 'DirectivesLockedException';
   }
 }
@@ -102,17 +123,21 @@ export class FactionConfigService {
   }
 
   /**
-   * Attach a Sovereign config to the first free seat in the given game.
+   * Attach a Sovereign config to the first free seat in the given game — only
+   * possible before the match first starts. An `invite` match needs its
+   * `joinCode` unless the caller created it (403 otherwise).
    * Returns 201 AttachFactionResponse on success.
    */
   async attach(
     gameId: string,
     body: CreateFactionRequest,
+    joinCode?: string,
   ): Promise<AttachFactionResponse> {
+    const code = joinCode?.trim();
     return firstValueFrom(
       this.http.post<AttachFactionResponse>(
-        `/api/games/${gameId}/factions`,
-        body,
+        `/api/games/${encodePathSegment(gameId)}/factions`,
+        code ? { ...body, joinCode: code } : body,
         { headers: this.headers },
       ),
     );
@@ -125,15 +150,16 @@ export class FactionConfigService {
    */
   async getConfig(factionId: string): Promise<FactionConfigView> {
     return firstValueFrom(
-      this.http.get<FactionConfigView>(`/api/factions/${factionId}`, {
+      this.http.get<FactionConfigView>(`/api/factions/${encodePathSegment(factionId)}`, {
         headers: this.headers,
       }),
     );
   }
 
   /**
-   * Update standing directives for a faction (between matches only).
-   * Throws DirectivesLockedException on 409 (match is RUNNING).
+   * Update standing directives for a faction (before the first start, or once
+   * the match has concluded). Throws DirectivesLockedException on 409, and
+   * DisplayNameException when the server refuses the `displayName`.
    * Throws on 403 when the requester is not the owner.
    */
   async updateDirectives(
@@ -142,15 +168,26 @@ export class FactionConfigService {
   ): Promise<FactionConfigView> {
     try {
       return await firstValueFrom(
-        this.http.patch<FactionConfigView>(`/api/factions/${factionId}`, body, {
+        this.http.patch<FactionConfigView>(`/api/factions/${encodePathSegment(factionId)}`, body, {
           headers: this.headers,
         }),
       );
     } catch (err) {
+      const name = displayNameProblem(err);
+      if (name) throw new DisplayNameException(name);
       if (err instanceof HttpErrorResponse && err.status === 409) {
         throw new DirectivesLockedException();
       }
       throw err;
     }
   }
+}
+
+/**
+ * Percent-encode a value for use as ONE URL path segment (so a `/`, `?` or `#`
+ * typed into a form cannot re-route the request), keeping `:` literal — it is
+ * legal in a path segment and is the documented `gameId:seatId` handle form.
+ */
+export function encodePathSegment(value: string): string {
+  return encodeURIComponent(value).replace(/%3A/gi, ':');
 }

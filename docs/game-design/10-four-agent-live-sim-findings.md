@@ -1,5 +1,9 @@
 # 4-Agent Live-Server Match — Simulation Findings & New Possibilities
 
+> **Historical note.** These findings were recorded against the former Spring Boot/Java backend; the
+> stack, class names and wiring bugs below refer to it. The backend now lives in the Rust workspace
+> under `backend/crates/` (`docs/architecture/04-rust-backend.md`).
+
 > Source run: the **live application stack**, not a unit test. Spring Boot app
 > (`app-0.1.0-SNAPSHOT`, JDK 25 `--enable-preview`) on `:8080` backed by
 > PostgreSQL 16 (Flyway-migrated), Angular 21 dev server on `:4200` (WebGL galaxy

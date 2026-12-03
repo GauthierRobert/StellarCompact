@@ -1,5 +1,13 @@
 # Stellar Compact — Implementation BOARD
 
+> **Historical note.** These cards were originally implemented against a Spring Boot/Java backend
+> (Maven modules, Spring AI, Flyway, JUnit) and are kept as written — module names, class names and
+> build commands in the cards describe that implementation. The backend has since been rewritten as
+> the Rust Cargo workspace under `backend/crates/{engine,galaxy,agent,orchestrator,persistence,server}`
+> with rules and wire contracts preserved; the current stack, conventions and commands
+> (`cargo fmt` / `cargo clippy` / `cargo test`) are in `CLAUDE.md` and
+> `docs/architecture/04-rust-backend.md`. Read the board as history + backlog, not as build instructions.
+
 > **Purpose.** This is the working board an AI coding agent follows to build Stellar Compact from the
 > specs in `docs/` and the PoC in `poc/`. The high-level phasing lives in `docs/ROADMAP.md`; **this file
 > breaks that into ordered, pick-up-able cards** with dependencies, the skill/spec to read first, the

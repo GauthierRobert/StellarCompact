@@ -1,5 +1,8 @@
 # 3-Agent 1-Hour Match — Simulation Findings & Recommended Changes
 
+> **Historical note.** These findings were recorded against the former Java backend; file paths, class
+> and test names below refer to it. The backend now lives in the Rust workspace under `backend/crates/`.
+
 > Source run: `backend/orchestrator` test `ThreeAgentHourMatchTest`
 > (`target/three-agent-hour-report.txt`). Three `ScriptedSovereign` bots, seed
 > `0x3a9e27c0ffee3`, profile `small-default`, **720 ticks = 1 game-hour** at the

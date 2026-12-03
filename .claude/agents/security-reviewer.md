@@ -14,6 +14,6 @@ Review checklist:
 - Agent output is validated against the closed schema before affecting state; free-text negotiation has no mechanical effect.
 - Prompt-injection: a WorldView cannot be coerced to leak hidden state because it never contains it; agents cannot issue out-of-schema actions.
 - Escrow prevents offering/transferring un-owned resources.
-- Determinism not compromised by any added I/O in the engine module.
+- Determinism not compromised by any added I/O in the engine crate (`backend/crates/engine`).
 - No LLM vendor/key hardcoded; secrets externalised.
 Flag findings by severity; suggest concrete fixes in specs first.

@@ -85,20 +85,20 @@ import { DemoModeService } from '../../services/demo-mode.service';
     .close-btn:hover { color: var(--sc-text); }
     .section { padding: 4px 12px 6px; }
     .section-label {
-      font: 400 9px/1 var(--din-body); letter-spacing: 1.6px;
+      font: 400 12px/1 var(--din-body); letter-spacing: 1.6px;
       text-transform: uppercase; color: var(--sc-text-faint); margin-bottom: 8px;
     }
     .toggles { display: flex; flex-wrap: wrap; gap: 5px; }
-    .sc-btn { font-size: 10px; padding: 5px 9px; }
+    .sc-btn { font-size: 12px; padding: 5px 9px; }
     .sep-line { height: 1px; background: var(--sc-border); margin: 6px 12px; }
     .play-row { margin-bottom: 7px; }
     .play-btn { min-width: 80px; }
     .speed-row { display: flex; align-items: center; gap: 5px; }
     .speed-label {
-      font: 400 9px/1 var(--din-body); letter-spacing: 1.6px;
+      font: 400 12px/1 var(--din-body); letter-spacing: 1.6px;
       color: var(--sc-text-faint); text-transform: uppercase; flex-shrink: 0;
     }
-    .speed-btn { min-width: 36px; padding: 5px 6px; font-size: 10px; }
+    .speed-btn { min-width: 36px; padding: 5px 6px; font-size: 12px; }
   `],
 })
 export class HudSettingsComponent {

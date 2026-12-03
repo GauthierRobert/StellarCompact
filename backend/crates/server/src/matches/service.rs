@@ -181,6 +181,8 @@ pub struct CreateMatch {
     pub created_by: Option<String>,
     /// Whether this is the demo match.
     pub demo: bool,
+    /// Join policy name (`open` | `invite`); `None` is `invite`.
+    pub join_policy: Option<String>,
 }
 
 struct Inner {
@@ -190,6 +192,8 @@ struct Inner {
     running: Arc<AtomicUsize>,
     tasks: TaskTracker,
     limiter: KeyedLimiter<String>,
+    /// Serialises the per-creator quota checks with the writes they guard.
+    quota: tokio::sync::Mutex<()>,
     replay: ReplayCache,
     booted: AtomicBool,
     epoch: Instant,
@@ -710,14 +714,72 @@ impl MatchService {
     /// # Errors
     /// `400` for invalid input, `404` for an unknown balance profile, `429` when the store
     /// is full, `503` when the store is unavailable.
-    pub async fn create(&self, request: CreateMatch) -> Result<GameSummaryDto, ApiError> {
+    pub async fn create(&self, request: CreateMatch) -> Result<CreatedMatchDto, ApiError> {
         let this = self.clone();
         detached(async move {
             this.create_inner(request)
                 .await
-                .map(|live| live.published().summary(&live.meta))
+                .map(|live| CreatedMatchDto {
+                    summary: live.published().summary(&live.meta),
+                    join_code: live.meta.join_code.clone(),
+                })
         })
         .await
+    }
+
+    /// Whether `principal` is exempt from per-creator quotas and may control any match.
+    fn is_admin(&self, principal: &str) -> bool {
+        self.inner.deps.settings.auth.is_admin(principal)
+    }
+
+    /// The unfinished matches `creator` already has, for quota checks (at most the cap + 1).
+    async fn unfinished_of(&self, creator: &str) -> Result<Vec<GameSummary>, ApiError> {
+        let cap = self.inner.deps.settings.matches.max_unfinished_per_principal;
+        self.inner
+            .deps
+            .store
+            .unfinished_created_by(creator, u32::try_from(cap).unwrap_or(u32::MAX).saturating_add(1))
+            .await
+            .map_err(store_error)
+    }
+
+    /// `429` when creating a match with `llm_seats` model seats would take `creator` over
+    /// its share of unfinished matches or of model seats. Call with the quota lock held.
+    async fn check_create_quota(&self, creator: &str, llm_seats: usize) -> Result<(), ApiError> {
+        let cfg = &self.inner.deps.settings.matches;
+        let mine = self.unfinished_of(creator).await?;
+        if mine.len() >= cfg.max_unfinished_per_principal {
+            return Err(ApiError::too_many_requests(format!(
+                "you already have {} unfinished matches (the limit); let one conclude first",
+                cfg.max_unfinished_per_principal
+            )));
+        }
+        let held: usize = mine.iter().map(llm_seats_of).sum();
+        if llm_seats > 0 && held + llm_seats > cfg.max_llm_seats_per_principal {
+            return Err(ApiError::too_many_requests(format!(
+                "this match would take you over the limit of {} LLM seats across your \
+                 unfinished matches",
+                cfg.max_llm_seats_per_principal
+            )));
+        }
+        Ok(())
+    }
+
+    /// `429` when `creator` already runs its share of matches. Call with the quota lock held.
+    async fn check_running_quota(&self, creator: &str) -> Result<(), ApiError> {
+        let cap = self.inner.deps.settings.matches.max_running_per_principal;
+        let running = self
+            .unfinished_of(creator)
+            .await?
+            .iter()
+            .filter(|head| head.status == GameStatus::Running)
+            .count();
+        if running >= cap {
+            return Err(ApiError::too_many_requests(format!(
+                "the creator of this match already has {cap} matches running (the limit)"
+            )));
+        }
+        Ok(())
     }
 
     async fn create_inner(&self, request: CreateMatch) -> Result<Arc<LiveMatch>, ApiError> {
@@ -769,6 +831,35 @@ impl MatchService {
             })?,
             None => GalaxyShape::SMALL,
         };
+        let join_policy = match request
+            .join_policy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(name) => JoinPolicy::from_name(name).ok_or_else(|| {
+                ApiError::bad_request("unknown joinPolicy (allowed: [open, invite])")
+            })?,
+            None => JoinPolicy::default(),
+        };
+        // Per-creator quotas: checked and written under one lock, so concurrent creations
+        // cannot both slip under the cap. Operators and the server's own matches are exempt.
+        let metered = request
+            .created_by
+            .clone()
+            .filter(|creator| !request.demo && !self.is_admin(creator));
+        let _quota = match &metered {
+            Some(creator) => {
+                let guard = self.inner.quota.lock().await;
+                let llm_seats = seat_types
+                    .iter()
+                    .filter(|seat| **seat == SeatType::Llm)
+                    .count();
+                self.check_create_quota(creator, llm_seats).await?;
+                Some(guard)
+            }
+            None => None,
+        };
         let bounds = &cfg.matches;
         let (min_ms, max_ms) = (
             u64::try_from(bounds.min_tick_interval.as_millis())
@@ -793,6 +884,8 @@ impl MatchService {
             victory_condition: request
                 .victory_condition
                 .map(|v| v.chars().filter(|c| !c.is_control()).take(64).collect()),
+            join_policy,
+            join_code: (join_policy == JoinPolicy::Invite && !request.demo).then(new_join_code),
         };
         let profile = Arc::new(profile);
         let build_profile = Arc::clone(&profile);

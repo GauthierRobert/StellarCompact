@@ -35,6 +35,38 @@ pub fn tint_of(index: usize) -> &'static str {
     TINTS[index % TINTS.len()]
 }
 
+/// Who may take a seat of a match (fixed at creation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JoinPolicy {
+    /// Any authenticated principal may take a free seat.
+    Open,
+    /// Only the creator, or a principal presenting the match's join code.
+    #[default]
+    Invite,
+}
+
+impl JoinPolicy {
+    /// The wire name (`open` | `invite`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Invite => "invite",
+        }
+    }
+
+    /// Parses a wire name, case-insensitively.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "open" => Some(Self::Open),
+            "invite" => Some(Self::Invite),
+            _ => None,
+        }
+    }
+}
+
 /// Creation parameters, stored verbatim in the game row.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,6 +92,14 @@ pub struct MatchParams {
     /// Informational only: the active victory condition lives in the balance profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub victory_condition: Option<String>,
+    /// Who may take a seat. Absent in rows written before join policies existed, which are
+    /// `invite` (creator only: they have no code).
+    #[serde(default)]
+    pub join_policy: JoinPolicy,
+    /// The secret an invitee presents to take a seat of an `invite` match. Server-side only:
+    /// it is returned to the creator, never part of a public payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_code: Option<String>,
 }
 
 fn default_galaxy_shape() -> String {
@@ -102,6 +142,10 @@ pub struct MatchMeta {
     pub created_by: Option<String>,
     /// Whether this is the demo match.
     pub demo: bool,
+    /// Who may take a seat.
+    pub join_policy: JoinPolicy,
+    /// The invite secret (never serialised into a public payload).
+    pub join_code: Option<String>,
     /// Lane network, adjacency and star positions.
     pub scene: MatchScene,
 }
@@ -140,6 +184,8 @@ impl MatchMeta {
             tick_interval: Duration::from_millis(params.tick_interval_ms.max(1)),
             created_by: params.created_by.clone(),
             demo: params.demo,
+            join_policy: params.join_policy,
+            join_code: params.join_code.clone(),
             scene,
         }
     }
@@ -206,6 +252,41 @@ pub struct GameSummaryDto {
     pub galaxy_shape: &'static str,
     /// The galaxy's geometry, so a client needs no table of shapes.
     pub galaxy: GalaxyDto,
+    /// Who may take a seat (`open` | `invite`).
+    pub join_policy: &'static str,
+}
+
+/// `201` body of `POST /api/games`: the summary plus, once, the invite secret.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedMatchDto {
+    /// The new match.
+    #[serde(flatten)]
+    pub summary: GameSummaryDto,
+    /// The join code of an `invite` match (absent for `open`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub join_code: Option<String>,
+}
+
+/// `GET /api/games/{id}/access`: what the caller may do with a match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchAccessDto {
+    /// The game id.
+    pub game_id: String,
+    /// `open` | `invite`.
+    pub join_policy: &'static str,
+    /// Whether a first-time attach is still possible (the match has not started).
+    pub joinable: bool,
+    /// Whether Sovereign configuration is frozen (first start until `CONCLUDED`).
+    pub directives_locked: bool,
+    /// Whether the caller created the match.
+    pub is_creator: bool,
+    /// Whether the caller may start/pause/resume it.
+    pub can_control: bool,
+    /// The invite secret — only for the creator or an operator of an `invite` match.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub join_code: Option<String>,
 }
 
 /// The geometry of a match's galaxy (`GameSummary.galaxy`).
@@ -917,6 +998,7 @@ impl PublishedMatch {
             size: meta.size.name().to_owned(),
             galaxy_shape: meta.shape.name(),
             galaxy: GalaxyDto::of(meta.shape),
+            join_policy: meta.join_policy.name(),
         }
     }
 

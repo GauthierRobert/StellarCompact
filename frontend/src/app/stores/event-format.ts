@@ -35,11 +35,15 @@ export function eventCategory(e: PublicEvent): EventCategory {
       return 'battle';
     case 'SystemCaptured':
     case 'ColonyFounded':
+    case 'PlanetTerraformed':
       return 'capture';
     case 'RouteEstablished':
     case 'RouteRaided':
+    case 'RouteBlockaded':
+    case 'TradeCompleted':
       return 'route';
     case 'VictoryAchieved':
+    case 'VictoryImminent':
       return 'victory';
     case 'FactionEliminated':
       return 'elim';
@@ -77,6 +81,14 @@ export function eventTypeLabel(e: PublicEvent): string {
       return 'CONTACT';
     case 'TechUnlocked':
       return 'TECH';
+    case 'RouteBlockaded':
+      return 'BLOCKADE';
+    case 'TradeCompleted':
+      return 'TRADE';
+    case 'PlanetTerraformed':
+      return 'TERRAFORM';
+    case 'VictoryImminent':
+      return 'CLOSING IN';
     default:
       // Unknown kind from a newer server: show it rather than hide the event.
       return String(e.type).toUpperCase();
@@ -109,6 +121,12 @@ export function eventDetail(e: PublicEvent, nameOf: FactionNameLookup = identity
       return p1 ? `${p0} raided ${p1}` : p0;
     case 'FirstContact':
       return `${p0} met ${p1 ?? '?'}`;
+    case 'RouteBlockaded':
+      return p1 ? `${p0} blockades ${p1}` : p0;
+    case 'TradeCompleted':
+      return `${p0} + ${p1 ?? '?'}`;
+    case 'PlanetTerraformed':
+      return `${sys} by ${p0}`;
     default:
       return p0;
   }
@@ -161,6 +179,14 @@ export function eventSentence(e: PublicEvent, nameOf: FactionNameLookup = identi
       return b ? `${a} made first contact with ${b}` : `${a} made first contact`;
     case 'TechUnlocked':
       return `${a} unlocked a new technology`;
+    case 'RouteBlockaded':
+      return `${a} blockaded a trade route${b ? ` of ${b}` : ''}${sys ? ` at ${sys}` : ''}`;
+    case 'TradeCompleted':
+      return b ? `${a} and ${b} completed a trade` : `${a} completed a trade`;
+    case 'PlanetTerraformed':
+      return `${a} terraformed a planet${sys ? ` at ${sys}` : ''}`;
+    case 'VictoryImminent':
+      return `${a} is closing in on victory`;
     default:
       return `${humanize(String(e.type))}: ${e.parties.map(nameOf).join(', ') || '—'}`;
   }
@@ -175,6 +201,7 @@ export function isMilestone(e: PublicEvent): boolean {
     case 'VictoryAchieved':
     case 'AllianceFormed':
     case 'TreatyBroken':
+    case 'VictoryImminent':
       return true;
     default:
       return false;

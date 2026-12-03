@@ -20,6 +20,19 @@ export interface OwnedPlanetView {
   readonly id: string;
   readonly slotsTotal: number;
   readonly freeSlots: number;
+  /** Biome name (`TERRAN`, `ARID`…); null from a server that predates it. */
+  readonly biome: string | null;
+  /** The planet carries a Terraformer (in any build status). */
+  readonly hasTerraformer: boolean;
+  /** A `Terraform` order would be accepted right now (cost aside). */
+  readonly terraformReady: boolean;
+  /** The biome the next terraform step yields; null at the top of the ladder. */
+  readonly terraformsTo: string | null;
+}
+/** One building type of a system with how many it carries (any build status). */
+export interface BuildingCount {
+  readonly kind: string;
+  readonly count: number;
 }
 export interface OwnSystemView {
   readonly id: string;
@@ -27,6 +40,8 @@ export interface OwnSystemView {
   readonly hasShipyard: boolean;
   readonly hasActiveShipyard: boolean;
   readonly laneNeighbours: readonly string[];
+  /** Buildings of the system by type, sorted by type name. Empty when none. */
+  readonly buildings: readonly BuildingCount[];
 }
 export interface OwnFleetView {
   readonly id: string;
@@ -36,6 +51,72 @@ export interface OwnFleetView {
   readonly totalShips: number;
   readonly idle: boolean;
   readonly laneNeighbours: readonly string[];
+  /** The fleet has the striking power to capture a system. */
+  readonly canCapture: boolean;
+  /** The fleet's attack power (0 for unarmed hulls). */
+  readonly strength: number;
+}
+/** A hull in one of the owner's shipyard queues. */
+export interface ShipBuildView {
+  readonly id: string;
+  readonly system: string;
+  readonly shipSpec: string;
+  /** Ticks until it launches; 0 = docked, waiting for a fleet slot. */
+  readonly remainingTicks: number;
+}
+/** One of the owner's own routes. */
+export interface OwnRouteView {
+  readonly id: string;
+  readonly systemA: string;
+  readonly systemB: string;
+  /** `ACTIVE` | `BLOCKADED` | `SUSPENDED`. */
+  readonly status: string;
+  readonly volume: number;
+}
+/** An enemy route one of the owner's fleets can strike. */
+export interface SightedRouteView {
+  readonly id: string;
+  readonly owner: string;
+  readonly at: string;
+  readonly status: string;
+  readonly viaFleet: string;
+}
+/** A directed trade offer the owner made or received, with both legs. */
+export interface TradeOfferView {
+  readonly id: string;
+  readonly from: string;
+  readonly to: string;
+  readonly give: Stockpiles;
+  readonly receive: Stockpiles;
+  readonly expiresTick: number | null;
+}
+/** One of the owner's resting market orders. */
+export interface MarketOrderView {
+  readonly id: string;
+  readonly hub: string;
+  /** `BUY` | `SELL`. */
+  readonly side: string;
+  readonly resource: string;
+  readonly quantity: number;
+  readonly price: number;
+  readonly expiresTick: number | null;
+}
+/** A running victory hold (public knowledge). */
+export interface VictoryHoldView {
+  readonly kind: string;
+  readonly holders: readonly string[];
+  readonly sinceTick: number;
+}
+/** The part of the `rules` price list the UI shows; null without a profile. */
+export interface RulesView {
+  readonly victoryCondition: string;
+  readonly victoryHoldTicks: number;
+  readonly shipQueuePerSystem: number;
+  readonly fleetSlotsFree: number;
+  readonly routeSlotsFree: number;
+  readonly offerSlotsFree: number;
+  readonly orderSlotsFree: number;
+  readonly marketCurrency: string;
 }
 export interface NeighbourView {
   readonly systemId: string;
@@ -43,6 +124,8 @@ export interface NeighbourView {
   readonly roughStrength: number;
   readonly lastSeenTick: number;
   readonly colonisable: boolean;
+  /** The owner has surveyed the system itself (an `Explore` would be rejected). */
+  readonly surveyed: boolean;
 }
 export interface TreatyView {
   readonly id: string;
@@ -82,6 +165,14 @@ export interface OwnerView {
   readonly pendingOffers: readonly OfferView[];
   readonly inbox: readonly InboxMessage[];
   readonly atWarWith: readonly string[];
+  readonly shipBuilds: readonly ShipBuildView[];
+  readonly routes: readonly OwnRouteView[];
+  readonly sightedRoutes: readonly SightedRouteView[];
+  readonly tradeOffers: readonly TradeOfferView[];
+  readonly orders: readonly MarketOrderView[];
+  readonly tradeHubs: readonly string[];
+  readonly victoryHolds: readonly VictoryHoldView[];
+  readonly rules: RulesView | null;
 }
 
 export interface EmpireTotals {
@@ -92,6 +183,42 @@ export interface EmpireTotals {
   readonly fleets: number;
   readonly ships: number;
   readonly shipyards: number;
+  /** Hulls in the shipyard queues. */
+  readonly shipsBuilding: number;
+  /** The owner's own routes. */
+  readonly routes: number;
+}
+
+/** Terraform state of an owned planet in words; null when it has no Terraformer. */
+export interface TerraformState {
+  readonly label: string;
+  /** A `Terraform` order would be accepted now. */
+  readonly ready: boolean;
+}
+
+/** Title-case a wire enum constant for display: `TERRAN` → "Terran". */
+const title = (token: string): string => {
+  const words = token.replace(/[_-]+/g, ' ').trim().toLowerCase();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+};
+
+/**
+ * What the WorldView says about terraforming on a planet. It never guesses a
+ * step in progress: the view only reports whether an order is legal now and
+ * which biome the next step yields.
+ */
+export function terraformState(p: OwnedPlanetView): TerraformState | null {
+  if (!p.hasTerraformer) return null;
+  if (p.terraformsTo === null) return { label: 'Fully terraformed', ready: false };
+  const next = title(p.terraformsTo);
+  return p.terraformReady
+    ? { label: `Ready · next ${next}`, ready: true }
+    : { label: `Busy · next ${next}`, ready: false };
+}
+
+/** A system's buildings as "Mine ×2 · Shipyard"; '' when it has none. */
+export function buildingsText(buildings: readonly BuildingCount[]): string {
+  return buildings.map((b) => (b.count > 1 ? `${title(b.kind)} ×${b.count}` : title(b.kind))).join(' · ');
 }
 
 /** Bounded inbox history (messages are delivered exactly once per tick). */
@@ -103,6 +230,21 @@ const arr = (v: unknown): readonly unknown[] => (Array.isArray(v) ? v : []);
 const obj = (v: unknown): Record<string, unknown> =>
   typeof v === 'object' && v !== null ? (v as Record<string, unknown>) : {};
 const strs = (v: unknown): string[] => arr(v).filter((x): x is string => typeof x === 'string');
+const strOrNull = (v: unknown): string | null => (typeof v === 'string' && v !== '' ? v.slice(0, 200) : null);
+const numOrNull = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+/** Most rows kept from any one appended list (the payload is untrusted). */
+const LIST_MAX = 500;
+const rows = (v: unknown): readonly unknown[] => arr(v).slice(0, LIST_MAX);
+const bundle = (v: unknown): Stockpiles => {
+  const o = obj(v);
+  return {
+    energy: num(o['energy']),
+    minerals: num(o['minerals']),
+    food: num(o['food']),
+    tech: num(o['tech']),
+    influence: num(o['influence']),
+  };
+};
 
 /** Parse an untrusted WorldView payload; null when it is not one. */
 export function normalizeOwnerView(raw: unknown): OwnerView | null {
@@ -138,11 +280,20 @@ export function normalizeOwnerView(raw: unknown): OwnerView | null {
             id: str(q['id']),
             slotsTotal: num(q['slotsTotal']),
             freeSlots: num(q['freeSlots']),
+            biome: strOrNull(q['biome']),
+            hasTerraformer: q['hasTerraformer'] === true,
+            terraformReady: q['terraformReady'] === true,
+            terraformsTo: strOrNull(q['terraformsTo']),
           };
         }),
         hasShipyard: o['hasShipyard'] === true,
         hasActiveShipyard: o['hasActiveShipyard'] === true,
         laneNeighbours: strs(o['laneNeighbours']),
+        buildings: Object.entries(obj(o['buildings']))
+          .filter((e): e is [string, number] => typeof e[1] === 'number' && e[1] > 0)
+          .slice(0, 64)
+          .map(([kind, count]) => ({ kind: kind.slice(0, 64), count }))
+          .sort((a, b) => a.kind.localeCompare(b.kind)),
       };
     }),
     ownFleets: arr(r['ownFleets']).map((f) => {
@@ -155,6 +306,8 @@ export function normalizeOwnerView(raw: unknown): OwnerView | null {
         totalShips: num(o['totalShips']),
         idle: o['idle'] === true,
         laneNeighbours: strs(o['laneNeighbours']),
+        canCapture: o['canCapture'] === true,
+        strength: num(o['strength']),
       };
     }),
     neighbours: arr(r['neighbours']).map((n) => {
@@ -165,6 +318,7 @@ export function normalizeOwnerView(raw: unknown): OwnerView | null {
         roughStrength: num(o['roughStrength']),
         lastSeenTick: num(o['lastSeenTick']),
         colonisable: o['colonisable'] === true,
+        surveyed: o['surveyed'] === true,
       };
     }),
     treaties: arr(r['treaties']).map((t) => {
@@ -193,6 +347,79 @@ export function normalizeOwnerView(raw: unknown): OwnerView | null {
       return { from: str(o['from']), text: str(o['text']), tick: num(o['tick'], num(r['tick'])) };
     }),
     atWarWith: strs(r['atWarWith']),
+    shipBuilds: rows(r['shipBuilds']).map((e) => {
+      const o = obj(e);
+      return {
+        id: str(o['id']),
+        system: str(o['system']),
+        shipSpec: str(o['shipSpec']),
+        remainingTicks: Math.max(0, num(o['remainingTicks'])),
+      };
+    }),
+    routes: rows(r['routes']).map((e) => {
+      const o = obj(e);
+      return {
+        id: str(o['id']),
+        systemA: str(o['systemA']),
+        systemB: str(o['systemB']),
+        status: str(o['status'], 'ACTIVE'),
+        volume: num(o['volume']),
+      };
+    }),
+    sightedRoutes: rows(r['sightedRoutes']).map((e) => {
+      const o = obj(e);
+      return {
+        id: str(o['id']),
+        owner: str(o['owner']),
+        at: str(o['at']),
+        status: str(o['status'], 'ACTIVE'),
+        viaFleet: str(o['viaFleet']),
+      };
+    }),
+    tradeOffers: rows(r['tradeOffers']).map((e) => {
+      const o = obj(e);
+      return {
+        id: str(o['id']),
+        from: str(o['from']),
+        to: str(o['to']),
+        give: bundle(o['give']),
+        receive: bundle(o['receive']),
+        expiresTick: numOrNull(o['expiresTick']),
+      };
+    }),
+    orders: rows(r['orders']).map((e) => {
+      const o = obj(e);
+      return {
+        id: str(o['id']),
+        hub: str(o['hub']),
+        side: str(o['side']),
+        resource: str(o['resource']),
+        quantity: num(o['quantity']),
+        price: num(o['price']),
+        expiresTick: numOrNull(o['expiresTick']),
+      };
+    }),
+    tradeHubs: strs(r['tradeHubs']).slice(0, LIST_MAX),
+    victoryHolds: rows(r['victoryHolds']).map((e) => {
+      const o = obj(e);
+      return { kind: str(o['kind']), holders: strs(o['holders']), sinceTick: num(o['sinceTick']) };
+    }),
+    rules: normalizeRules(r['rules']),
+  };
+}
+
+function normalizeRules(raw: unknown): RulesView | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const o = obj(raw);
+  return {
+    victoryCondition: str(o['victoryCondition']),
+    victoryHoldTicks: num(o['victoryHoldTicks']),
+    shipQueuePerSystem: num(o['shipQueuePerSystem']),
+    fleetSlotsFree: num(o['fleetSlotsFree']),
+    routeSlotsFree: num(o['routeSlotsFree']),
+    offerSlotsFree: num(o['offerSlotsFree']),
+    orderSlotsFree: num(o['orderSlotsFree']),
+    marketCurrency: str(o['marketCurrency']),
   };
 }
 
@@ -226,8 +453,20 @@ export class OwnerViewStore {
 
   readonly totals = computed<EmpireTotals>(() => {
     const v = this._view();
-    const t = { systems: 0, planets: 0, slotsTotal: 0, slotsUsed: 0, fleets: 0, ships: 0, shipyards: 0 };
+    const t = {
+      systems: 0,
+      planets: 0,
+      slotsTotal: 0,
+      slotsUsed: 0,
+      fleets: 0,
+      ships: 0,
+      shipyards: 0,
+      shipsBuilding: 0,
+      routes: 0,
+    };
     if (!v) return t;
+    t.shipsBuilding = v.shipBuilds.length;
+    t.routes = v.routes.length;
     t.systems = v.ownSystems.length;
     for (const s of v.ownSystems) {
       if (s.hasActiveShipyard) t.shipyards++;

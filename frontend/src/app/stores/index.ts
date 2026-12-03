@@ -21,6 +21,9 @@ export type { PublicEvent, PublicEventType, TickEvent } from './events.store';
 export { OverlayStore } from './overlay.store';
 export type { SystemOverlay, RouteOverlay, OverlayDelta } from './overlay.store';
 
+export { VictoryStore, normalizeVictory, victoryConditionLabel, victoryRuleText } from './victory.store';
+export type { VictoryRule, VictoryHold, VictoryState, HoldProgress } from './victory.store';
+
 export { SelectionStore } from './selection.store';
 export type {
   ScaleTier,

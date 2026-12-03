@@ -433,11 +433,12 @@ impl MatchService {
         let meta = std::sync::Arc::clone(&live.meta);
         let faction = seat.faction.clone();
         blocking(move || {
-            WorldViewBuilder::build(
+            WorldViewBuilder::build_with_profile(
                 &published.state,
                 &meta.scene.adjacency,
                 &faction,
                 published.inbox.for_recipient(&faction),
+                &meta.profile,
             )
         })
         .await?

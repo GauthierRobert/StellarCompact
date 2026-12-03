@@ -1,13 +1,13 @@
 import { ChangeDetectionStrategy, Component, computed, inject } from '@angular/core';
 import { FactionStore } from '../../stores/faction.store';
-import { OverlayStore } from '../../stores/overlay.store';
 import { OwnerViewStore } from '../../stores/owner-view.store';
-import { humanize, reputation } from '../../util/format';
+import { bundleText, compact, humanize, inTicks, reputation } from '../../util/format';
 import { systemName } from '../../util/system-names';
 
 /**
- * `/empire/trade` — diplomacy & trade: treaties, pending offers, the public
- * reputation ledger, the owner's trade routes (public overlay) and the inbox.
+ * `/empire/trade` — diplomacy & trade: treaties, open trade offers (both legs),
+ * the owner's market orders and trade routes, the public reputation ledger and
+ * the inbox. Everything is the owner's own WorldView.
  */
 @Component({
   selector: 'app-empire-diplomacy',
@@ -31,17 +31,18 @@ import { systemName } from '../../util/system-names';
         </section>
 
         <section class="sc-panel sc-panel--solid" aria-labelledby="dp-of">
-          <h2 class="sc-head" id="dp-of">Offers addressed to you<span class="sc-head-rule"></span><span class="sc-num">{{ offers().length }}</span></h2>
+          <h2 class="sc-head" id="dp-of">Trade offers<span class="sc-head-rule"></span><span class="sc-num">{{ offers().length }}</span></h2>
           <ul class="sc-list">
             @for (o of offers(); track o.id) {
               <li class="sc-row" [title]="o.id">
                 <span class="sc-swatch" [style.background]="o.colour"></span>
-                <span class="sc-row-main"><span class="sc-truncate">From {{ o.from }}</span>
+                <span class="sc-row-main"><span class="sc-truncate">{{ o.incoming ? 'From' : 'To' }} {{ o.who }}</span>
+                  @if (o.terms) { <span class="sc-row-sub terms">{{ o.terms }}</span> }
                   <span class="sc-row-sub">{{ o.expires }}</span></span>
-                <span class="sc-chip sc-chip--info">Pending</span>
+                <span class="sc-chip" [class.sc-chip--info]="o.incoming">{{ o.incoming ? 'Received' : 'Sent' }}</span>
               </li>
             } @empty {
-              <li class="sc-empty sc-empty--compact">No pending offers. Your Sovereign answers offers itself — you only watch.</li>
+              <li class="sc-empty sc-empty--compact">No open trade offers. Your Sovereign makes and answers offers itself — you only watch.</li>
             }
           </ul>
         </section>
@@ -63,12 +64,30 @@ import { systemName } from '../../util/system-names';
           <h2 class="sc-head" id="dp-rt">Trade routes<span class="sc-head-rule"></span><span class="sc-num">{{ routes().length }}</span></h2>
           <ul class="sc-list">
             @for (r of routes(); track r.id) {
-              <li class="sc-row">
-                <span class="sc-row-main sc-truncate">{{ r.from }} ⇄ {{ r.to }}</span>
-                @if (r.contested) { <span class="sc-chip sc-chip--bad">Contested</span> }
+              <li class="sc-row" [title]="r.id">
+                <span class="sc-row-main"><span class="sc-truncate">{{ r.from }} ⇄ {{ r.to }}</span>
+                  <span class="sc-row-sub">Volume {{ r.volume }}</span></span>
+                <span class="sc-chip" [class.sc-chip--good]="r.status === 'ACTIVE'" [class.sc-chip--bad]="r.status === 'BLOCKADED'"
+                  [class.sc-chip--warn]="r.status === 'SUSPENDED'">{{ r.statusLabel }}</span>
               </li>
             } @empty {
-              <li class="sc-empty sc-empty--compact">No active trade routes touch your systems.</li>
+              <li class="sc-empty sc-empty--compact">Your Sovereign runs no trade routes.</li>
+            }
+          </ul>
+          @if (routeSlots(); as s) { <p class="foot">{{ s }}</p> }
+        </section>
+
+        <section class="sc-panel sc-panel--solid" aria-labelledby="dp-or">
+          <h2 class="sc-head" id="dp-or">Market orders<span class="sc-head-rule"></span><span class="sc-num">{{ orders().length }}</span></h2>
+          <ul class="sc-list">
+            @for (o of orders(); track o.id) {
+              <li class="sc-row" [title]="o.id">
+                <span class="sc-row-main"><span class="sc-truncate">{{ o.what }}</span>
+                  <span class="sc-row-sub">At {{ o.hub }} · {{ o.expires }}</span></span>
+                <span class="sc-chip" [class.sc-chip--good]="o.sell" [class.sc-chip--info]="!o.sell">{{ o.sell ? 'Sell' : 'Buy' }}</span>
+              </li>
+            } @empty {
+              <li class="sc-empty sc-empty--compact">{{ ordersEmpty() }}</li>
             }
           </ul>
         </section>
@@ -104,13 +123,22 @@ import { systemName } from '../../util/system-names';
       .text {
         overflow-wrap: anywhere;
       }
+      .terms {
+        color: var(--sc-text-dim);
+        overflow-wrap: anywhere;
+      }
+      .foot {
+        padding: 8px 14px 12px;
+        border-top: 1px solid var(--sc-border);
+        font-size: var(--fs-micro);
+        color: var(--sc-text-faint);
+      }
     `,
   ],
 })
 export class EmpireDiplomacyComponent {
   private readonly store = inject(OwnerViewStore);
   private readonly factions = inject(FactionStore);
-  private readonly overlay = inject(OverlayStore);
 
   protected readonly view = this.store.view;
 
@@ -135,20 +163,67 @@ export class EmpireDiplomacyComponent {
       };
     });
   });
+  private expiry(expiresTick: number | null): string {
+    if (expiresTick === null) return 'No expiry';
+    const left = expiresTick - (this.view()?.tick ?? 0);
+    return left > 0 ? `Expires ${inTicks(left)}` : 'Expiring now';
+  }
+
+  /**
+   * Open offers either way, with both legs. A server that predates
+   * `tradeOffers` only lists the received ones (`pendingOffers`, no terms).
+   */
   protected readonly offers = computed(() => {
     const v = this.view();
     this.factions.factions();
-    return (v?.pendingOffers ?? []).map((o) => {
+    if (!v) return [];
+    if (v.tradeOffers.length > 0) {
+      return v.tradeOffers.map((o) => {
+        const incoming = o.to === v.self.id;
+        const other = this.who(incoming ? o.from : o.to);
+        // Always from the owner's side of the table.
+        const [youGive, youGet] = incoming ? [o.receive, o.give] : [o.give, o.receive];
+        return {
+          id: o.id,
+          incoming,
+          who: other.name,
+          colour: other.colour,
+          terms: `You give ${bundleText(youGive)} · you get ${bundleText(youGet)}`,
+          expires: this.expiry(o.expiresTick),
+        };
+      });
+    }
+    return v.pendingOffers.map((o) => {
       const from = this.who(o.from);
-      const left = o.expiresTick === null ? null : o.expiresTick - (v?.tick ?? 0);
       return {
         id: o.id,
-        from: from.name,
+        incoming: true,
+        who: from.name,
         colour: from.colour,
-        expires: left === null ? 'No expiry' : left > 0 ? `Expires in ${left} ${left === 1 ? 'tick' : 'ticks'}` : 'Expiring now',
+        terms: '',
+        expires: this.expiry(o.expiresTick),
       };
     });
   });
+  protected readonly orders = computed(() => {
+    const v = this.view();
+    const currency = v?.rules?.marketCurrency ? humanize(v.rules.marketCurrency) : '';
+    return (v?.orders ?? []).map((o) => ({
+      id: o.id,
+      sell: o.side === 'SELL',
+      what:
+        `${compact(o.quantity)} ${humanize(o.resource)} at ${Math.round(o.price * 100) / 100}` +
+        (currency ? ` ${currency} each` : ' each'),
+      hub: systemName(o.hub),
+      expires: this.expiry(o.expiresTick),
+    }));
+  });
+  /** Why the book is empty: no hub in reach, or simply no orders. */
+  protected readonly ordersEmpty = computed(() =>
+    (this.view()?.tradeHubs.length ?? 0) > 0
+      ? 'No orders resting on a market book.'
+      : 'No market hub in reach — orders need your own hub or a trade partner\u2019s.',
+  );
   protected readonly reps = computed(() => {
     const v = this.view();
     this.factions.factions();
@@ -160,17 +235,21 @@ export class EmpireDiplomacyComponent {
       text: reputation(r.reputation),
     }));
   });
-  protected readonly routes = computed(() => {
-    const own = new Set((this.view()?.ownSystems ?? []).map((s) => s.id));
-    return this.overlay
-      .activeRoutes()
-      .filter((r) => own.has(r.fromSystemId) || own.has(r.toSystemId))
-      .map((r) => ({
-        id: r.routeId,
-        from: systemName(r.fromSystemId),
-        to: systemName(r.toSystemId),
-        contested: r.kind === 'contested',
-      }));
+  protected readonly routes = computed(() =>
+    (this.view()?.routes ?? []).map((r) => ({
+      id: r.id,
+      from: systemName(r.systemA),
+      to: systemName(r.systemB),
+      status: r.status,
+      statusLabel: humanize(r.status),
+      volume: Math.round(r.volume * 10) / 10,
+    })),
+  );
+  protected readonly routeSlots = computed(() => {
+    const r = this.view()?.rules;
+    if (!r) return '';
+    const free = r.routeSlotsFree;
+    return free > 0 ? `${free} more ${free === 1 ? 'route' : 'routes'} can be opened` : 'Route limit reached';
   });
   protected readonly inbox = computed(() => {
     this.factions.factions();

@@ -15,6 +15,7 @@ import { FactionStore } from './faction.store';
 import { OverlayStore, type SystemOverlay } from './overlay.store';
 import { OwnerViewStore } from './owner-view.store';
 import { SelectionStore } from './selection.store';
+import { VictoryStore } from './victory.store';
 
 /** Poll cadence for the public roster / summary (scores move every tick). */
 export const SESSION_POLL_MS = 4000;
@@ -46,6 +47,7 @@ export class MatchSessionStore {
   private readonly overlay = inject(OverlayStore);
   private readonly ownerView = inject(OwnerViewStore);
   private readonly selection = inject(SelectionStore);
+  private readonly victory = inject(VictoryStore);
 
   private readonly _gameId = signal<string>('');
   private readonly _mode = signal<'live' | 'replay' | null>(null);
@@ -224,6 +226,7 @@ export class MatchSessionStore {
     this.factions.reset();
     this.overlay.reset();
     this.ownerView.reset();
+    this.victory.reset();
     this.selection.clearSelection();
     this._gameId.set('');
     this._mode.set(null);
@@ -299,6 +302,7 @@ export class MatchSessionStore {
   /** Summary + roster (+ leaderboard for legacy readers). Feeds the FactionStore. */
   private async refreshPublic(gameId: string, epoch: number): Promise<void> {
     void this.rest.fetchGameSummary(gameId);
+    void this.refreshVictory(gameId, epoch);
     try {
       const rows = await this.rest.fetchFactions(gameId);
       if (epoch !== this.epoch) return;
@@ -324,6 +328,20 @@ export class MatchSessionStore {
       }
     } catch {
       // loadError is raised by fetchGameSummary; keep the last known roster.
+    }
+  }
+
+  /**
+   * The public victory rule and its running hold timers (`GET …/state`). In
+   * replay only the rule is kept: the timers describe the live head, not the
+   * replay cursor.
+   */
+  private async refreshVictory(gameId: string, epoch: number): Promise<void> {
+    try {
+      const state = await this.rest.fetchSpectatorState(gameId);
+      if (epoch === this.epoch) this.victory.apply(state['victory'], !this.isReplay());
+    } catch {
+      // Keep the last known rule; the summary poll surfaces an unreachable server.
     }
   }
 

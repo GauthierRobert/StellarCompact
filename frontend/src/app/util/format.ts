@@ -51,6 +51,27 @@ export function humanize(token: string | null | undefined): string {
   return spaced.charAt(0).toUpperCase() + spaced.slice(1);
 }
 
+/**
+ * A resource bundle as a short list of its non-zero parts:
+ * `{ minerals: 10, food: 2.5 }` → "10 Minerals · 2.5 Food"; "Nothing" when empty.
+ */
+export function bundleText(bundle: Readonly<Record<string, number>> | null | undefined): string {
+  if (!bundle) return 'Nothing';
+  const parts: string[] = [];
+  for (const [key, value] of Object.entries(bundle)) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value === 0) continue;
+    const shown = Math.abs(value) >= 1000 ? compact(value) : String(Math.round(value * 10) / 10);
+    parts.push(`${shown} ${humanize(key)}`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : 'Nothing';
+}
+
+/** "in 3 ticks" / "in 1 tick" / "now" for a tick count. */
+export function inTicks(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return 'now';
+  return `in ${n} ${n === 1 ? 'tick' : 'ticks'}`;
+}
+
 /** Reputation with explicit sign, one decimal at most. */
 export function reputation(v: number): string {
   if (!Number.isFinite(v)) return '—';

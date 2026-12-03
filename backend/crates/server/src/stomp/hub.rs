@@ -129,6 +129,8 @@ struct SessionShared {
     consecutive_drops: AtomicU32,
     kick: CancellationToken,
     kick_reason: OnceLock<KickReason>,
+    /// The match the session was opened for; scopes user-queue delivery.
+    scope: Option<Arc<str>>,
 }
 
 #[derive(Clone)]
@@ -233,6 +235,21 @@ impl Hub {
     /// # Errors
     /// [`HubFull`] when `max_sessions` sessions are already registered.
     pub fn register(&self, principal: Option<&str>) -> Result<HubSession, HubFull> {
+        self.register_scoped(principal, None)
+    }
+
+    /// [`Hub::register`] for a session bound to one match (`scope`, the game id pinned at the
+    /// handshake). A scoped publish ([`Hub::publish_to_user_in`]) reaches only sessions
+    /// registered with the same scope, so two matches that reuse a seat id never share a
+    /// user queue.
+    ///
+    /// # Errors
+    /// [`HubFull`] when `max_sessions` sessions are already registered.
+    pub fn register_scoped(
+        &self,
+        principal: Option<&str>,
+        scope: Option<&str>,
+    ) -> Result<HubSession, HubFull> {
         let max = self.inner.config.max_sessions as u64;
         self.inner
             .sessions
@@ -249,6 +266,7 @@ impl Hub {
             consecutive_drops: AtomicU32::new(0),
             kick: CancellationToken::new(),
             kick_reason: OnceLock::new(),
+            scope: scope.map(Arc::from),
         });
         Ok(HubSession {
             hub: self.clone(),
@@ -307,6 +325,31 @@ impl Hub {
         // The client subscribed to (and expects) the `/user`-prefixed destination.
         let visible = format!("{USER_PREFIX}{destination}");
         self.fan_out(subscribers, &visible, &payload, delivery)
+    }
+
+    /// Publishes to one user's queue **within one match** with [`Delivery::BestEffort`]:
+    /// only sessions registered with exactly `principal` *and* `scope`
+    /// ([`Hub::register_scoped`]) that subscribed to `/user` + `destination` receive it.
+    /// This is how owner views are sent: seat ids repeat across matches, so the
+    /// principal + destination pair alone does not identify a match.
+    pub fn publish_to_user_in(
+        &self,
+        principal: &str,
+        scope: &str,
+        destination: &str,
+        payload: Bytes,
+    ) -> PublishOutcome {
+        let routes = self.routes();
+        let Some(subscribers) = routes.users.get(principal).and_then(|d| d.get(destination)) else {
+            return PublishOutcome::default();
+        };
+        let scoped: Vec<Subscriber> = subscribers
+            .iter()
+            .filter(|s| s.session.scope.as_deref() == Some(scope))
+            .cloned()
+            .collect();
+        let visible = format!("{USER_PREFIX}{destination}");
+        self.fan_out(&scoped, &visible, &payload, Delivery::BestEffort)
     }
 
     fn fan_out(
@@ -395,6 +438,19 @@ impl Hub {
             .get(principal)
             .and_then(|d| d.get(destination))
             .is_some_and(|s| !s.is_empty())
+    }
+
+    /// [`Hub::has_user_subscriber`] restricted to sessions bound to the match `scope`.
+    #[must_use]
+    pub fn has_user_subscriber_in(&self, principal: &str, scope: &str, destination: &str) -> bool {
+        self.routes()
+            .users
+            .get(principal)
+            .and_then(|d| d.get(destination))
+            .is_some_and(|subs| {
+                subs.iter()
+                    .any(|s| s.session.scope.as_deref() == Some(scope))
+            })
     }
 
     /// Current counters.
@@ -717,6 +773,38 @@ mod tests {
         assert!(next_text(&mut anon).is_none());
         assert_eq!(
             hub.publish_to_user("carol", "/queue/faction/f1/view", json("{}"))
+                .delivered,
+            0
+        );
+    }
+
+    #[test]
+    fn scoped_user_queue_reaches_only_sessions_of_that_match() {
+        // One principal owns seat `f1` in two matches: each session must see only its match.
+        let hub = hub(8, 4);
+        let mut in_a = hub.register_scoped(Some("alice"), Some("game-a")).unwrap();
+        let mut in_b = hub.register_scoped(Some("alice"), Some("game-b")).unwrap();
+        let mut unbound = hub.register(Some("alice")).unwrap();
+        let mut bob_a = hub.register_scoped(Some("bob"), Some("game-a")).unwrap();
+        for s in [&mut in_a, &mut in_b, &mut unbound, &mut bob_a] {
+            s.subscribe("v", "/user/queue/faction/f1/view").unwrap();
+        }
+
+        assert!(hub.has_user_subscriber_in("alice", "game-a", "/queue/faction/f1/view"));
+        assert!(!hub.has_user_subscriber_in("alice", "game-c", "/queue/faction/f1/view"));
+        let outcome =
+            hub.publish_to_user_in("alice", "game-a", "/queue/faction/f1/view", json("{}"));
+        assert_eq!(outcome.delivered, 1);
+        let text = next_text(&mut in_a).unwrap();
+        assert!(
+            text.contains("\ndestination:/user/queue/faction/f1/view\n"),
+            "{text}"
+        );
+        assert!(next_text(&mut in_b).is_none());
+        assert!(next_text(&mut unbound).is_none());
+        assert!(next_text(&mut bob_a).is_none());
+        assert_eq!(
+            hub.publish_to_user_in("alice", "game-c", "/queue/faction/f1/view", json("{}"))
                 .delivered,
             0
         );

@@ -25,6 +25,8 @@ import { reputation } from '../../util/format';
               <div class="sc-stat"><span class="sc-stat-value">{{ t().shipyards }}</span><span class="sc-stat-label">Shipyards</span></div>
               <a class="sc-stat link" routerLink="fleets"><span class="sc-stat-value">{{ t().fleets }}</span><span class="sc-stat-label">Fleets</span></a>
               <a class="sc-stat link" routerLink="fleets"><span class="sc-stat-value">{{ t().ships }}</span><span class="sc-stat-label">Ships</span></a>
+              <a class="sc-stat link" routerLink="fleets"><span class="sc-stat-value">{{ t().shipsBuilding }}</span><span class="sc-stat-label">Hulls in yards</span></a>
+              <a class="sc-stat link" routerLink="trade"><span class="sc-stat-value">{{ t().routes }}</span><span class="sc-stat-label">Trade routes</span></a>
             </div>
             <div class="build">
               <span class="sc-caption">Building slots in use</span>
@@ -42,7 +44,8 @@ import { reputation } from '../../util/format';
               <div class="sc-stat"><span class="sc-stat-value">{{ rep(v.self.reputation) }}</span><span class="sc-stat-label">Reputation</span></div>
               <a class="sc-stat link" routerLink="wars" [class.alert]="v.atWarWith.length > 0"><span class="sc-stat-value">{{ v.atWarWith.length }}</span><span class="sc-stat-label">Wars</span></a>
               <a class="sc-stat link" routerLink="trade"><span class="sc-stat-value">{{ activeTreaties() }}</span><span class="sc-stat-label">Treaties</span></a>
-              <a class="sc-stat link" routerLink="trade"><span class="sc-stat-value">{{ v.pendingOffers.length }}</span><span class="sc-stat-label">Offers</span></a>
+              <a class="sc-stat link" routerLink="trade"><span class="sc-stat-value">{{ offers() }}</span><span class="sc-stat-label">Open offers</span></a>
+              <a class="sc-stat link" routerLink="trade"><span class="sc-stat-value">{{ v.orders.length }}</span><span class="sc-stat-label">Market orders</span></a>
               <a class="sc-stat link" routerLink="tech"><span class="sc-stat-value">{{ v.self.techKnown.length }}</span><span class="sc-stat-label">Techs known</span></a>
               <div class="sc-stat"><span class="sc-stat-value">{{ v.neighbours.length }}</span><span class="sc-stat-label">Systems in sight</span></div>
             </div>
@@ -106,6 +109,11 @@ export class EmpireOverviewComponent {
   protected readonly activeTreaties = computed(
     () => this.view()?.treaties.filter((x) => x.status === 'ACTIVE').length ?? 0,
   );
+  /** Open trade offers either way (older servers only list the received ones). */
+  protected readonly offers = computed(() => {
+    const v = this.view();
+    return v ? Math.max(v.tradeOffers.length, v.pendingOffers.length) : 0;
+  });
   protected readonly myEvents = computed(() => {
     const me = this.session.mySeat();
     this.factions.factions();

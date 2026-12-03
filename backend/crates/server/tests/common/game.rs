@@ -40,11 +40,59 @@ pub fn database_url() -> Option<String> {
         .filter(|url| !url.trim().is_empty())
 }
 
-/// An isolated, migrated schema of the test database.
+/// An isolated, migrated schema of the test database. The schema is dropped when the last
+/// clone goes away, so keep one alive for as long as anything uses the schema (`App` does).
 #[derive(Debug, Clone)]
 pub struct TestSchema {
     pub url: String,
     pub schema: String,
+    _guard: Arc<SchemaGuard>,
+}
+
+/// Drops the schema on teardown. A panicking (failed) test leaves its schema behind for
+/// inspection, as the persistence tests do.
+#[derive(Debug)]
+struct SchemaGuard {
+    url: String,
+    schema: String,
+}
+
+impl Drop for SchemaGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let (url, schema) = (self.url.clone(), self.schema.clone());
+        // Its own thread and runtime: `drop` is synchronous and usually runs on a worker of
+        // the test's runtime. Pools still open on the schema are fine — the drop waits (at
+        // most `lock_timeout`) for a transaction in flight.
+        let worker = std::thread::spawn(move || -> Result<(), String> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            runtime.block_on(async {
+                use sqlx::Connection as _;
+                let mut admin = sqlx::PgConnection::connect(&url)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                sqlx::query("SET lock_timeout = '15s'")
+                    .execute(&mut admin)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+                    .execute(&mut admin)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                admin.close().await.map_err(|e| e.to_string())
+            })
+        });
+        match worker.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => eprintln!("could not drop test schema {}: {error}", self.schema),
+            Err(_) => eprintln!("could not drop test schema {}", self.schema),
+        }
+    }
 }
 
 impl TestSchema {
@@ -61,7 +109,15 @@ impl TestSchema {
             .await
             .expect("create the test schema");
         admin.close().await;
-        Some(Self { url, schema })
+        let guard = Arc::new(SchemaGuard {
+            url: url.clone(),
+            schema: schema.clone(),
+        });
+        Some(Self {
+            url,
+            schema,
+            _guard: guard,
+        })
     }
 
     /// A fresh pool on the schema (migrated on first use).
@@ -144,6 +200,8 @@ impl Reply {
 pub struct App {
     pub router: Router,
     pub state: AppState,
+    /// Keeps the Postgres schema the app runs on alive (dropped with the last clone).
+    _schema: Option<TestSchema>,
 }
 
 impl App {
@@ -151,6 +209,7 @@ impl App {
         Self {
             router: build_router(state.clone()),
             state,
+            _schema: None,
         }
     }
 
@@ -172,12 +231,14 @@ impl App {
 
     pub async fn on_schema(schema: &TestSchema, settings: Settings) -> Self {
         let store = schema.store(&settings).await;
-        Self::new(
+        let mut app = Self::new(
             AppState::builder(settings)
                 .store(store)
                 .build()
                 .expect("valid settings"),
-        )
+        );
+        app._schema = Some(schema.clone());
+        app
     }
 
     pub fn token(&self, user: &str) -> String {

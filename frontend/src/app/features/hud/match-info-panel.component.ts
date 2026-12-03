@@ -2,6 +2,7 @@ import { ChangeDetectionStrategy, Component, computed, inject } from '@angular/c
 import { RouterLink } from '@angular/router';
 import { AuthService } from '../../services/auth.service';
 import { MatchSessionStore } from '../../stores/match-session.store';
+import { VictoryStore, victoryConditionLabel, victoryRuleText } from '../../stores/victory.store';
 import { seatTypeLabel, statusChip } from '../../util/status';
 
 /**
@@ -19,7 +20,10 @@ import { seatTypeLabel, statusChip } from '../../util/status';
         @if (session.summary(); as s) {
           <dl class="sc-kv">
             <dt>Status</dt><dd>{{ chip().label }}</dd>
-            <dt>Tick</dt><dd>{{ session.tick() }}</dd>
+            <dt>Tick</dt><dd>{{ session.tick() }}@if (win(); as w) { @if (w.limit > 0) { <span class="sc-faint"> / {{ w.limit }}</span> } }</dd>
+            @if (win(); as w) {
+              <dt>Victory</dt><dd [title]="w.text">{{ w.label }}</dd>
+            }
             <dt>Balance profile</dt><dd>{{ s.balanceProfile }}</dd>
             <dt>Seed</dt><dd [title]="'Seed ' + s.gameSeed">{{ s.gameSeed }}</dd>
             <dt>Match id</dt><dd class="id" [title]="s.gameId">{{ s.gameId }}</dd>
@@ -81,7 +85,18 @@ export class MatchInfoPanelComponent {
   protected readonly session = inject(MatchSessionStore);
   protected readonly auth = inject(AuthService);
   protected readonly seat = seatTypeLabel;
+  private readonly victory = inject(VictoryStore);
   protected readonly chip = computed(() => statusChip(this.session.status()));
+  /** The public victory rule (condition + hard tick limit); null until known. */
+  protected readonly win = computed(() => {
+    const rule = this.victory.rule();
+    if (!rule) return null;
+    return {
+      label: rule.enabled ? victoryConditionLabel(rule.condition) : 'None',
+      text: victoryRuleText(rule),
+      limit: rule.hardTickLimit,
+    };
+  });
   protected readonly canClaim = computed(() => {
     const st = this.session.status();
     return (

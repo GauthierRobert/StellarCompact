@@ -5,7 +5,7 @@ import { map } from 'rxjs';
 import { SystemCatalogService } from '../../services/system-catalog.service';
 import { FactionStore } from '../../stores/faction.store';
 import { MatchSessionStore } from '../../stores/match-session.store';
-import { OwnerViewStore } from '../../stores/owner-view.store';
+import { OwnerViewStore, buildingsText, terraformState } from '../../stores/owner-view.store';
 import { humanize } from '../../util/format';
 import { planetName, planetOrbitOf, starIdOf, systemName } from '../../util/system-names';
 
@@ -28,12 +28,20 @@ import { planetName, planetOrbitOf, starIdOf, systemName } from '../../util/syst
               <dt>Base yield</dt><dd>{{ p.yields }}</dd>
               <dt>Ground / orbital slots</dt><dd>{{ p.split }}</dd>
               <dt>Slots built</dt><dd>{{ p.used }} / {{ p.total }}</dd>
+              <dt>Terraforming</dt>
+              <dd>
+                @if (p.terraform; as t) {
+                  <span class="sc-chip" [class.sc-chip--good]="t.ready">{{ t.label }}</span>
+                } @else {
+                  No terraformer
+                }
+              </dd>
             </dl>
             <span class="sc-meter" role="img" [attr.aria-label]="p.used + ' of ' + p.total + ' slots built'">
               <span [style.width.%]="p.total ? (p.used / p.total) * 100 : 0"></span>
             </span>
             <p class="sc-caption">
-              The Sovereign's view reports how many building slots are in use, not which buildings stand in them.
+              The Sovereign's view reports how many of a planet's slots are in use; buildings are listed per system.
             </p>
           </div>
         </section>
@@ -45,6 +53,7 @@ import { planetName, planetOrbitOf, starIdOf, systemName } from '../../util/syst
               <dt>Star</dt><dd>{{ p.star }}</dd>
               <dt>Your planets here</dt><dd>{{ p.siblings }}</dd>
               <dt>Shipyard</dt><dd>{{ p.shipyard }}</dd>
+              <dt>Buildings</dt><dd>{{ p.buildings || 'None yet' }}</dd>
             </dl>
             <span class="sc-eyebrow">Hyperlanes out</span>
             <ul class="sc-list">
@@ -116,7 +125,13 @@ export class EmpirePlanetDetailComponent {
     return {
       id,
       name: planetName(id),
-      world: d ? `${humanize(d.biome)} · ${humanize(d.size)}` : 'Loading…',
+      world: d
+        ? `${humanize(own.biome ?? d.biome)} · ${humanize(d.size)}`
+        : own.biome
+          ? humanize(own.biome)
+          : 'Loading…',
+      terraform: terraformState(own),
+      buildings: buildingsText(sys.buildings),
       orbit: orbit === null ? '—' : `${orbit + 1} of ${detail?.planets.length ?? '…'}`,
       yields: d
         ? Object.entries(d.baseYields ?? {})

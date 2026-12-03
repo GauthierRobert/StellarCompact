@@ -11,6 +11,7 @@ import { RouterLink } from '@angular/router';
 import { HudSettingsComponent } from '../dashboard/hud-settings.component';
 import { MatchSessionStore } from '../../stores/match-session.store';
 import { OwnerViewStore, RESOURCE_KEYS, type ResourceKey } from '../../stores/owner-view.store';
+import { VictoryStore } from '../../stores/victory.store';
 import { compact, shortId, signed } from '../../util/format';
 import { statusChip } from '../../util/status';
 
@@ -234,6 +235,7 @@ const RES_LABEL: Record<ResourceKey, string> = {
 export class MatchStripComponent implements OnDestroy {
   protected readonly session = inject(MatchSessionStore);
   private readonly ownerView = inject(OwnerViewStore);
+  private readonly victory = inject(VictoryStore);
 
   /** Ask the page to frame the claimed territory. */
   readonly fit = output<void>();
@@ -257,7 +259,12 @@ export class MatchStripComponent implements OnDestroy {
   });
   protected readonly tickTitle = computed(() => {
     const lag = this.session.tickLagMs();
-    return `Tick ${this.session.tick()}` + (lag !== null ? ` · delivered ${lag} ms after it started` : '');
+    const limit = this.victory.rule()?.hardTickLimit ?? 0;
+    return (
+      `Tick ${this.session.tick()}` +
+      (limit > 0 ? ` of at most ${limit}` : '') +
+      (lag !== null ? ` · delivered ${lag} ms after it started` : '')
+    );
   });
 
   protected readonly resources = computed(() => {

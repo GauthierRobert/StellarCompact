@@ -271,10 +271,22 @@ Implemented contract (Rust server, `crates/server/src/matches`). Every response 
   exactly as an uninterrupted run would (same per-tick state hashes); without it matches live in a
   bounded in-memory store and are lost on restart.
 - **State read** (`GET …/state`). Without `requester`: the strictly public `SpectatorView`
-  `{ gameId, tick, status, reputations[ {factionId, reputation} ], factions[ {factionId, name, tint} ] }`
-  — no private faction state at all. With `?requester=factionId`: that faction's fog-filtered
-  `WorldView`, built by the authoritative `WorldViewBuilder`, **only for the verified owner of that
-  seat**: no authenticated principal ⇒ `401`; a principal that does not own the seat (including a
+  `{ gameId, tick, status, reputations[ {factionId, reputation} ], factions[ {factionId, name, tint} ], victory }`
+  — no private faction state at all. `victory` is how the match is won and who is on course to
+  win it: `{ condition, enabled, thresholds{}, holdTicks, hardTickLimit, holds[] }`.
+  `condition` is the profile's active condition (`DOMINATION` | `ECONOMIC` | `DIPLOMATIC` |
+  `SURVIVAL` | `WONDER` | `ASCENSION`) and `enabled` whether it is evaluated; `thresholds` carries
+  that condition's own balance values by config key (`systemPct`; `influenceTarget`,
+  `orTopForTicks`, `orTopMinShare`; `allianceMajorityPct`; `tickLimit`; `stages`;
+  `ascensionRequiredTier`); `holdTicks` is how long the condition must be kept (0: it wins when
+  met); `hardTickLimit` the tick at which the top-scored survivor wins regardless (0: none).
+  `holds[]` lists the running hold timers `{ kind, holders[], sinceTick, heldTicks, requiredTicks }`
+  — `kind` is `CONDITION` (the active condition, announced by `VictoryImminent`) or
+  `INFLUENCE_TOP` (the economic lead); `heldTicks` counts `0..=requiredTicks`; the list is empty
+  when nobody is on course. All of it is balance configuration or already-public knowledge. With `?requester=factionId`: that faction's fog-filtered
+  `WorldView`, built by the authoritative `WorldViewBuilder` with the match's balance profile (so
+  it carries the `rules` price list and every field of `agent-io-schema.md`), **only for the
+  verified owner of that seat**: no authenticated principal ⇒ `401`; a principal that does not own the seat (including a
   seat nobody owns) ⇒ `403`; a `requester` that is not a seat of the match ⇒ `404`.
   🔒 The Java service returned any faction's private view to whoever named it in the query string;
   that hole is closed.

@@ -75,7 +75,78 @@ describe('OwnerViewStore', () => {
     store.apply(view(1, 0));
     expect(store.totals()).toEqual({
       systems: 1, planets: 2, slotsTotal: 9, slotsUsed: 2, fleets: 1, ships: 3, shipyards: 1,
+      shipsBuilding: 0, routes: 0,
     });
+  });
+
+  it('defaults every appended field for a view that predates the new mechanics', () => {
+    const v = normalizeOwnerView(view(1, 0));
+    expect(v?.shipBuilds).toEqual([]);
+    expect(v?.routes).toEqual([]);
+    expect(v?.sightedRoutes).toEqual([]);
+    expect(v?.tradeOffers).toEqual([]);
+    expect(v?.orders).toEqual([]);
+    expect(v?.tradeHubs).toEqual([]);
+    expect(v?.victoryHolds).toEqual([]);
+    expect(v?.rules).toBeNull();
+    expect(v?.ownSystems[0].buildings).toEqual([]);
+    expect(v?.ownSystems[0].ownedPlanets[0]).toEqual({
+      id: 'sys-1-p0', slotsTotal: 6, freeSlots: 4,
+      biome: null, hasTerraformer: false, terraformReady: false, terraformsTo: null,
+    });
+    expect(v?.ownFleets[0].canCapture).toBe(false);
+    expect(v?.ownFleets[0].strength).toBe(0);
+  });
+
+  it('parses the shipyard, route, trade, terraform and victory-hold fields', () => {
+    const raw = view(7, 0, {
+      ownSystems: [
+        {
+          id: 'sys-1',
+          ownedPlanets: [
+            { id: 'sys-1-p0', slotsTotal: 6, freeSlots: 4, biome: 'ARID', hasTerraformer: true, terraformReady: true, terraformsTo: 'TERRAN' },
+          ],
+          hasShipyard: true,
+          hasActiveShipyard: true,
+          laneNeighbours: [],
+          buildings: { SHIPYARD: 1, MINE: 2, BOGUS: 'x', NONE: 0 },
+        },
+      ],
+      ownFleets: [
+        { id: 'fleet-1', location: 'sys-1', enRoute: false, stance: 'BALANCED', totalShips: 3, idle: true, canCapture: true, strength: 9 },
+      ],
+      neighbours: [{ systemId: 'sys-2', owner: null, roughStrength: 0, lastSeenTick: 7, surveyed: true }],
+      shipBuilds: [{ id: 'build-1', system: 'sys-1', shipSpec: 'corvette', remainingTicks: 3 }, 'junk'],
+      routes: [{ id: 'route-1', systemA: 'sys-1', systemB: 'sys-2', status: 'BLOCKADED', volume: 2.5 }],
+      sightedRoutes: [{ id: 'route-9', owner: 'faction-2', at: 'sys-2', status: 'ACTIVE', viaFleet: 'fleet-1' }],
+      tradeOffers: [
+        { id: 'offer-1', from: 'faction-1', to: 'faction-2', give: { minerals: 10 }, receive: { food: 5 }, expiresTick: 12 },
+      ],
+      orders: [{ id: 'order-1', hub: 'sys-1', side: 'SELL', resource: 'MINERALS', quantity: 4, price: 1.5, expiresTick: 20 }],
+      tradeHubs: ['sys-1', 3],
+      victoryHolds: [{ kind: 'CONDITION', holders: ['faction-1'], sinceTick: 5 }],
+      rules: { victoryCondition: 'DOMINATION', victoryHoldTicks: 20, fleetSlotsFree: 2, marketCurrency: 'ENERGY' },
+    });
+    const v = normalizeOwnerView(raw);
+    expect(v?.ownSystems[0].buildings).toEqual([
+      { kind: 'MINE', count: 2 },
+      { kind: 'SHIPYARD', count: 1 },
+    ]);
+    expect(v?.ownSystems[0].ownedPlanets[0].terraformsTo).toBe('TERRAN');
+    expect(v?.ownFleets[0]).toEqual(expect.objectContaining({ canCapture: true, strength: 9 }));
+    expect(v?.neighbours[0].surveyed).toBe(true);
+    expect(v?.shipBuilds[0]).toEqual({ id: 'build-1', system: 'sys-1', shipSpec: 'corvette', remainingTicks: 3 });
+    expect(v?.shipBuilds.length).toBe(2);
+    expect(v?.routes[0].status).toBe('BLOCKADED');
+    expect(v?.sightedRoutes[0].viaFleet).toBe('fleet-1');
+    expect(v?.tradeOffers[0].give).toEqual({ energy: 0, minerals: 10, food: 0, tech: 0, influence: 0 });
+    expect(v?.orders[0]).toEqual(expect.objectContaining({ side: 'SELL', quantity: 4, price: 1.5 }));
+    expect(v?.tradeHubs).toEqual(['sys-1']);
+    expect(v?.victoryHolds[0].holders).toEqual(['faction-1']);
+    expect(v?.rules).toEqual(expect.objectContaining({ victoryCondition: 'DOMINATION', victoryHoldTicks: 20, fleetSlotsFree: 2, offerSlotsFree: 0 }));
+    store.apply(raw);
+    expect(store.totals().shipsBuilding).toBe(2);
+    expect(store.totals().routes).toBe(1);
   });
 
   it('keeps a bounded newest-first inbox history', () => {

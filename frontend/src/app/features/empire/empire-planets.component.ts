@@ -2,13 +2,14 @@ import { ChangeDetectionStrategy, Component, computed, effect, inject, untracked
 import { RouterLink } from '@angular/router';
 import { SystemCatalogService } from '../../services/system-catalog.service';
 import { MatchSessionStore } from '../../stores/match-session.store';
-import { OwnerViewStore } from '../../stores/owner-view.store';
+import { OwnerViewStore, buildingsText, terraformState } from '../../stores/owner-view.store';
 import { humanize } from '../../util/format';
 import { planetName, planetOrbitOf, starIdOf, systemName } from '../../util/system-names';
 
 /**
- * `/empire/planets` — every colonised planet, grouped by system. Slot usage is
- * from the WorldView; biome / size / yields from the immutable catalog.
+ * `/empire/planets` — every colonised planet, grouped by system. Slot usage,
+ * the system's buildings, the current biome and the terraform state are from
+ * the WorldView; size / base yields from the immutable catalog.
  */
 @Component({
   selector: 'app-empire-planets',
@@ -23,10 +24,14 @@ import { planetName, planetOrbitOf, starIdOf, systemName } from '../../util/syst
           @if (s.shipyard) { <span class="sc-tag">{{ s.shipyard }}</span> }
           <span class="sc-num">{{ s.lanes }} {{ s.lanes === 1 ? 'lane' : 'lanes' }}</span>
         </h2>
+        <p class="built">
+          <span class="sc-eyebrow">Buildings</span>
+          <span>{{ s.buildings || 'None yet' }}</span>
+        </p>
         <div class="sc-table-wrap">
           <table class="sc-table">
             <thead>
-              <tr><th scope="col">Planet</th><th scope="col">World</th><th scope="col">Base yield</th><th scope="col" class="num">Slots built</th><th scope="col"><span class="sc-sr-only">Usage</span></th></tr>
+              <tr><th scope="col">Planet</th><th scope="col">World</th><th scope="col">Base yield</th><th scope="col">Terraforming</th><th scope="col" class="num">Slots built</th><th scope="col"><span class="sc-sr-only">Usage</span></th></tr>
             </thead>
             <tbody>
               @for (p of s.planets; track p.id) {
@@ -34,6 +39,13 @@ import { planetName, planetOrbitOf, starIdOf, systemName } from '../../util/syst
                   <th scope="row"><a [routerLink]="['../planet', p.id]" queryParamsHandling="preserve">{{ p.name }}</a></th>
                   <td>{{ p.world }}</td>
                   <td>{{ p.yields }}</td>
+                  <td>
+                    @if (p.terraform; as t) {
+                      <span class="sc-chip" [class.sc-chip--good]="t.ready">{{ t.label }}</span>
+                    } @else {
+                      <span class="sc-faint">—</span>
+                    }
+                  </td>
                   <td class="num">{{ p.used }} / {{ p.total }}</td>
                   <td class="bar"><span class="sc-meter"><span [style.width.%]="p.total ? (p.used / p.total) * 100 : 0"></span></span></td>
                 </tr>
@@ -73,6 +85,16 @@ import { planetName, planetOrbitOf, starIdOf, systemName } from '../../util/syst
       .bar {
         width: 120px;
       }
+      .built {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 4px 10px;
+        margin: 0;
+        padding: 0 14px 10px;
+        font-size: var(--fs-label);
+        color: var(--sc-text-dim);
+      }
       @media (max-width: 640px) {
         .bar {
           display: none;
@@ -96,6 +118,7 @@ export class EmpirePlanetsComponent {
         name: systemName(s.id),
         lanes: s.laneNeighbours.length,
         shipyard: s.hasActiveShipyard ? 'Shipyard' : s.hasShipyard ? 'Shipyard building' : '',
+        buildings: buildingsText(s.buildings),
         planets: s.ownedPlanets.map((p) => {
           const d = detail?.planets.find((x) => x.orbitIndex === planetOrbitOf(p.id));
           const yields = d
@@ -106,8 +129,10 @@ export class EmpirePlanetsComponent {
           return {
             id: p.id,
             name: planetName(p.id),
-            world: d ? `${humanize(d.biome)} · ${humanize(d.size)}` : '…',
+            // The live biome (terraforming changes it) over the catalog's original.
+            world: d ? `${humanize(p.biome ?? d.biome)} · ${humanize(d.size)}` : p.biome ? humanize(p.biome) : '…',
             yields,
+            terraform: terraformState(p),
             total: p.slotsTotal,
             used: Math.max(0, p.slotsTotal - p.freeSlots),
           };

@@ -14,7 +14,7 @@ The socket is the live spine of spectating and per-Sovereign perception. It must
 - `/topic/games/{gameId}/ticks` — tick/phase heartbeats
 - `/topic/games/{gameId}/events` — public events (war, treaty, capture, battle, victory…) — the shared common knowledge that makes reputation work
 - `/topic/games/{gameId}/overlay` — overlay deltas (changed systems/routes since last tick), optionally scoped to spectator bbox
-- `/user/queue/faction/{factionId}/view` — owner-only WorldView each tick; gated at SUBSCRIBE and routed only to sessions whose verified principal owns the seat
+- `/user/queue/faction/{factionId}/view` — owner-only WorldView each tick; gated at SUBSCRIBE and routed only to sessions whose verified principal owns the seat **and that were opened for that match** (`Hub::register_scoped` / `publish_to_user_in`: seat ids repeat across matches)
 
 ## Rules
 1. **Deltas, not snapshots.** Overlay messages are diffs since last tick; resync via REST `overlay?sinceTick=` on reconnect.

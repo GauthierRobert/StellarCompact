@@ -14,7 +14,8 @@ import { computed, Injectable, signal } from '@angular/core';
 
 /**
  * The closed set of public event types — wire discriminator from the backend
- * (websocket-protocol.md "Public event kinds"; 13 kinds since E12-04).
+ * (websocket-protocol.md "Public event kinds"; 17 kinds: 13 since E12-04 plus the
+ * four that came with routes, trade, terraforming and victory holds).
  */
 export type PublicEventType =
   | 'WarDeclared'
@@ -29,7 +30,11 @@ export type PublicEventType =
   | 'VictoryAchieved'
   | 'ColonyFounded'
   | 'FirstContact'
-  | 'TechUnlocked';
+  | 'TechUnlocked'
+  | 'RouteBlockaded'
+  | 'TradeCompleted'
+  | 'PlanetTerraformed'
+  | 'VictoryImminent';
 
 /**
  * Public event as held by the store. The wire payload is

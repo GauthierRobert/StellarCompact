@@ -1,5 +1,11 @@
 import { ChangeDetectionStrategy, Component, computed, inject, input } from '@angular/core';
 import { FactionStore, type FactionSnapshot } from '../../stores/faction.store';
+import {
+  VictoryStore,
+  victoryConditionLabel,
+  victoryRuleText,
+  type HoldProgress,
+} from '../../stores/victory.store';
 import { compact, percent } from '../../util/format';
 import { seatTypeLabel } from '../../util/status';
 
@@ -9,13 +15,16 @@ interface StandingRow {
   readonly share: number;
   readonly scoreText: string;
   readonly you: boolean;
+  /** Running victory hold this Sovereign is part of, if any. */
+  readonly hold: HoldProgress | null;
 }
 
 /**
  * Standings: every Sovereign with its server tint, name, score, territory and
  * share bar. Shared by the live HUD and the demo — it reads only the
  * FactionStore, which the live session feeds from `GET /factions` and the demo
- * feeds from its script.
+ * feeds from its script — plus the VictoryStore (the public victory rule and
+ * its running hold timers), which stays empty in the demo.
  *
  * Rows are a fixed grid with tabular numerals, so a tick that changes a score
  * re-renders text in place with no layout shift.
@@ -28,9 +37,18 @@ interface StandingRow {
       <h2 class="sc-head" id="standings-h">Standings<span class="sc-head-rule"></span>
         <span class="sc-num">{{ active() }} active</span>
       </h2>
+      @if (win(); as w) {
+        <div class="win">
+          <span class="sc-eyebrow">Victory · {{ w.label }}</span>
+          <span class="win-text">{{ w.text }}</span>
+          @if (w.limit > 0) {
+            <span class="win-sub">Hard limit: tick <span class="sc-num">{{ w.limit }}</span> — top score wins</span>
+          }
+        </div>
+      }
       <ol class="rows">
         @for (r of rows(); track r.f.factionId) {
-          <li class="row" [class.row--out]="r.f.eliminated" [class.row--you]="r.you">
+          <li class="row" [class.row--out]="r.f.eliminated" [class.row--you]="r.you" [class.row--hold]="r.hold">
             <span class="rank sc-num">{{ r.rank }}</span>
             <span class="sc-swatch" [style.background]="r.f.colour"></span>
             <span class="who">
@@ -47,6 +65,18 @@ interface StandingRow {
             <span class="sc-meter share" role="img" [attr.aria-label]="'Territory share ' + pct(r.share)">
               <span [style.width]="pct(r.share)" [style.background]="r.f.colour"></span>
             </span>
+            @if (r.hold; as h) {
+              <span class="hold">
+                <span class="hold-label">
+                  <span class="sc-warn">{{ h.kind === 'INFLUENCE_TOP' ? 'Leading on Influence' : 'Closing in on victory' }}</span>
+                  <span class="sc-num">{{ h.heldTicks }} / {{ h.requiredTicks }} ticks</span>
+                </span>
+                <span class="sc-meter hold-meter" role="img"
+                  [attr.aria-label]="'Victory hold: ' + h.heldTicks + ' of ' + h.requiredTicks + ' ticks, ' + h.remaining + ' to go'">
+                  <span [style.width]="pct(h.fraction)"></span>
+                </span>
+              </span>
+            }
           </li>
         } @empty {
           <li class="sc-empty sc-empty--compact">Waiting for the roster…</li>
@@ -80,6 +110,43 @@ interface StandingRow {
       }
       .row:first-child {
         border-top: 0;
+      }
+      .row--hold {
+        grid-template-areas: 'rank sw who score' '. . share share' '. . hold hold';
+      }
+      .win {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        padding: 0 14px 10px;
+        border-bottom: 1px solid var(--sc-border);
+      }
+      .win-text {
+        font-size: var(--fs-label);
+        color: #fff;
+      }
+      .win-sub {
+        font-size: var(--fs-micro);
+        color: var(--sc-text-faint);
+      }
+      .hold {
+        grid-area: hold;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .hold-label {
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: var(--fs-micro);
+        color: var(--sc-text-dim);
+      }
+      .hold-meter {
+        height: 4px;
+      }
+      .hold-meter > span {
+        background: var(--sc-warn);
       }
       .row--out {
         opacity: 0.5;
@@ -129,6 +196,7 @@ interface StandingRow {
 })
 export class StandingsPanelComponent {
   private readonly factionStore = inject(FactionStore);
+  private readonly victory = inject(VictoryStore);
 
   /** Faction id of the viewer's own seat (highlighted), '' when spectating. */
   readonly youId = input<string>('');
@@ -138,13 +206,25 @@ export class StandingsPanelComponent {
   protected readonly rows = computed<readonly StandingRow[]>(() => {
     const total = this.total();
     const you = this.youId();
+    const holds = this.victory.progressByFaction();
     return this.factionStore.ranked().map((f, i) => ({
       f,
       rank: f.rank ?? i + 1,
       share: total > 0 && !f.eliminated ? f.systemCount / total : 0,
       scoreText: f.score !== undefined ? compact(f.score) : String(f.systemCount),
       you: you !== '' && f.factionId === you,
+      hold: f.eliminated ? null : (holds.get(f.factionId) ?? null),
     }));
+  });
+  /** The victory rule in words; null until the server has told us. */
+  protected readonly win = computed(() => {
+    const rule = this.victory.rule();
+    if (!rule) return null;
+    return {
+      label: rule.enabled ? victoryConditionLabel(rule.condition) : 'None',
+      text: victoryRuleText(rule),
+      limit: rule.hardTickLimit,
+    };
   });
 
   protected readonly seatLabel = seatTypeLabel;

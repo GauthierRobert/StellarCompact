@@ -412,14 +412,88 @@ async fn spectator_state_is_strictly_public(app: App) {
     assert_eq!(state["status"], "RUNNING");
     assert_eq!(state["reputations"].as_array().map(Vec::len), Some(3));
     assert_eq!(state["factions"].as_array().map(Vec::len), Some(3));
-    let text = state.to_string();
-    for private in ["ownSystems", "\"self\"", "stockpiles", "inbox", "fleets"] {
-        assert!(!text.contains(private), "{private} leaked: {text}");
+    // The public victory rule: the profile's condition, its threshold, hold and hard limit.
+    let victory = &state["victory"];
+    assert_eq!(victory["condition"], "DOMINATION");
+    assert_eq!(victory["enabled"], true);
+    assert_eq!(victory["thresholds"]["systemPct"], 0.55);
+    assert_eq!(victory["holdTicks"], 20);
+    assert_eq!(victory["hardTickLimit"], 400);
+    assert!(victory["holds"].is_array());
+
+    // Nothing a seat owner's WorldView carries may appear in any public payload.
+    let events = app
+        .get(&format!("/api/games/{id}/events"))
+        .await
+        .ok(StatusCode::OK);
+    let leaderboard = app
+        .get(&format!("/api/games/{id}/leaderboard"))
+        .await
+        .ok(StatusCode::OK);
+    let factions = app
+        .get(&format!("/api/games/{id}/factions"))
+        .await
+        .ok(StatusCode::OK);
+    let overlay = app
+        .get(&format!(
+            "/api/galaxy/{id}/overlay?bbox=-1e12,-1e12,1e12,1e12"
+        ))
+        .await
+        .ok(StatusCode::OK);
+    let summary = app.summary(&id).await;
+    for (what, payload) in [
+        ("state", &state),
+        ("events", &events),
+        ("leaderboard", &leaderboard),
+        ("factions", &factions),
+        ("overlay", &overlay),
+        ("summary", &summary),
+    ] {
+        let text = payload.to_string();
+        for private in OWNER_ONLY_KEYS {
+            // The overlay's public `routes` (which systems a route touches) is not the
+            // owner's route list (ids, volume, status).
+            if what == "overlay" && *private == "routes" {
+                continue;
+            }
+            assert!(
+                !text.contains(&format!("\"{private}\":")),
+                "{private} leaked in {what}: {text}"
+            );
+        }
     }
     app.post_empty("alice", &format!("/api/games/{id}/pause"))
         .await
         .ok(StatusCode::OK);
 }
+
+/// Every key that exists only in a seat owner's `WorldView`.
+const OWNER_ONLY_KEYS: &[&str] = &[
+    "self",
+    "ownSystems",
+    "ownFleets",
+    "neighbours",
+    "stockpiles",
+    "inbox",
+    "pendingOffers",
+    "atWarWith",
+    "shipBuilds",
+    "routes",
+    "sightedRoutes",
+    "tradeOffers",
+    "orders",
+    "tradeHubs",
+    "victoryHolds",
+    "rules",
+    "buildings",
+    "biome",
+    "hasTerraformer",
+    "terraformReady",
+    "terraformsTo",
+    "canCapture",
+    "strength",
+    "surveyed",
+];
 
 async fn world_view_only_for_the_verified_seat_owner(app: App) {
     let id = app.create("alice", &fast(json!({}))).await;
@@ -439,6 +513,13 @@ async fn world_view_only_for_the_verified_seat_owner(app: App) {
     assert_eq!(own["self"]["id"], seat.as_str());
     assert!(own["self"]["stockpiles"].is_object());
     assert!(own["ownSystems"].as_array().is_some_and(|s| !s.is_empty()));
+    // Built with the match's balance profile: the price list and the profile-derived fields.
+    let rules = &own["rules"];
+    assert_eq!(rules["victoryCondition"], "DOMINATION");
+    assert_eq!(rules["victoryHoldTicks"], 20);
+    assert!(rules["ships"].as_object().is_some_and(|s| !s.is_empty()));
+    assert!(rules["colonyCost"].is_object());
+    assert!(own["ownSystems"][0]["ownedPlanets"][0]["biome"].is_string());
 
     // The fix over the Java service: `requester` alone proves nothing.
     app.get(&view(&seat))

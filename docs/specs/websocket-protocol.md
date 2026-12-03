@@ -21,8 +21,10 @@ ws://…/ws?access_token={jwt}&gameId={gameId}
 - no token   → anonymous spectator (public topics only).
 - `principal` → **ignored**. (It was the unauthenticated stand-in of the first implementation;
                 clients may still send it, it never grants identity.)
-- `gameId`    → pinned into the session; scopes ownership so faction-1 in game A
-                ≠ faction-1 in game B. Must be 1–64 chars of `[A-Za-z0-9_.-]` (else 400).
+- `gameId`    → pinned into the session; scopes ownership **and owner-view delivery** so
+                faction-1 in game A ≠ faction-1 in game B: a session receives owner views of
+                the match it was opened for and of no other. Must be 1–64 chars of
+                `[A-Za-z0-9_.-]` (else 400).
 
 Server behaviour (Rust server, `crates/server/src/stomp`): STOMP 1.2 subset — CONNECT/STOMP,
 SUBSCRIBE, UNSUBSCRIBE, SEND (to `/app/**` only), DISCONNECT, `receipt` headers, heart-beats
@@ -41,7 +43,9 @@ dropped and is disconnected if it stays behind (it reconnects and resyncs over R
                                         type ∈ { WarDeclared, TreatySigned, TreatyBroken, AllianceFormed,
                                                  SystemCaptured, BattleResolved, RouteEstablished,
                                                  RouteRaided, FactionEliminated, VictoryAchieved,
-                                                 ColonyFounded, FirstContact, TechUnlocked }
+                                                 ColonyFounded, FirstContact, TechUnlocked,
+                                                 RouteBlockaded, TradeCompleted, PlanetTerraformed,
+                                                 VictoryImminent }
 /topic/games/{gameId}/overlay         OverlayDelta  { asOfTick, changedSystems[] }   (thin pointer; resync detail via REST)
 /user/queue/faction/{factionId}/view  WorldView     (OWNER-ONLY; the Sovereign's fog-filtered perception each tick)
 ```
@@ -94,13 +98,18 @@ authoritatively server-side, defence-in-depth, with **default deny**:
    gives the same answer after a restart or after an idle match left memory. Anything else is
    **denied** (no subscription created): an anonymous session, a seat nobody owns, a non-owner, a
    session opened for another game, the resolved `/queue/...` form, any unknown destination.
-2. **User-destination routing** — the server publishes each view to the owner's principal only
-   (`/queue/faction/{id}/view` on that principal's sessions), so a non-owner session is physically
-   never sent another faction's view even absent (1).
+2. **User-destination routing** — the server publishes each view to the owner's principal only,
+   and only to that principal's sessions **opened for the same match** (`/queue/faction/{id}/view`
+   on the sessions whose handshake `gameId` is the match's id), so a non-owner session is
+   physically never sent another faction's view even absent (1), and a principal that owns the
+   same seat id in two matches gets each match's views only on the session of that match. The
+   client destination is unchanged.
 
-The per-faction view is always built through the authoritative `WorldViewBuilder` (own state in
-full, everyone else fog-limited), from the committed state of the tick, and only for owners that
-currently hold a subscription. Raw `GameState` is never serialised to any client. A seat without an
+The per-faction view is always built through the authoritative `WorldViewBuilder` **with the
+match's balance profile** (own state in full, everyone else fog-limited; the `rules` price list and
+the profile-derived fields — `terraformReady`, `terraformsTo`, `canCapture`, `strength` — included;
+shape: `agent-io-schema.md`), from the committed state of the tick, and only for owners that
+currently hold a subscription. None of a view's fields appears on a public topic or REST read. Raw `GameState` is never serialised to any client. A seat without an
 owner (a bot) has nothing published. The same view is readable by its owner over REST
 (`GET /api/games/{id}/state?requester={factionId}`, `401`/`403` for anyone else).
 
@@ -122,7 +131,11 @@ Payload semantics per kind:
 | `TechUnlocked` | `[faction]` | — | DEVELOPMENT (research completes) |
 | `ColonyFounded` | `[coloniser]` | colonised system | COLONISATION |
 | `RouteEstablished` | `[owner]` | endpoint system | MARKET |
+| `RouteBlockaded` | `[blockader, victim]` | the route endpoint under blockade | INTERDICTION |
+| `TradeCompleted` | `[proposer, acceptor]` | — (the amounts stay private to the two) | MARKET |
+| `PlanetTerraformed` | `[owner]` | system of the planet | DEVELOPMENT |
 | `FactionEliminated` | `[eliminated]` | — | EVENTS |
+| `VictoryImminent` | `[leader]` (one event per holder of a shared condition) | — | EVENTS |
 | `VictoryAchieved` | `[winner]` | — | EVENTS |
 
 The three exploration/development milestones (`FirstContact`, `TechUnlocked`, `ColonyFounded`)
@@ -132,6 +145,12 @@ resolution (same seed + same action log ⇒ identical event stream, order includ
 engine `TechUnlocked` payload additionally carries the unlocked `techId` (public tech web);
 `FirstContact` is recorded once per `(discoverer, system)` the first time a faction's Explore
 reveals a system owned by a different faction (the pure-engine proxy for fog overlap).
+
+`RouteBlockaded`, `TradeCompleted`, `PlanetTerraformed` and `VictoryImminent` came with the
+mechanics completed in the Rust engine (`docs/game-design/11-rust-port-rule-fixes.md` §6).
+`VictoryImminent` is emitted on the tick a hold on the active victory condition starts; the hold's
+progress is read from `GET /api/games/{id}/state` (`victory.holds`, `rest-api.md`). Clients must
+render an unknown `type` generically rather than drop it: the set only grows.
 
 ## Notes
 - The heavy star **tiles** come over HTTP/CDN, NOT this socket. The socket carries only
@@ -146,7 +165,3 @@ reveals a system owned by a different faction (the pure-engine proxy for fog ove
 - **Wiring:** one actor (task) per running match resolves a tick, commits it to the match store in
   one transaction, and only then swaps the published read snapshot and fans the tick out to the
   public topics and each subscribed owner's queue. REST reads are served from that snapshot.
-- **Known limitation:** the owner-view queue is addressed by principal and seat id, not by game. A
-  principal that owns the same seat id (say `faction-1`) in two running matches and subscribes to
-  it on two sessions receives both matches' views on both; clients should open the owner view for
-  one match at a time (each view is still only ever sent to its owner).

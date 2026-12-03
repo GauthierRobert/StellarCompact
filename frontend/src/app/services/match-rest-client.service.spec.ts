@@ -74,4 +74,14 @@ describe('MatchRestClientService', () => {
     void svc.fetchGameSummary('a/b');
     ctrl.expectOne('/api/games/a%2Fb').flush(summary);
   });
+
+  it('reads the public spectator state (victory block) and tolerates a non-object body', async () => {
+    let p = svc.fetchSpectatorState('g1');
+    ctrl.expectOne('/api/games/g1/state').flush({ gameId: 'g1', victory: { condition: 'DOMINATION' } });
+    expect((await p)['victory']).toEqual({ condition: 'DOMINATION' });
+
+    p = svc.fetchSpectatorState('g1');
+    ctrl.expectOne('/api/games/g1/state').flush(null);
+    expect(await p).toEqual({});
+  });
 });

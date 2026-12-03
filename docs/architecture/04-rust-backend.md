@@ -62,7 +62,8 @@ sqlx or any I/O crate (enforced by their `Cargo.toml`; reviewed in CI).
 - **Live stream:** a native STOMP 1.2 subset over WebSocket at `/ws` (CONNECT, SUBSCRIBE,
   UNSUBSCRIBE, SEND, DISCONNECT, heart-beats, receipts) backed by per-topic `tokio::broadcast`
   channels. Owner-only `/user/queue/faction/{id}/view` is gated at SUBSCRIBE and routed only to
-  sessions whose verified principal owns the seat (default deny). Slow consumers are dropped
+  sessions whose verified principal owns the seat and that were opened for that match (default
+  deny). Slow consumers are dropped
   from coalescible topics rather than back-pressuring the tick loop.
 - **Matches:** each running match is an actor task that owns its authoritative `GameState`.
   A tick runs the four orchestrator phases (perception → negotiation → action → resolution);

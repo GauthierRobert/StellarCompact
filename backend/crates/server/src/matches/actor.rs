@@ -306,8 +306,10 @@ impl Actor {
                 .as_deref()
                 == Some(&owner)
             {
-                hub.publish_to_user(
+                // Scoped to this match: seat ids repeat across matches.
+                hub.publish_to_user_in(
                     &owner,
+                    &meta.game_id,
                     &topics::faction_view_user_destination(&faction),
                     view,
                 );
@@ -342,7 +344,11 @@ impl Actor {
                 let owner = self.deps.ownership.owner_of(game_id, faction)?;
                 self.deps
                     .hub
-                    .has_user_subscriber(&owner, &topics::faction_view_user_destination(faction))
+                    .has_user_subscriber_in(
+                        &owner,
+                        game_id,
+                        &topics::faction_view_user_destination(faction),
+                    )
                     .then(|| (owner, faction.to_owned()))
             })
             .collect()
@@ -597,11 +603,12 @@ fn prepare(
         let Some(seat) = meta.seat(faction) else {
             continue;
         };
-        let view = WorldViewBuilder::build(
+        let view = WorldViewBuilder::build_with_profile(
             &next_state,
             &meta.scene.adjacency,
             &seat.faction,
             outbox.for_recipient(&seat.faction),
+            &meta.profile,
         )
         .map_err(|e| e.to_string())?;
         let bytes = serde_json::to_vec(&view).map_err(|e| e.to_string())?;

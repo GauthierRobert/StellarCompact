@@ -10,9 +10,9 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use stellar_engine::{
-    config::BalanceProfile,
+    config::{BalanceProfile, VictoryKind},
     resolve::{Scoring, scoring, victory},
-    state::{FactionId, GameState, GameStatus, RouteStatus, SystemId},
+    state::{FactionId, GameState, GameStatus, RouteStatus, SystemId, VictoryHold},
 };
 use stellar_galaxy::GalaxyShape;
 use stellar_orchestrator::Inbox;
@@ -286,6 +286,104 @@ pub struct SpectatorViewDto {
     pub reputations: Arc<Vec<ReputationDto>>,
     /// Names and colours of the factions.
     pub factions: Vec<FactionIdentityDto>,
+    /// How the match is won and who is on course to win it.
+    pub victory: VictoryDto,
+}
+
+/// The public victory rule of a match and the hold timers running on it
+/// (`SpectatorView.victory`). The rule is balance-profile configuration; a hold is what
+/// `VictoryImminent` already announced. Nothing here is private to a faction.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VictoryDto {
+    /// The active condition (`DOMINATION` | `ECONOMIC` | `DIPLOMATIC` | `SURVIVAL` |
+    /// `WONDER` | `ASCENSION`).
+    pub condition: &'static str,
+    /// Whether the condition is evaluated at all.
+    pub enabled: bool,
+    /// The active condition's own thresholds, by balance-config key.
+    pub thresholds: BTreeMap<&'static str, f64>,
+    /// Ticks the condition must be kept before it wins (0: it wins when met).
+    pub hold_ticks: i64,
+    /// Tick at which the top-scored survivor wins regardless (0: no limit).
+    pub hard_tick_limit: i64,
+    /// Running holds, by kind. Empty when nobody is on course to win.
+    pub holds: Vec<VictoryHoldDto>,
+}
+
+/// One running hold timer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VictoryHoldDto {
+    /// `CONDITION` (the active condition) or `INFLUENCE_TOP` (the economic lead).
+    pub kind: String,
+    /// The factions holding it, by ascending id.
+    pub holders: Vec<String>,
+    /// The tick the hold started on.
+    pub since_tick: i64,
+    /// Ticks held so far, `0..=requiredTicks`.
+    pub held_ticks: i64,
+    /// Ticks the hold must reach to win.
+    pub required_ticks: i64,
+}
+
+impl VictoryDto {
+    /// The victory block of `state` under `profile`.
+    #[must_use]
+    pub fn of(state: &GameState, profile: &BalanceProfile) -> Self {
+        let cfg = &profile.victory;
+        let hold_ticks = victory::required_hold_ticks(profile);
+        let thresholds: BTreeMap<&'static str, f64> = match cfg.active {
+            VictoryKind::Domination => [("systemPct", cfg.domination.system_pct)].into(),
+            VictoryKind::Economic => [
+                ("influenceTarget", cfg.economic.influence_target),
+                ("orTopForTicks", f64::from(cfg.economic.or_top_for_ticks)),
+                ("orTopMinShare", cfg.economic.or_top_min_share),
+            ]
+            .into(),
+            VictoryKind::Diplomatic => {
+                [("allianceMajorityPct", cfg.diplomatic.alliance_majority_pct)].into()
+            }
+            VictoryKind::Survival => [("tickLimit", f64::from(cfg.survival.tick_limit))].into(),
+            VictoryKind::Wonder => [("stages", f64::from(cfg.wonder.stages))].into(),
+            VictoryKind::Ascension => [(
+                "ascensionRequiredTier",
+                f64::from(profile.kardashev.ascension_required_tier),
+            )]
+            .into(),
+        };
+        // `state.tick` is the tick the next resolution runs on; the hold was last
+        // confirmed on the one before it.
+        let last_resolved = state.tick.saturating_sub(1);
+        let holds = state
+            .victory_holds
+            .iter()
+            .map(|(kind, hold)| {
+                let required = if kind == VictoryHold::INFLUENCE_TOP {
+                    i64::from(cfg.economic.or_top_for_ticks.max(0))
+                } else {
+                    hold_ticks
+                };
+                VictoryHoldDto {
+                    kind: kind.clone(),
+                    holders: hold.holders.iter().map(|f| f.as_str().to_owned()).collect(),
+                    since_tick: hold.since_tick,
+                    held_ticks: last_resolved
+                        .saturating_sub(hold.since_tick)
+                        .clamp(0, required),
+                    required_ticks: required,
+                }
+            })
+            .collect();
+        Self {
+            condition: cfg.active.name(),
+            enabled: cfg.condition_enabled,
+            thresholds,
+            hold_ticks,
+            hard_tick_limit: i64::from(cfg.hard_tick_limit.max(0)),
+            holds,
+        }
+    }
 }
 
 /// `LeaderboardResponse`.
@@ -839,6 +937,7 @@ impl PublishedMatch {
                     tint: seat.tint,
                 })
                 .collect(),
+            victory: VictoryDto::of(&self.state, &meta.profile),
         }
     }
 
@@ -850,5 +949,74 @@ impl PublishedMatch {
             tick: self.tick,
             entries: Arc::clone(&self.leaderboard),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matches::bootstrap;
+
+    fn profile() -> BalanceProfile {
+        BalanceProfile::embedded("small-default").expect("embedded profile")
+    }
+
+    #[test]
+    fn victory_block_states_the_rule_of_the_profile() {
+        let profile = profile();
+        let state = bootstrap::build(7, 2, &profile, GalaxySize::Small)
+            .expect("builds")
+            .state;
+        let victory = VictoryDto::of(&state, &profile);
+        assert_eq!(victory.condition, profile.victory.active.name());
+        assert_eq!(victory.enabled, profile.victory.condition_enabled);
+        assert_eq!(
+            victory.thresholds.get("systemPct").copied(),
+            Some(profile.victory.domination.system_pct)
+        );
+        assert_eq!(victory.thresholds.len(), 1, "only the active condition");
+        assert_eq!(
+            victory.hold_ticks,
+            i64::from(profile.victory.domination.hold_ticks)
+        );
+        assert_eq!(
+            victory.hard_tick_limit,
+            i64::from(profile.victory.hard_tick_limit)
+        );
+        assert!(victory.holds.is_empty());
+    }
+
+    #[test]
+    fn hold_progress_counts_resolved_ticks_and_never_exceeds_the_requirement() {
+        let profile = profile();
+        let required = i64::from(profile.victory.domination.hold_ticks);
+        let mut state = bootstrap::build(7, 2, &profile, GalaxySize::Small)
+            .expect("builds")
+            .state;
+        let holder = state.factions.keys().next().expect("a faction").clone();
+        state.victory_holds.insert(
+            VictoryHold::CONDITION.to_owned(),
+            VictoryHold {
+                holders: vec![holder.clone()],
+                since_tick: 10,
+            },
+        );
+        // The hold started on tick 10; the state is about to resolve tick 16, so ticks
+        // 10..=15 are resolved: five ticks past the start.
+        state.tick = 16;
+        let hold = &VictoryDto::of(&state, &profile).holds[0];
+        assert_eq!(hold.kind, "CONDITION");
+        assert_eq!(hold.holders, vec![holder.as_str().to_owned()]);
+        assert_eq!((hold.since_tick, hold.held_ticks), (10, 5));
+        assert_eq!(hold.required_ticks, required);
+
+        state.tick = 10 + required + 50;
+        assert_eq!(
+            VictoryDto::of(&state, &profile).holds[0].held_ticks,
+            required
+        );
+        // The tick the hold starts on (published as the next tick) has held nothing yet.
+        state.tick = 11;
+        assert_eq!(VictoryDto::of(&state, &profile).holds[0].held_ticks, 0);
     }
 }

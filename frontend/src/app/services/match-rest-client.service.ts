@@ -11,6 +11,7 @@ import type { OverlayResyncDto } from './stomp-client.service';
  *   GET /api/games/{gameId}               -> GameSummary
  *   GET /api/games/{gameId}/leaderboard   -> LeaderboardResponse
  *   GET /api/games/{gameId}/events        -> EventsPage (paged replay/spectate)
+ *   GET /api/games/{gameId}/state         -> SpectatorView (public; carries `victory`)
  *
  * Display-only: never mutates game state.  Fog-of-war is enforced server-side;
  * this client only fetches and caches public data.
@@ -294,6 +295,18 @@ export class MatchRestClientService {
         `/api/galaxy/${encodeURIComponent(gameId)}/overlay?bbox=${bbox}&sinceTick=0`,
       ),
     );
+  }
+
+  /**
+   * GET /api/games/{id}/state — the strictly public SpectatorView (reputations,
+   * faction identities and the `victory` block). Returned untyped: the
+   * VictoryStore parses the part the UI uses.
+   */
+  async fetchSpectatorState(gameId: string): Promise<Record<string, unknown>> {
+    const dto = await firstValueFrom(
+      this.http.get<unknown>(`/api/games/${encodeURIComponent(gameId)}/state`),
+    );
+    return typeof dto === 'object' && dto !== null ? (dto as Record<string, unknown>) : {};
   }
 
   /** GET /api/system/llm — is the configured LLM provider reachable? */

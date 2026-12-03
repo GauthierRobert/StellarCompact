@@ -1,4 +1,12 @@
-import { eventCategory, eventDetail, eventLabel, eventTitle, eventTypeLabel } from './event-format';
+import {
+  eventCategory,
+  eventDetail,
+  eventLabel,
+  eventSentence,
+  eventTitle,
+  eventTypeLabel,
+  isMilestone,
+} from './event-format';
 import {
   eventKey,
   normalizePublicEvent,
@@ -16,6 +24,34 @@ describe('event-format', () => {
     expect(eventCategory(ev({ type: 'ColonyFounded' }))).toBe('capture');
     expect(eventTypeLabel(ev({ type: 'FirstContact' }))).toBe('CONTACT');
     expect(eventTypeLabel(ev({ type: 'TechUnlocked' }))).toBe('TECH');
+  });
+
+  it('covers the route, trade, terraform and victory-hold kinds', () => {
+    const names: Record<string, string> = { A: 'Alpha', B: 'Beta' };
+    const nameOf = (id: string): string => names[id] ?? id;
+    const cases: readonly [PublicEvent['type'], string, string, RegExp][] = [
+      ['RouteBlockaded', 'route', 'BLOCKADE', /^Alpha blockaded a trade route of Beta at \S+ \d{3}$/],
+      ['TradeCompleted', 'route', 'TRADE', /^Alpha and Beta completed a trade$/],
+      ['PlanetTerraformed', 'capture', 'TERRAFORM', /^Alpha terraformed a planet at \S+ \d{3}$/],
+      ['VictoryImminent', 'victory', 'CLOSING IN', /^Alpha is closing in on victory$/],
+    ];
+    for (const [type, category, label, sentence] of cases) {
+      const withSystem = type === 'RouteBlockaded' || type === 'PlanetTerraformed';
+      const e = ev({ type, systemId: withSystem ? 'sys-123456' : undefined });
+      expect(eventCategory(e)).toBe(category);
+      expect(eventTypeLabel(e)).toBe(label);
+      expect(eventSentence(e, nameOf)).toMatch(sentence);
+      // Never the generic fallback, never a raw id.
+      expect(eventDetail(e, nameOf)).not.toContain('sys-');
+    }
+    expect(eventSentence(ev({ type: 'VictoryImminent', parties: ['A'] }), nameOf)).toBe(
+      'Alpha is closing in on victory',
+    );
+    expect(eventSentence(ev({ type: 'RouteBlockaded', parties: ['A'] }), nameOf)).toBe(
+      'Alpha blockaded a trade route',
+    );
+    expect(isMilestone(ev({ type: 'VictoryImminent' }))).toBe(true);
+    expect(isMilestone(ev({ type: 'TradeCompleted' }))).toBe(false);
   });
 
   it('renders unknown kinds generically instead of hiding them', () => {

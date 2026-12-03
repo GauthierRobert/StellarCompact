@@ -100,12 +100,15 @@ fn state_on(store: Arc<dyn MatchStore>, settings: Settings) -> AppState {
         .expect("valid settings")
 }
 
+/// A store variant: its name, the store, and (Postgres) the schema it lives on — hold it
+/// for as long as the store is used; the schema is dropped with it.
+type StoreVariant = (&'static str, Arc<dyn MatchStore>, Option<TestSchema>);
+
 /// The store variants a test runs on: memory always, Postgres when configured.
-async fn stores(settings: &Settings) -> Vec<(&'static str, Arc<dyn MatchStore>)> {
-    let mut all: Vec<(&'static str, Arc<dyn MatchStore>)> =
-        vec![("memory", memory_store(settings))];
+async fn stores(settings: &Settings) -> Vec<StoreVariant> {
+    let mut all: Vec<StoreVariant> = vec![("memory", memory_store(settings), None)];
     if let Some(schema) = TestSchema::create().await {
-        all.push(("postgres", schema.store(settings).await));
+        all.push(("postgres", schema.store(settings).await, Some(schema)));
     }
     all
 }
@@ -186,7 +189,7 @@ fn key(event: &Value) -> (i64, i64, String, String) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn spectators_and_the_owner_follow_a_match_to_its_conclusion() {
     let settings = fast_settings();
-    for (kind, store) in stores(&settings).await {
+    for (kind, store, _schema) in stores(&settings).await {
         live_stream(kind, state_on(store, settings.clone())).await;
     }
 }
@@ -470,6 +473,79 @@ async fn live_stream(kind: &str, state: AppState) {
 // ---------------------------------------------------------------------------------------------
 
 /// A whole match on a fresh in-memory server: `(per-tick hashes, events)`.
+/// Regression: seat ids repeat across matches (`faction-1` exists in every one), and the owner
+/// queue used to be addressed by principal + seat id only — a principal owning the same seat
+/// id in two matches received both matches' views on both sessions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owner_view_is_delivered_only_to_sessions_of_its_match() {
+    let server =
+        TestServer::start_state(state_on(memory_store(&fast_settings()), fast_settings())).await;
+    let app = App::new(server.state.clone());
+    let mut sessions = Vec::new();
+    for seed in [101, 202] {
+        let id = app.create("alice", &long_match(seed, 5)).await;
+        let attached = app
+            .post("bob", &format!("/api/games/{id}/factions"), &json!({}))
+            .await
+            .ok(StatusCode::CREATED);
+        let seat = attached["seatId"].as_str().expect("seat").to_owned();
+        let own = app
+            .get_as("bob", &format!("/api/games/{id}/state?requester={seat}"))
+            .await
+            .ok(StatusCode::OK);
+        let home = own["ownSystems"][0]["id"]
+            .as_str()
+            .expect("home")
+            .to_owned();
+        let mut client = StompClient::connect(
+            &server.ws_url(&format!("gameId={id}&access_token={}", server.token("bob"))),
+        )
+        .await;
+        client
+            .subscribe_ok("view", &topics::faction_view_subscription(&seat))
+            .await;
+        let (recorder, _task) = Recorder::spawn(client);
+        sessions.push((id, seat, home, recorder));
+    }
+    let (id_a, seat_a, home_a, in_a) = sessions.remove(0);
+    let (id_b, seat_b, home_b, in_b) = sessions.remove(0);
+    assert_eq!(seat_a, seat_b, "the same seat id in both matches");
+    assert_ne!(home_a, home_b, "different seeds give different homes");
+
+    // Only A runs: the session opened for B must stay silent.
+    start(&app, "alice", &id_a).await;
+    in_a.until("views of match A", |r| r.on("/view").len() >= 5)
+        .await;
+    assert!(
+        in_b.on("/view").is_empty(),
+        "match A's views reached a session of match B"
+    );
+
+    // Both run: each session sees its own match only (a home system is never lost this early
+    // without the view saying so: `self.id` and the own-system list stay those of the match).
+    start(&app, "alice", &id_b).await;
+    in_b.until("views of match B", |r| r.on("/view").len() >= 5)
+        .await;
+    let seen_a = in_a.on("/view").len();
+    in_a.until("more views of match A", |r| r.on("/view").len() > seen_a)
+        .await;
+    for (recorder, own, foreign) in [(&in_a, &home_a, &home_b), (&in_b, &home_b, &home_a)] {
+        for view in recorder.on("/view") {
+            let text = view["ownSystems"].to_string();
+            assert!(
+                !text.contains(foreign.as_str()),
+                "a view of the other match: {text}"
+            );
+            let _ = own;
+        }
+    }
+    for id in [&id_a, &id_b] {
+        app.post_empty("alice", &format!("/api/games/{id}/pause"))
+            .await
+            .ok(StatusCode::OK);
+    }
+}
+
 async fn reference_run(body: &Value) -> (Vec<(i64, String)>, Vec<(i64, i64, String, String)>) {
     let app = App::memory();
     let id = app.create("alice", body).await;
@@ -785,7 +861,7 @@ async fn transient_commit_failures_are_retried_and_nothing_is_published_twice() 
     let body = long_match(606, 1);
     let (reference, reference_events) = reference_run(&body).await;
     let settings = failure_settings();
-    for (kind, inner) in stores(&settings).await {
+    for (kind, inner, _schema) in stores(&settings).await {
         let store = FaultyStore::new(inner);
         let server = TestServer::start_state(state_on(store.clone(), settings.clone())).await;
         let app = App::new(server.state.clone());
@@ -850,7 +926,7 @@ async fn a_tick_that_cannot_be_committed_is_never_published_and_the_match_pauses
     let settings = failure_settings();
     // `Permanent` fails at once; a transient fault that outlives the retry budget ends the same way.
     for fault in [Fault::Permanent, Fault::Transient] {
-        for (kind, inner) in stores(&settings).await {
+        for (kind, inner, _schema) in stores(&settings).await {
             let store = FaultyStore::new(inner);
             let server = TestServer::start_state(state_on(store.clone(), settings.clone())).await;
             let app = App::new(server.state.clone());
@@ -1302,15 +1378,15 @@ async fn soak_fifty_concurrent_matches() {
     const MATCHES: usize = 50;
     const INTERVAL_MS: u64 = 10;
     let settings = fast_settings();
-    let mut variants: Vec<(&str, Arc<dyn MatchStore>)> = vec![("memory", memory_store(&settings))];
+    let mut variants: Vec<StoreVariant> = vec![("memory", memory_store(&settings), None)];
     if let Some(schema) = TestSchema::create().await {
         let store = stellar_server::matches::PostgresStore::new(
             schema.database(32).await,
             settings.matches.keyframe_interval,
         );
-        variants.push(("postgres", Arc::new(store)));
+        variants.push(("postgres", Arc::new(store), Some(schema)));
     }
-    for (kind, store) in variants {
+    for (kind, store, _schema) in variants {
         let app = App::new(state_on(store, settings.clone()));
         let before = String::from_utf8_lossy(&app.get("/metrics").await.body).into_owned();
         let mut ids = Vec::new();

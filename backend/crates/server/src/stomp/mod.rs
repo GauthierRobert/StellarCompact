@@ -106,10 +106,14 @@ pub(crate) async fn upgrade(
     if state.shutdown.is_cancelled() {
         return Err(ApiError::unavailable("the server is shutting down"));
     }
-    let registration = state.hub.register(principal.as_deref()).map_err(|_| {
-        metrics::counter!("stomp_handshakes_rejected_total", "reason" => "capacity").increment(1);
-        ApiError::unavailable("the live stream is at capacity; retry shortly")
-    })?;
+    let registration = state
+        .hub
+        .register_scoped(principal.as_deref(), game_id.as_deref())
+        .map_err(|_| {
+            metrics::counter!("stomp_handshakes_rejected_total", "reason" => "capacity")
+                .increment(1);
+            ApiError::unavailable("the live stream is at capacity; retry shortly")
+        })?;
 
     let info = SessionInfo {
         id: registration.id(),

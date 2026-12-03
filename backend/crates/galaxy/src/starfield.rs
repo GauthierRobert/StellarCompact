@@ -14,6 +14,7 @@ use std::iter::FusedIterator;
 use crate::constants::{CELL_SIZE, DENSITY_PEAK, MAX_CANDIDATES_PER_CELL};
 use crate::density::density_at;
 use crate::hash::{self, Salt};
+use crate::shape::GalaxyShape;
 use crate::star::{Cell, GameSeed, Star, StarCoords, StarId};
 use crate::tile::TileBounds;
 
@@ -23,9 +24,23 @@ pub fn generate(seed: GameSeed, cell: Cell) -> Vec<Star> {
     cell_stars(seed, cell).collect()
 }
 
-/// Allocation-free iterator over the stars of one cell.
+/// Allocation-free iterator over the stars of one cell of the small galaxy.
 #[must_use]
 pub fn cell_stars(seed: GameSeed, cell: Cell) -> CellStars {
+    cell_stars_in(seed, GalaxyShape::SMALL, cell)
+}
+
+/// The stars of one cell of a galaxy of the given shape, in candidate order.
+#[must_use]
+pub fn generate_in(seed: GameSeed, shape: GalaxyShape, cell: Cell) -> Vec<Star> {
+    cell_stars_in(seed, shape, cell).collect()
+}
+
+/// Allocation-free iterator over the stars of one cell of a galaxy of the
+/// given shape. Placement hashing is shape-independent; only the density
+/// field the candidates are tested against is scaled (see [`GalaxyShape`]).
+#[must_use]
+pub fn cell_stars_in(seed: GameSeed, shape: GalaxyShape, cell: Cell) -> CellStars {
     let cell_hash = hash::combine([
         seed.to_bits(),
         hash::signed(i64::from(cell.x)),
@@ -37,6 +52,7 @@ pub fn cell_stars(seed: GameSeed, cell: Cell) -> CellStars {
         origin_y: cell.origin_y(),
         next: 0,
         candidates: candidate_count(cell_hash),
+        inv_scale: shape.inv_scale(),
         clip: None,
     }
 }
@@ -56,6 +72,8 @@ pub struct CellStars {
     origin_y: f64,
     next: u32,
     candidates: u32,
+    /// `2^-k`: world -> normalised density coordinates (exactly 1 for small).
+    inv_scale: f64,
     clip: Option<TileBounds>,
 }
 
@@ -91,7 +109,7 @@ impl Iterator for CellStars {
                 continue;
             }
 
-            let accept = density_at(x, y) / DENSITY_PEAK;
+            let accept = density_at(x * self.inv_scale, y * self.inv_scale) / DENSITY_PEAK;
             let roll = hash::unit(cand_hash, Salt::DensityAccept);
             if roll >= accept {
                 continue; // rejected by the density field

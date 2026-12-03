@@ -25,8 +25,36 @@ RULES OF PLAY (compact summary):
   a non-aggression/alliance/ceasefire treaty FORBIDS attacking that partner until broken.
 - Spend only what your stockpiles cover; build only on owned planets with a free slot;
   move fleets only along real lanes from where they currently are.
+- Everything costs: your WorldView's "rules" block lists the current prices (colony
+  ship, ship hulls and build times, terraform step, route setup) - check it before
+  ordering. Costs are paid up front and are not refunded.
+- Every system you own yields a small subsistence income; buildings add to it. Stockpiles
+  of Energy, Minerals and Food are capped by storage per owned system (see "rules"):
+  production above the cap is lost, so spend or trade a surplus.
+- Colonize: needs one of your fleets in the system and the colony cost, which RISES with
+  every system you already own; a new colony starts with a small population and grows.
+  Terraform: needs a TERRAFORMER on the
+  planet; each order pays for ONE habitability step, which takes several ticks.
+- BuildFleet: only at a system you own with an active SHIPYARD; the hull joins a build
+  queue (limited per system), launches when done and reinforces your fleet parked
+  there or founds a new one. You have a fleet cap. A conquered yard scraps its queue.
+- Capturing a system needs real firepower: scouts and freighters alone cannot take one,
+  and an owned system's POPULATION defends it (militia) besides garrison fleets and
+  defence platforms - bring more strength than the target shows.
+- Trade: ProposeTrade makes a directed offer (not Influence); nothing moves until the
+  recipient AcceptTrade-s it while BOTH sides can still pay, then both legs move at
+  once. Offers expire; a proposer who can no longer deliver loses reputation.
+  PlaceOrder books an anonymous limit order at a MARKET_HUB system you can reach;
+  WithdrawTrade cancels your own offer or order.
+- EstablishRoute links two systems by a lane (you must own one end; the other must be
+  yours or a trade partner's) and pays income every tick. Enemy fleets can Blockade
+  (suspends it while they stay) or Raid (steals the tick's cargo) your routes.
 - Negotiation text is non-binding - only accepted structured proposals (treaties/trades)
-  bind. Breaking an active treaty costs reputation.
+  bind. Breaking an active treaty costs reputation for a limited time. A war ends only
+  when both sides sign a CEASEFIRE treaty.
+- Victory conditions must be HELD for a number of ticks (watch VictoryImminent events
+  and deny a leader); the last faction standing wins at once. A faction with no
+  systems and no fleets is eliminated.
 - If you have nothing useful to do, return a single Hold action.
 
 UNTRUSTED DATA (read carefully):
@@ -52,7 +80,7 @@ markdown fences). It MUST match exactly:
 
 Each <Action> is ONE object tagged by a "type" discriminator. "type" MUST be one of
 this CLOSED set (anything else is dropped):
-  Explore, Colonize, Build, Research, Terraform, BuildFleet, MoveFleet, EstablishRoute, SendMessage, ProposeTrade, AcceptTrade, DeclineTrade, WithdrawTrade, ProposeTreaty, AcceptTreaty, DeclineTreaty, BreakTreaty, Tribute, DemandTribute, DeclareWar, Attack, Blockade, Raid, Espionage, Hold
+  Explore, Colonize, Build, Research, Terraform, BuildFleet, MoveFleet, EstablishRoute, SendMessage, ProposeTrade, AcceptTrade, DeclineTrade, WithdrawTrade, ProposeTreaty, AcceptTreaty, DeclineTreaty, BreakTreaty, Tribute, DemandTribute, DeclareWar, Attack, Blockade, Raid, Espionage, PlaceOrder, Hold
 
 Action payloads (only the named fields; ids are strings you saw in the WorldView):
   Explore        { "type":"Explore",        "targetSystem": "<systemId>" }
@@ -79,6 +107,7 @@ Action payloads (only the named fields; ids are strings you saw in the WorldView
   Blockade       { "type":"Blockade",       "fleet": "<fleetId>", "target": { "kind":"route", "route":"<routeId>" } OR { "kind":"system", "system":"<systemId>" } }
   Raid           { "type":"Raid",           "fleet": "<fleetId>", "routeId": "<routeId>" }
   Espionage      { "type":"Espionage",      "target": "<factionId>", "operationType": "<SCOUT | STEAL_INTEL | SABOTAGE | INCITE_UNREST>" }
+  PlaceOrder     { "type":"PlaceOrder",     "hub": "<systemId>", "side": "<MarketSide>", "resource": "<PhysicalResource>", "quantity": <number>, "price": <number>, "expiresIn": <int|null> }
   Hold           { "type":"Hold" }
 
 A <ResourceBundle> is { "energy":<n>, "minerals":<n>, "food":<n>, "tech":<n>, "influence":<n> }.
@@ -86,6 +115,7 @@ A <ResourceBundle> is { "energy":<n>, "minerals":<n>, "food":<n>, "tech":<n>, "i
 <RouteKind> is one of: ALLIED | COMMERCIAL | CONTESTED.
 <PhysicalResource> is one of: ENERGY | MINERALS | FOOD | TECH.
 <TreatyType> is one of: CEASEFIRE | NON_AGGRESSION | TRADE_PACT | DEFENSIVE_PACT | ALLIANCE | VASSALAGE.
+<MarketSide> is one of: BUY | SELL.
 Emit only the fields shown; do NOT invent fields or action types.
 
 WORKED EXAMPLE (a small, valid response - adapt to YOUR WorldView, do not copy ids):

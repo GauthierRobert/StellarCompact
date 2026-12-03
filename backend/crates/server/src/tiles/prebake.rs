@@ -8,9 +8,8 @@
 
 use futures_util::future::try_join_all;
 use stellar_galaxy::{
-    GameSeed, TileAddress,
-    constants::R_MAX,
-    tile::{MAX_LEVEL, STAR_LIST_MIN_LEVEL, tile_side, tiles_per_axis},
+    GalaxyShape, GameSeed, TileAddress,
+    tile::{MAX_LEVEL, tiles_per_axis},
 };
 
 use super::cache::{TileCache, TileCacheError};
@@ -32,17 +31,31 @@ pub struct WorldRegion {
     pub max_y: f64,
 }
 
+/// Coarse levels warmed for any shape: `0..COARSE_PREBAKE_LEVELS` (21 tiles). A big galaxy
+/// has millions of aggregate tiles; only the ones every session opens on are warmed.
+pub const COARSE_PREBAKE_LEVELS: u32 = 3;
+
 /// The active-region level is not a served star-list level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "prebake level must be a star-list (fine) level in {STAR_LIST_MIN_LEVEL}..={MAX_LEVEL}, got {0}"
-)]
-pub struct NotAStarListLevel(pub u32);
+#[error("prebake level must be a star-list (fine) level in {min}..={MAX_LEVEL}, got {level}")]
+pub struct NotAStarListLevel {
+    /// The rejected level.
+    pub level: u32,
+    /// The shape's first star-list level.
+    pub min: u32,
+}
 
-/// Every aggregate tile: levels `0..STAR_LIST_MIN_LEVEL`, row-major within a level.
+/// Every aggregate tile of the small galaxy; see [`coarse_tiles_in`].
 #[must_use]
 pub fn coarse_tiles() -> Vec<TileAddress> {
-    (0..STAR_LIST_MIN_LEVEL)
+    coarse_tiles_in(GalaxyShape::SMALL)
+}
+
+/// The opening aggregate tiles of a shape: its aggregate levels below
+/// [`COARSE_PREBAKE_LEVELS`], row-major within a level (every aggregate tile for `small`).
+#[must_use]
+pub fn coarse_tiles_in(shape: GalaxyShape) -> Vec<TileAddress> {
+    (0..shape.star_list_min_level().min(COARSE_PREBAKE_LEVELS))
         .flat_map(|level| {
             let n = tiles_per_axis(level);
             (0..n).flat_map(move |y| (0..n).map(move |x| TileAddress::new(level, x, y)))
@@ -53,10 +66,12 @@ pub fn coarse_tiles() -> Vec<TileAddress> {
 
 /// The tile index on one axis containing world coordinate `w`, clamped into the grid so a
 /// bound at or beyond the galaxy edge still names a legal tile.
-fn tile_index_for_world(level: u32, w: f64) -> u64 {
+fn tile_index_for_world(shape: GalaxyShape, level: u32, w: f64) -> u64 {
     let last = (tiles_per_axis(level) - 1) as f64;
     // In range after the clamp, so the cast is exact (NaN clamps to NaN and casts to 0).
-    ((w + R_MAX) / tile_side(level)).floor().clamp(0.0, last) as u64
+    ((w + shape.r_max()) / shape.tile_side(level))
+        .floor()
+        .clamp(0.0, last) as u64
 }
 
 /// The star-list tiles at `level` overlapping `region`, row-major from its minimum corner,
@@ -68,13 +83,28 @@ pub fn active_region_tiles(
     level: u32,
     region: WorldRegion,
 ) -> Result<Vec<TileAddress>, NotAStarListLevel> {
-    if !(STAR_LIST_MIN_LEVEL..=MAX_LEVEL).contains(&level) {
-        return Err(NotAStarListLevel(level));
+    active_region_tiles_in(GalaxyShape::SMALL, level, region)
+}
+
+/// [`active_region_tiles`] for a galaxy of the given shape.
+///
+/// # Errors
+/// [`NotAStarListLevel`] if `level` is an aggregate level of the shape or beyond the served
+/// depth.
+pub fn active_region_tiles_in(
+    shape: GalaxyShape,
+    level: u32,
+    region: WorldRegion,
+) -> Result<Vec<TileAddress>, NotAStarListLevel> {
+    let min = shape.star_list_min_level();
+    if !(min..=MAX_LEVEL).contains(&level) {
+        return Err(NotAStarListLevel { level, min });
     }
-    let x0 = tile_index_for_world(level, region.min_x.min(region.max_x));
-    let x1 = tile_index_for_world(level, region.min_x.max(region.max_x));
-    let y0 = tile_index_for_world(level, region.min_y.min(region.max_y));
-    let y1 = tile_index_for_world(level, region.min_y.max(region.max_y));
+    let index = |w: f64| tile_index_for_world(shape, level, w);
+    let x0 = index(region.min_x.min(region.max_x));
+    let x1 = index(region.min_x.max(region.max_x));
+    let y0 = index(region.min_y.min(region.max_y));
+    let y1 = index(region.min_y.max(region.max_y));
     Ok((y0..=y1)
         .flat_map(|y| (x0..=x1).map(move |x| TileAddress::new(level, x, y)))
         .filter_map(Result::ok)
@@ -91,8 +121,26 @@ pub async fn warm(
     seed: GameSeed,
     tiles: &[TileAddress],
 ) -> Result<usize, TileCacheError> {
+    warm_in(cache, seed, GalaxyShape::SMALL, tiles).await
+}
+
+/// [`warm`] for a galaxy of the given shape.
+///
+/// # Errors
+/// The first [`TileCacheError`] if a tile could not be generated.
+pub async fn warm_in(
+    cache: &TileCache,
+    seed: GameSeed,
+    shape: GalaxyShape,
+    tiles: &[TileAddress],
+) -> Result<usize, TileCacheError> {
     // The cache bounds concurrent generation itself; the futures are cheap to hold.
-    try_join_all(tiles.iter().map(|&address| cache.get(seed, address))).await?;
+    try_join_all(
+        tiles
+            .iter()
+            .map(|&address| cache.get_in(seed, shape, address)),
+    )
+    .await?;
     Ok(tiles.len())
 }
 
@@ -126,14 +174,14 @@ mod tests {
 
     #[test]
     fn world_coordinates_map_to_clamped_tile_indices() {
-        assert_eq!(tile_index_for_world(4, 0.0), 8);
-        assert_eq!(tile_index_for_world(4, -0.001), 7);
-        assert_eq!(tile_index_for_world(4, -1000.0), 0);
-        assert_eq!(tile_index_for_world(4, -5000.0), 0);
-        assert_eq!(tile_index_for_world(4, 999.9), 15);
-        assert_eq!(tile_index_for_world(4, 1000.0), 15);
-        assert_eq!(tile_index_for_world(4, 1e300), 15);
-        assert_eq!(tile_index_for_world(4, f64::NAN), 0);
+        assert_eq!(tile_index_for_world(GalaxyShape::SMALL, 4, 0.0), 8);
+        assert_eq!(tile_index_for_world(GalaxyShape::SMALL, 4, -0.001), 7);
+        assert_eq!(tile_index_for_world(GalaxyShape::SMALL, 4, -1000.0), 0);
+        assert_eq!(tile_index_for_world(GalaxyShape::SMALL, 4, -5000.0), 0);
+        assert_eq!(tile_index_for_world(GalaxyShape::SMALL, 4, 999.9), 15);
+        assert_eq!(tile_index_for_world(GalaxyShape::SMALL, 4, 1000.0), 15);
+        assert_eq!(tile_index_for_world(GalaxyShape::SMALL, 4, 1e300), 15);
+        assert_eq!(tile_index_for_world(GalaxyShape::SMALL, 4, f64::NAN), 0);
     }
 
     #[test]
@@ -183,11 +231,46 @@ mod tests {
     #[test]
     fn active_region_rejects_coarse_and_unserved_levels() {
         let r = region(0.0, 0.0, 1.0, 1.0);
-        assert_eq!(active_region_tiles(2, r), Err(NotAStarListLevel(2)));
-        assert_eq!(active_region_tiles(0, r), Err(NotAStarListLevel(0)));
+        assert_eq!(
+            active_region_tiles(2, r),
+            Err(NotAStarListLevel { level: 2, min: 3 })
+        );
+        assert_eq!(
+            active_region_tiles(0, r),
+            Err(NotAStarListLevel { level: 0, min: 3 })
+        );
         assert_eq!(
             active_region_tiles(MAX_LEVEL + 1, r),
-            Err(NotAStarListLevel(MAX_LEVEL + 1))
+            Err(NotAStarListLevel {
+                level: MAX_LEVEL + 1,
+                min: 3
+            })
+        );
+    }
+
+    #[test]
+    fn big_shapes_warm_a_bounded_set_at_their_own_levels() {
+        for shape in GalaxyShape::ALL {
+            // Never the millions of aggregate tiles of a big galaxy: the opening levels only.
+            assert_eq!(coarse_tiles_in(shape).len(), 21, "{shape}");
+        }
+        let shape = GalaxyShape::COLOSSAL;
+        let r = region(1_000_000.0, -500_000.0, 1_000_600.0, -499_400.0);
+        assert_eq!(
+            active_region_tiles_in(shape, 13, r),
+            Err(NotAStarListLevel { level: 13, min: 14 })
+        );
+        let tiles = active_region_tiles_in(shape, 14, r).expect("fine");
+        assert!((4..=16).contains(&tiles.len()), "{}", tiles.len());
+        for t in &tiles {
+            let b = shape.tile_bounds(*t);
+            assert!(b.max_x > 1_000_000.0 && b.min_x < 1_000_600.0);
+        }
+        // A region covering the whole galaxy is capped, not enumerated.
+        let all = region(-3e6, -3e6, 3e6, 3e6);
+        assert_eq!(
+            active_region_tiles_in(shape, 20, all).expect("fine").len(),
+            MAX_ACTIVE_TILES
         );
     }
 

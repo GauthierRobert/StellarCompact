@@ -13,8 +13,8 @@ use stellar_engine::action::Message;
 use stellar_engine::state::{
     Biome, Building, BuildingStatus, BuildingType, FactionId, Fleet, FleetStance, GameState,
     GameStatus, MarketOrder, MarketOrderId, MarketSide, OrderStatus, PhysicalResource, Planet,
-    Route, RouteId, RouteKind, RouteStatus, Ship, SystemId, TechId, TechProgress, TechStatus,
-    Treaty, TreatyId, TreatyStatus, TreatyType,
+    Route, RouteId, RouteKind, RouteStatus, Ship, ShipBuild, ShipBuildId, SystemId, TechId,
+    TechProgress, TechStatus, TradeOffer, Treaty, TreatyId, TreatyStatus, TreatyType, VictoryHold,
 };
 use stellar_orchestrator::view::{
     Inbox, NeighbourView, SystemAdjacency, ViewError, WorldView, WorldViewBuilder,
@@ -347,8 +347,10 @@ fn the_wire_shape_is_the_jackson_shape_plus_appended_fields() {
         },
         "ownSystems": [{
             "id": "sysA", "name": "name-sysA", "owned": true,
-            "ownedPlanets": [{"id": "planetA", "slotsTotal": 1, "freeSlots": 0, "firstFreeSlot": -1}],
-            "hasShipyard": true, "laneNeighbours": [], "hasActiveShipyard": true
+            "ownedPlanets": [{"id": "planetA", "slotsTotal": 1, "freeSlots": 0,
+                              "firstFreeSlot": -1, "biome": "TERRAN"}],
+            "hasShipyard": true, "laneNeighbours": [], "hasActiveShipyard": true,
+            "buildings": {"SHIPYARD": 1}
         }],
         "ownFleets": [{
             "id": "fleetA", "location": "sysN", "enRoute": false, "stance": "DEFENSIVE",
@@ -586,6 +588,49 @@ fn generate(case: u64) -> World {
     if factions > 2 && g.chance(50) {
         state = state.with_war(fac(0), fac(1), 3_210_123).unwrap();
     }
+    // The mechanics added since the JVM recordings: shipyard queues, directed
+    // offers with both legs, victory holds. All figures are unique plants.
+    for n in 0..g.below(4) {
+        let owner = fac(g.below(factions));
+        let id = ShipBuildId::new(format!("build-{n}-of-{owner}"));
+        state.ship_builds.insert(
+            id.clone(),
+            ShipBuild {
+                id,
+                owner,
+                system: sys(g.below(systems)),
+                spec: "dreadnought".to_owned(),
+                remaining_ticks: 7,
+                queued_tick: 0,
+            },
+        );
+    }
+    for n in 0..g.below(5) {
+        let from = g.below(factions);
+        let to = (from + 1 + g.below(factions - 1)) % factions;
+        let id = MarketOrderId::new(format!("deal-{n}-{}-{}", fac(from), fac(to)));
+        state.trade_offers.insert(
+            id.clone(),
+            TradeOffer {
+                id,
+                from: fac(from),
+                to: fac(to),
+                give: bundle(1_100_000.0 + n as f64, 0.0, 0.0, 0.0, 0.0),
+                receive: bundle(0.0, 2_200_000.0 + n as f64, 0.0, 0.0, 0.0),
+                placed_tick: 0,
+                expires_tick: 900,
+            },
+        );
+    }
+    if g.chance(30) {
+        state.victory_holds.insert(
+            VictoryHold::CONDITION.to_owned(),
+            VictoryHold {
+                holders: vec![fac(0)],
+                since_tick: 1,
+            },
+        );
+    }
 
     let mut inbox = Inbox::empty();
     for n in 0..g.below(6) {
@@ -697,12 +742,28 @@ fn generated_states_never_leak_another_factions_secrets() {
             assert_eq!(listed, visible, "case {case}: {me} sees the wrong systems");
             for system in state.systems.values() {
                 let mine = system.owner.as_ref() == Some(me);
+                // What I run or have queued myself names its systems: my own
+                // route's endpoints, my own shipyard order's yard, my own book
+                // order's hub.
+                let named_by_my_own = state
+                    .routes
+                    .values()
+                    .any(|r| r.owner == *me && r.touches(&system.id))
+                    || state
+                        .ship_builds
+                        .values()
+                        .any(|b| b.owner == *me && b.system == system.id)
+                    || state.market_orders.values().any(|o| {
+                        o.faction == *me && o.addressee.is_none() && o.hub_system == system.id
+                    });
                 if !visible.contains(&system.id) {
                     hidden_systems += 1;
                     // A hidden system may still be where one of my own fleets
                     // is heading from/at — but then it would be an anchor, so
                     // hidden means its id is nowhere at all.
-                    assert_absent(&text, system.id.as_str(), "hidden system", case, me);
+                    if !named_by_my_own {
+                        assert_absent(&text, system.id.as_str(), "hidden system", case, me);
+                    }
                 }
                 if !mine {
                     assert_absent(&text, &system.name, "foreign system name", case, me);
@@ -730,8 +791,21 @@ fn generated_states_never_leak_another_factions_secrets() {
 
             // -- neighbours carry exactly the fog-limited keys.
             for n in value["neighbours"].as_array().unwrap() {
-                let keys: BTreeSet<&str> =
-                    n.as_object().unwrap().keys().map(String::as_str).collect();
+                // `surveyed` (the observer's own exploration record) is
+                // written only when true.
+                let id = n["systemId"].as_str().unwrap();
+                let surveyed = state.factions[me]
+                    .explored_systems
+                    .iter()
+                    .any(|s| s.as_str() == id);
+                assert_eq!(n.get("surveyed").is_some(), surveyed);
+                let keys: BTreeSet<&str> = n
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|key| *key != "surveyed")
+                    .collect();
                 assert_eq!(
                     keys,
                     BTreeSet::from([
@@ -758,28 +832,123 @@ fn generated_states_never_leak_another_factions_secrets() {
                 }
             }
             for order in state.market_orders.values() {
-                if order.addressee.as_ref() != Some(me) {
+                // An offer addressed to me is listed by id; my own book order
+                // is listed in full; nothing else of any order is.
+                let my_book_order = order.faction == *me && order.addressee.is_none();
+                if order.addressee.as_ref() != Some(me) && !my_book_order {
                     assert_absent(&text, order.id.as_str(), "private offer", case, me);
                 }
-                assert_absent(
-                    &text,
-                    &format!("{}", order.quantity.trunc()),
-                    "order size",
-                    case,
-                    me,
+                if !my_book_order {
+                    assert_absent(
+                        &text,
+                        &format!("{}", order.quantity.trunc()),
+                        "order size",
+                        case,
+                        me,
+                    );
+                    assert_absent(
+                        &text,
+                        &format!("{}", order.price.trunc()),
+                        "order price",
+                        case,
+                        me,
+                    );
+                }
+            }
+            assert_eq!(
+                view.orders.len(),
+                state
+                    .market_orders
+                    .values()
+                    .filter(|o| o.faction == *me && o.addressee.is_none())
+                    .count(),
+                "case {case}: {me}'s own book orders"
+            );
+            // -- routes: mine in full; an enemy's only by id/owner/endpoint and
+            // only where one of my parked fleets can strike it; never a volume
+            // that is not mine.
+            for route in state.routes.values() {
+                let mine = route.owner == *me;
+                let sighted = state.at_war(me, &route.owner)
+                    && state.fleets.values().any(|f| {
+                        f.owner == *me
+                            && f.enroute_path.as_ref().is_none_or(Vec::is_empty)
+                            && f.location.as_ref().is_some_and(|at| {
+                                [&route.system_a, &route.system_b].into_iter().any(|end| {
+                                    at == end
+                                        || world.lanes.get(at).is_some_and(|n| n.contains(end))
+                                })
+                            })
+                    });
+                assert_eq!(
+                    view.routes.iter().any(|r| r.id == route.id),
+                    mine,
+                    "case {case}: {me} own route {}",
+                    route.id
                 );
-                assert_absent(
-                    &text,
-                    &format!("{}", order.price.trunc()),
-                    "order price",
-                    case,
-                    me,
+                assert_eq!(
+                    view.sighted_routes.iter().any(|r| r.id == route.id),
+                    sighted && !mine,
+                    "case {case}: {me} sighted route {}",
+                    route.id
+                );
+                if !mine && !sighted {
+                    assert_absent(&text, route.id.as_str(), "route", case, me);
+                }
+            }
+            for sighted in &view.sighted_routes {
+                assert!(
+                    visible.contains(&sighted.at),
+                    "case {case}: sighted at a hidden system"
                 );
             }
-            for route in state.routes.keys() {
-                assert_absent(&text, route.as_str(), "route", case, me);
+            if !state.routes.values().any(|r| r.owner == *me) {
+                assert_absent(&text, "3300000", "route volume", case, me);
             }
-            assert_absent(&text, "3300000", "route volume", case, me);
+            // -- shipyard queues: only my own.
+            for build in state.ship_builds.values() {
+                assert_eq!(
+                    view.ship_builds.iter().any(|b| b.id == build.id),
+                    build.owner == *me,
+                    "case {case}: {me} build {}",
+                    build.id
+                );
+                if build.owner != *me {
+                    assert_absent(&text, build.id.as_str(), "foreign ship build", case, me);
+                }
+            }
+            if !state.ship_builds.values().any(|b| b.owner == *me) {
+                assert_absent(&text, "dreadnought", "foreign hull", case, me);
+            }
+            // -- directed offers: both legs, only to the two parties.
+            for offer in state.trade_offers.values() {
+                let party = offer.from == *me || offer.to == *me;
+                assert_eq!(
+                    view.trade_offers.iter().any(|o| o.id == offer.id),
+                    party,
+                    "case {case}: {me} offer {}",
+                    offer.id
+                );
+                assert_eq!(
+                    view.pending_offers.iter().any(|o| o.id == offer.id),
+                    offer.to == *me,
+                    "case {case}: {me} pending {}",
+                    offer.id
+                );
+                if !party {
+                    assert_absent(&text, offer.id.as_str(), "third-party offer", case, me);
+                    for amount in [offer.give.energy, offer.receive.minerals] {
+                        assert_absent(&text, &format!("{}", amount.trunc()), "offer leg", case, me);
+                    }
+                }
+            }
+            // -- trade hubs: only systems the view already shows.
+            for hub in &view.trade_hubs {
+                assert!(visible.contains(hub), "case {case}: hub at a hidden system");
+            }
+            // -- victory holds are public; the price list needs a profile.
+            assert_eq!(view.victory_holds.len(), state.victory_holds.len());
+            assert!(view.rules.is_none(), "no profile, no price list");
             assert_absent(&text, "3210123", "war", case, me);
 
             // -- inbox: only what was addressed to me.
@@ -799,4 +968,99 @@ fn generated_states_never_leak_another_factions_secrets() {
     assert!(views > 1000, "{views} views");
     assert!(neighbours_seen > 1000, "{neighbours_seen} neighbours");
     assert!(hidden_systems > 1000, "{hidden_systems} hidden systems");
+}
+
+/// The profile-derived parts of a view — the price list, the terraform flags,
+/// fleet strength — are functions of the public balance profile and of the
+/// observer's own holdings: building with a profile changes nothing else, and
+/// nothing another faction keeps secret moves them.
+#[test]
+fn the_price_list_is_public_configuration_and_the_observers_own_state() {
+    let profile = stellar_engine::config::BalanceProfile::small_default();
+    let strip = |mut value: Value| {
+        let root = value.as_object_mut().unwrap();
+        root.remove("rules");
+        for fleet in root["ownFleets"].as_array_mut().unwrap() {
+            let fleet = fleet.as_object_mut().unwrap();
+            fleet.remove("canCapture");
+            fleet.remove("strength");
+        }
+        for system in root["ownSystems"].as_array_mut().unwrap() {
+            for planet in system["ownedPlanets"].as_array_mut().unwrap() {
+                let planet = planet.as_object_mut().unwrap();
+                planet.remove("terraformReady");
+                planet.remove("terraformsTo");
+            }
+        }
+        value
+    };
+    let mut priced = 0usize;
+    for case in 0..120u64 {
+        let world = generate(case);
+        for me in world.state.factions.keys() {
+            let plain = WorldViewBuilder::build(&world.state, &world.adjacency, me, &[]).unwrap();
+            let full = WorldViewBuilder::build_with_profile(
+                &world.state,
+                &world.adjacency,
+                me,
+                &[],
+                &profile,
+            )
+            .unwrap();
+            assert_eq!(
+                strip(serde_json::to_value(&full).unwrap()),
+                serde_json::to_value(&plain).unwrap(),
+                "case {case}: {me}"
+            );
+            let rules = full.rules.clone().expect("a profile gives a price list");
+            assert!(rules.colony_cost.minerals > 0.0);
+            priced += 1;
+
+            // Rewrite everything the other factions keep to themselves: the
+            // observer's profile-derived view must not move.
+            let mut other_world = world.state.clone();
+            for faction in other_world.factions.values_mut().filter(|f| f.id != *me) {
+                faction.stockpiles = bundle(1.0, 2.0, 3.0, 4.0, 5.0);
+                faction.tech_progress.clear();
+            }
+            other_world.fleets.retain(|_, fleet| fleet.owner == *me);
+            other_world
+                .ship_builds
+                .retain(|_, build| build.owner == *me);
+            other_world
+                .trade_offers
+                .retain(|_, offer| offer.from == *me);
+            other_world
+                .market_orders
+                .retain(|_, order| order.faction == *me);
+            for system in other_world
+                .systems
+                .values_mut()
+                .filter(|s| s.owner.as_ref() != Some(me))
+            {
+                for planet in &mut system.planets {
+                    planet.buildings.clear();
+                    planet.population = 1;
+                }
+            }
+            let again = WorldViewBuilder::build_with_profile(
+                &other_world,
+                &world.adjacency,
+                me,
+                &[],
+                &profile,
+            )
+            .unwrap();
+            assert_eq!(again.rules, Some(rules), "case {case}: {me} price list");
+            assert_eq!(
+                again.own_fleets, full.own_fleets,
+                "case {case}: {me} fleets"
+            );
+            assert_eq!(
+                again.own_systems, full.own_systems,
+                "case {case}: {me} systems"
+            );
+        }
+    }
+    assert!(priced > 300, "{priced} priced views");
 }

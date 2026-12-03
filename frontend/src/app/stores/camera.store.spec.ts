@@ -7,6 +7,8 @@ import {
   CAMERA_ZMIN,
   CAMERA_ZMAX,
   GALAXY_R_MAX_DEFAULT,
+  ORIGIN_REBASE_PX,
+  cameraZMax,
 } from './camera.store';
 
 // ---------------------------------------------------------------------------
@@ -122,6 +124,7 @@ describe('CameraStore', () => {
 
   it('zoomTo clamps tz to ZMAX', () => {
     store.setViewport({ cssWidth: 800, cssHeight: 600, dpr: 1 });
+    store.setRMax(1000);
     store.zoomTo(400, 300, 999);
     expect(store.state().tz).toBe(CAMERA_ZMAX);
   });
@@ -182,6 +185,7 @@ describe('CameraStore', () => {
 
   it('scale does not exceed BASE^ZMAX * fitScale', () => {
     store.setViewport({ cssWidth: 800, cssHeight: 600, dpr: 1 });
+    store.setRMax(1000);
     store.zoomTo(400, 300, 999);
     for (let i = 0; i < 300; i++) store.stepFrame(0.016, null);
     const maxScale = store.fitScale() * Math.pow(CAMERA_BASE, CAMERA_ZMAX);
@@ -225,6 +229,7 @@ describe('CameraStore', () => {
   });
 
   it('jumpTo clamps tz', () => {
+    store.setRMax(1000);
     store.jumpTo(0, 0, 999);
     expect(store.state().tz).toBe(CAMERA_ZMAX);
   });
@@ -363,5 +368,124 @@ describe('CameraStore', () => {
     while (store.stepFrame(0.016, null) && frames < 5000) frames++;
     expect(frames).toBeGreaterThan(0);
     expect(frames).toBeLessThan(5000);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Galaxy scale: zoom range and floating origin for every galaxy shape
+// ---------------------------------------------------------------------------
+
+describe('CameraStore at galaxy scale', () => {
+  let store: CameraStore;
+  const SHAPES = [
+    { name: 'small', rMax: 1000, zMax: 15 },
+    { name: 'medium', rMax: 16_000, zMax: 19 },
+    { name: 'large', rMax: 128_000, zMax: 22 },
+    { name: 'colossal', rMax: 2_048_000, zMax: 26 },
+  ];
+
+  beforeEach(() => {
+    TestBed.configureTestingModule({ providers: [provideZonelessChangeDetection()] });
+    store = TestBed.inject(CameraStore);
+    store.setViewport({ cssWidth: 1280, cssHeight: 720, dpr: 1 });
+  });
+
+  it('extends the zoom range by log2(rMax / 1000) so every shape reaches the same magnification', () => {
+    let deepest: number | null = null;
+    for (const s of SHAPES) {
+      expect(cameraZMax(s.rMax)).toBe(s.zMax);
+      store.setRMax(s.rMax);
+      expect(store.zMax()).toBe(s.zMax);
+      store.jumpTo(0, 0, 999);
+      expect(store.state().tz).toBe(s.zMax);
+      // px per world unit at the deepest zoom is the same in every shape.
+      const scaleAtMax = store.fitScale() * Math.pow(CAMERA_BASE, s.zMax);
+      deepest ??= scaleAtMax;
+      expect(scaleAtMax).toBeCloseTo(deepest, 6);
+    }
+    // Whole galaxy → single system: more than 8 orders of magnitude for colossal.
+    const span = Math.pow(CAMERA_BASE, 26 - CAMERA_ZMIN);
+    expect(span).toBeGreaterThan(1e8);
+    // Radii at or below the reference never shrink the historical range.
+    expect(cameraZMax(500)).toBe(CAMERA_ZMAX);
+    expect(cameraZMax(0)).toBe(CAMERA_ZMAX);
+    expect(cameraZMax(Number.NaN)).toBe(CAMERA_ZMAX);
+  });
+
+  it('pulls the camera back inside the range when the galaxy shrinks', () => {
+    store.setRMax(2_048_000);
+    store.jumpTo(0, 0, 26);
+    for (let i = 0; i < 400; i++) store.stepFrame(0.016, null);
+    expect(store.state().z).toBe(26);
+    store.setRMax(1000);
+    expect(store.state().tz).toBe(15);
+    expect(store.state().z).toBe(15);
+  });
+
+  it('keeps the float32 GPU frame within the re-base budget at the rim of a colossal galaxy', () => {
+    const rMax = 2_048_000;
+    store.setRMax(rMax);
+    // A star near the rim, viewed at the deepest zoom.
+    const star = { x: rMax * 0.7071 - 13.37, y: rMax * 0.7071 + 4.2 };
+    store.jumpTo(star.x, star.y, 26);
+    for (let i = 0; i < 600; i++) store.stepFrame(0.016, null);
+    const cam = store.state();
+    expect(cam.x).toBe(star.x);
+    expect(cam.z).toBe(26);
+    const scale = store.scale();
+    expect(scale).toBeGreaterThan(5000); // thousands of px per world unit
+
+    // The origin tracked the camera: what the GPU sees is bounded in PIXELS.
+    const o = store.origin();
+    expect(Math.hypot(cam.x - o.x, cam.y - o.y) * scale).toBeLessThanOrEqual(ORIGIN_REBASE_PX);
+
+    // float32 round-trip of origin-relative positions is sub-pixel exact; the
+    // same positions as absolute float32 would be off by hundreds of pixels.
+    const f32 = Math.fround;
+    for (const d of [0, 0.01, 0.05, -0.03]) {
+      const wx = star.x + d;
+      const exactPx = (wx - cam.x) * scale;
+      const relPx = (f32(wx - o.x) - f32(cam.x - o.x)) * scale;
+      expect(Math.abs(relPx - exactPx)).toBeLessThan(0.01);
+    }
+    const absErrPx = Math.abs((f32(star.x + 0.05) - f32(cam.x)) * scale - 0.05 * scale);
+    expect(absErrPx).toBeGreaterThan(100);
+
+    // Sub-pixel pans at the rim are still representable in float64 world coords
+    // (no jitter): a 1px drag moves the camera by exactly 1px worth of world.
+    const before = store.state().x;
+    store.applyPanDelta(1, 0, 0.016);
+    const movedPx = (before - store.state().x) * store.scaleT();
+    expect(movedPx).toBeCloseTo(1, 4);
+  });
+
+  it('re-bases the origin while panning at depth and never while zoomed out', () => {
+    store.setRMax(2_048_000);
+    store.jumpTo(1_000_000, -500_000, 0);
+    for (let i = 0; i < 400; i++) store.stepFrame(0.016, null);
+    // Whole-galaxy view: the camera is 1e6 units from the origin but only a few
+    // hundred pixels, so no re-base is needed.
+    expect(store.origin()).toEqual({ x: 0, y: 0 });
+    store.jumpTo(1_000_000, -500_000, 24);
+    for (let i = 0; i < 600; i++) store.stepFrame(0.016, null);
+    const first = store.origin();
+    expect(first.x).not.toBe(0);
+    // A long pan at depth: the origin follows, the drift stays bounded throughout.
+    let rebases = 0;
+    let last = first;
+    for (let i = 0; i < 400; i++) {
+      store.applyPanDelta(-900, 300, 0.016);
+      store.stepFrame(0.016, null);
+      const o = store.origin();
+      if (o !== last) {
+        rebases++;
+        last = o;
+      }
+      const c = store.state();
+      expect(Math.hypot(c.x - o.x, c.y - o.y) * store.scale()).toBeLessThanOrEqual(
+        ORIGIN_REBASE_PX + 2000,
+      );
+    }
+    expect(rebases).toBeGreaterThan(5);
   });
 });

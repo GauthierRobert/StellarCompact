@@ -14,7 +14,7 @@ import {
 } from '@angular/core';
 import {
   CameraStore,
-  CAMERA_ZMAX,
+  CAMERA_BASE,
   FactionStore,
   OverlayStore,
   SelectionStore,
@@ -25,6 +25,7 @@ import {
 } from '../../stores';
 import { ViewSettingsStore } from '../../stores/view-settings.store';
 import { DemoModeService } from '../../services/demo-mode.service';
+import { systemName } from '../../util/system-names';
 import { TileManager, viewKey, type LayeredScene } from './tile-manager';
 import { CanvasDrawLayer, proceduralPlanets } from './canvas-draw-layer';
 import { WebglDrawLayer } from './webgl-draw-layer';
@@ -33,6 +34,7 @@ import {
   buildFogReveals,
   buildOverlayMarks,
   buildOverlayRoutes,
+  positionIndex,
   buildTerritories,
   hexToRgb01,
   indexStarsBySystemId,
@@ -130,7 +132,7 @@ import type { SelectedObjectInfo, SelectedSectorInfo } from '../../stores/select
         display: block;
         position: absolute;
         inset: 0;
-        background: #000308;
+        background: #000;
       }
       .galaxy-canvas {
         display: block;
@@ -156,10 +158,8 @@ import type { SelectedObjectInfo, SelectedSectorInfo } from '../../stores/select
         border: 1px solid rgba(255, 255, 255, 0.3);
         border-radius: 4px;
         background: rgba(0, 0, 0, 0.82);
-        color: #ffd9a0;
-        font:
-          12px/1.3 system-ui,
-          sans-serif;
+        color: var(--sc-warn);
+        font: 13px/1.3 var(--din-body);
         pointer-events: none;
       }
       .galaxy-fallback {
@@ -170,10 +170,8 @@ import type { SelectedObjectInfo, SelectedSectorInfo } from '../../stores/select
         justify-content: center;
         padding: 2rem;
         text-align: center;
-        color: #aab4d6;
-        font:
-          14px/1.5 system-ui,
-          sans-serif;
+        color: var(--sc-text-dim);
+        font: 14px/1.5 var(--din-body);
         pointer-events: none;
       }
       .sector-tooltip {
@@ -184,8 +182,8 @@ import type { SelectedObjectInfo, SelectedSectorInfo } from '../../stores/select
         flex-direction: column;
         gap: 1px;
         padding: 4px 8px;
-        background: rgba(4, 8, 16, 0.82);
-        border: 1px solid rgba(96, 170, 255, 0.35);
+        background: var(--sc-panel);
+        border: 1px solid var(--sc-border-bright);
         border-radius: 4px;
         backdrop-filter: blur(4px);
         -webkit-backdrop-filter: blur(4px);
@@ -193,19 +191,15 @@ import type { SelectedObjectInfo, SelectedSectorInfo } from '../../stores/select
         white-space: nowrap;
       }
       .sector-tooltip-name {
-        font:
-          700 11px/1.1 'Courier New',
-          monospace;
+        font: 600 13px/1.2 var(--din-body);
         letter-spacing: 0.5px;
-        color: #d6e8ff;
+        color: var(--sc-text);
       }
       .sector-tooltip-desig {
-        font:
-          600 9px/1 'Courier New',
-          monospace;
+        font: 500 12px/1 var(--din-body);
         letter-spacing: 1.5px;
         text-transform: uppercase;
-        color: rgba(120, 170, 235, 0.7);
+        color: var(--sc-text-dim);
       }
     `,
   ],
@@ -282,6 +276,11 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
   private downT = 0;
   private moved = 0;
   private dragPointerId = -1;
+
+  // touch pointers currently down (pinch-zoom) and the previous pinch sample
+  private readonly touches = new Map<number, { x: number; y: number }>();
+  private pinchDist = 0;
+  private pinchMid = { x: 0, y: 0 };
 
   // pending zoom anchor (consumed by stepFrame while easing)
   private anchor: ZoomAnchor | null = null;
@@ -530,7 +529,26 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
   onPointerDown(e: PointerEvent): void {
     // One pointer drives the camera: ignore secondary touches and non-primary
     // mouse buttons (they would otherwise corrupt the drag deltas).
-    if (e.isPrimary === false || (e.pointerType === 'mouse' && e.button > 0)) {
+    if (e.pointerType === 'mouse' && e.button > 0) {
+      return;
+    }
+    if (e.pointerType === 'touch') {
+      this.touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
+      if (this.touches.size === 2) {
+        // Second finger down: the gesture becomes a pinch (never a tap).
+        this.dragging = false;
+        this.moved = Infinity;
+        this.pinchDist = this.touchSpread();
+        this.pinchMid = this.touchMid();
+        this.camera.resetMomentum();
+        this.requestFrame();
+        return;
+      }
+      if (this.touches.size > 2) {
+        return;
+      }
+    } else if (e.isPrimary === false) {
       return;
     }
     this.dragging = true;
@@ -553,6 +571,13 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     const rect = this.canvasRef().nativeElement.getBoundingClientRect();
     this.hoverX = e.clientX - rect.left;
     this.hoverY = e.clientY - rect.top;
+    if (e.pointerType === 'touch' && this.touches.has(e.pointerId)) {
+      this.touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (this.touches.size >= 2) {
+        this.applyPinch(rect, e.timeStamp);
+        return;
+      }
+    }
     if (!this.dragging) {
       if (this.settings.showSectors()) {
         this.updateHoveredSector();
@@ -580,6 +605,9 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
   }
 
   onPointerUp(e: PointerEvent): void {
+    if (this.endTouch(e)) {
+      return;
+    }
     if (!this.dragging || e.pointerId !== this.dragPointerId) {
       return;
     }
@@ -595,12 +623,78 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
 
   /** A cancelled gesture (OS took the pointer) ends the drag WITHOUT a tap. */
   onPointerCancel(e: PointerEvent): void {
+    this.touches.delete(e.pointerId);
+    this.pinchDist = 0;
     if (e.pointerId !== this.dragPointerId) {
       return;
     }
     this.dragging = false;
     this.camera.resetMomentum();
     this.requestFrame();
+  }
+
+  /** Distance between the two active touches (CSS px). */
+  private touchSpread(): number {
+    const [a, b] = [...this.touches.values()];
+    return a && b ? Math.hypot(a.x - b.x, a.y - b.y) : 0;
+  }
+
+  /** Midpoint of the two active touches (client px). */
+  private touchMid(): { x: number; y: number } {
+    const [a, b] = [...this.touches.values()];
+    return a && b ? { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } : { x: 0, y: 0 };
+  }
+
+  /**
+   * Two-finger pinch: zoom about the fingers' midpoint by the change in their
+   * spread, and pan by the midpoint's travel. Uses only the camera store's
+   * public mutators (the zoom maths stays in the store).
+   */
+  private applyPinch(rect: DOMRect, timeStamp: number): void {
+    const spread = this.touchSpread();
+    const mid = this.touchMid();
+    if (this.pinchDist > 0 && spread > 0) {
+      const dz = Math.log(spread / this.pinchDist) / Math.log(CAMERA_BASE);
+      const dt = Math.max(1, timeStamp - this.lastT) / 1000;
+      this.camera.applyPanDelta(mid.x - this.pinchMid.x, mid.y - this.pinchMid.y, dt);
+      this.camera.resetMomentum();
+      if (Math.abs(dz) > 1e-4) {
+        this.anchor = this.camera.zoomTo(mid.x - rect.left, mid.y - rect.top, dz);
+      }
+    }
+    this.pinchDist = spread;
+    this.pinchMid = mid;
+    this.lastT = timeStamp;
+    this.requestFrame();
+  }
+
+  /**
+   * Bookkeeping for a lifted touch. Returns true when the lift was part of a
+   * pinch (so it must not be treated as a tap / drag end). When one finger
+   * remains it seamlessly takes over as a one-finger pan.
+   */
+  private endTouch(e: PointerEvent): boolean {
+    if (e.pointerType !== 'touch' || !this.touches.has(e.pointerId)) {
+      return false;
+    }
+    const wasPinch = this.touches.size >= 2;
+    this.touches.delete(e.pointerId);
+    (e.target as HTMLElement).releasePointerCapture?.(e.pointerId);
+    if (!wasPinch) {
+      return false;
+    }
+    this.pinchDist = 0;
+    const rest = [...this.touches.entries()][0];
+    if (rest && this.touches.size === 1) {
+      this.dragging = true;
+      this.dragPointerId = rest[0];
+      this.lastX = rest[1].x;
+      this.lastY = rest[1].y;
+      this.lastT = e.timeStamp;
+      this.moved = Infinity;
+    }
+    this.requestFrame();
+    return true;
   }
 
   /**
@@ -689,6 +783,31 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     }
     if (best) {
       this.selection.selectSystem(this.toSelectedSystem(best));
+      return;
+    }
+    // No loaded tile star under the tap: fall back to the overlay's own system
+    // positions, so a live system is selectable at any zoom.
+    let bestSys: SystemOverlay | null = null;
+    for (const sys of this.overlay.allSystems()) {
+      if (sys.x === undefined || sys.y === undefined) {
+        continue;
+      }
+      const d = (w2s.x(sys.x) - sx) ** 2 + (w2s.y(sys.y) - sy) ** 2;
+      if (d < bestD) {
+        bestD = d;
+        bestSys = sys;
+      }
+    }
+    if (bestSys) {
+      this.selection.selectSystem({
+        systemId: bestSys.systemId,
+        name: systemName(bestSys.systemId),
+        ownerFactionId: bestSys.ownerFactionId,
+        starClass: '',
+        planets: [],
+        blockaded: bestSys.blockaded,
+        battle: bestSys.battle,
+      });
       return;
     }
 
@@ -810,8 +929,11 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     const idStr = activeSystemIdOf(star) ?? '';
     const ov = this.overlay.getSystem(idStr);
     const demoSys = this.demo.systemById(idStr);
-    const name = demoSys?.name ?? `System ${idStr}`;
-    const planets = proceduralPlanets(star).map((_, i) => ({
+    const name = demoSys?.name ?? systemName(idStr);
+    // Planet rows are synthesised ONLY for the scripted demo world. A live
+    // system's planets come from the server (GET /api/galaxy/{seed}/system/{id})
+    // in the live inspector — never invented here.
+    const planets = (demoSys ? proceduralPlanets(star) : []).map((_, i) => ({
       planetId: `${idStr}-${i}`,
       name: `${name} ${ROMAN[i] ?? i + 1}`,
       biome: BIOMES[(star.id + i) % BIOMES.length],
@@ -877,8 +999,11 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     // (the PoC system-dive depth) that only ever raises the target, so a deeper
     // current zoom keeps zooming in instead of snapping out.
     const cur = this.camera.state().tz;
-    const target = best ? Math.max(cur + 2.4, 9) : cur + 2.4;
-    const tz = Math.min(CAMERA_ZMAX, target);
+    // The dive depth and the cap follow the galaxy's zoom range (9 / 15 for the
+    // small galaxy; a colossal one goes 11 levels deeper).
+    const zMax = this.camera.zMax();
+    const target = best ? Math.max(cur + 2.4, zMax - 6) : cur + 2.4;
+    const tz = Math.min(zMax, target);
     this.camera.jumpTo(best ? best.x : wx, best ? best.y : wy, tz);
     this.anchor = null;
     this.requestFrame();
@@ -972,6 +1097,14 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     }
     this.lastFetchKey = key;
     const seq = ++this.fetchSeq;
+    // Map-style placeholders: draw what is already cached for this view RIGHT
+    // NOW (missing tiles stand in as their cached parent / children), then swap
+    // in the real tiles when they arrive — a slow tile is never a blank hole.
+    const cached = this.tileManager.snapshot(seed, bbox, levelF, rMax);
+    if (cached.ready + cached.placeholders > 0) {
+      this.sceneStars = cached.stars;
+      this.sceneAggregates = cached.aggregates;
+    }
     // No "one at a time" gate: a newer view starts immediately. The manager
     // aborts requests the new view no longer covers and shares the rest.
     this.tileManager
@@ -1240,7 +1373,7 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
         fog: { enabled: fogEnabled, reveals: [] },
       };
     }
-    const byId = indexStarsBySystemId(this.sceneStars, systems);
+    const byId = positionIndex(systems, indexStarsBySystemId(this.sceneStars, systems));
     const colourOf = (id: string) => this.factions.getById(id)?.colour;
     return {
       marks: this.settings.showConflict()
@@ -1261,7 +1394,7 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
    */
   private buildOwnershipOnlyMarks(
     systems: readonly SystemOverlay[],
-    byId: ReadonlyMap<string, RenderStar>,
+    byId: ReadonlyMap<string, { readonly x: number; readonly y: number }>,
     colourOf: (id: string) => string | undefined,
   ): readonly RenderOverlayMark[] {
     return buildOverlayMarks(systems, byId, colourOf).map((m) => ({

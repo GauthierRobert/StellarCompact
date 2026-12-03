@@ -491,6 +491,11 @@ pub struct Combat {
     /// captures nothing.
     #[serde(default)]
     pub capture_min_attack_power: f64,
+    /// Defence an owned system's population contributes to its garrison when
+    /// the system is assaulted, per head (`>= 0`; 0, the default when
+    /// omitted, means an ungarrisoned system falls to any assault).
+    #[serde(default)]
+    pub militia_defense_per_pop: f64,
 }
 
 canonical_record!(Combat as "Combat" {
@@ -507,6 +512,7 @@ canonical_record!(Combat as "Combat" {
     loss_fraction_winner => "lossFractionWinner",
     loss_fraction_loser => "lossFractionLoser",
     capture_min_attack_power => "captureMinAttackPower",
+    militia_defense_per_pop => "militiaDefensePerPop",
 });
 
 impl Combat {
@@ -535,6 +541,7 @@ impl Combat {
             loss_fraction_winner: 0.0,
             loss_fraction_loser: 1.0,
             capture_min_attack_power: 0.0,
+            militia_defense_per_pop: 0.0,
         }
     }
 
@@ -550,6 +557,7 @@ impl Combat {
         }
         self.loss_fraction_winner = non_negative(self.loss_fraction_winner);
         self.capture_min_attack_power = non_negative(self.capture_min_attack_power);
+        self.militia_defense_per_pop = non_negative(self.militia_defense_per_pop);
         self
     }
 }

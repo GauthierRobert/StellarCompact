@@ -363,6 +363,10 @@ fn check_additions(
         "combat.captureMinAttackPower must be finite and >= 0",
     )?;
     check(
+        combat.militia_defense_per_pop.is_finite() && combat.militia_defense_per_pop >= 0.0,
+        "combat.militiaDefensePerPop must be finite and >= 0",
+    )?;
+    check(
         reputation.break_penalty_max_ticks >= 0,
         "diplomacy.reputation.breakPenaltyMaxTicks must be >= 0",
     )?;

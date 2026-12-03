@@ -25,8 +25,13 @@ use stellar_orchestrator::view::{SystemAdjacency, WorldView, WorldViewBuilder};
 
 use common::fixtures::*;
 
+/// `small-default` with free colonies: these scenarios show the bot a view
+/// without a price list (and are too poor to found a colony at the shipped
+/// price), and assert on what it decides, not on what it can pay.
 fn profile() -> BalanceProfile {
-    BalanceProfile::small_default()
+    let mut profile = BalanceProfile::small_default();
+    profile.colonisation.cost = stellar_engine::state::ResourceBundle::ZERO;
+    profile
 }
 
 fn is_valid(state: &GameState, actor: &FactionId, action: &Action) -> bool {

@@ -40,12 +40,15 @@ fn both_shipped_profiles_load_and_validate() {
     );
 }
 
-/// Hashes of the parsed profiles recorded from the JVM engine: every number in
-/// both files is read, defaulted and normalised identically.
+/// Rust-golden hashes of the parsed shipped profiles: a pin against an
+/// unintended change of any shipped number or of how one is read, defaulted
+/// and normalised.
 ///
-/// The one difference since is the gas-giant yield row, keyed `gas` in the JVM
-/// profiles and `gasGiant` now: with that key put back, the hashes are the
-/// JVM's; as shipped, they are the Rust-golden ones below.
+/// They were the JVM engine's hashes while the profiles were the JVM's. The
+/// profiles have since gained the groups and knobs of the mechanics completed
+/// in Rust (`shipyard`, `trade`, `routes`, `colonisation`, ...) and a balance
+/// pass, so every pin here is re-recorded whenever a shipped number changes
+/// on purpose (game-design 08, "Measured balance").
 #[test]
 fn parsed_profiles_hash_like_the_reference() {
     let with_jvm_key = |mut profile: BalanceProfile| {
@@ -55,15 +58,15 @@ fn parsed_profiles_hash_like_the_reference() {
     };
     assert_eq!(
         with_jvm_key(small()),
-        "6f049a7addb4c83a7f59c021aa1f4363d4e200579cd4aa49244c4aa851abde95"
+        "cdd68f6391418ecd4e8fbae0bc643d9a56e1cc3d8a76196d0a0f50ee261421f0"
     );
     assert_eq!(
         with_jvm_key(large()),
-        "18bc5060542df1d410ce7911f104733701447ee865bfa607004ec31f2b8e4a41"
+        "349f5183f590f865e6929134f8fe93631e2a38da1b0bbc0943b4bc363134a460"
     );
     assert_eq!(
         sha256_hex(&small()),
-        "ab32415496248364b267f7efac9b6210b1bf147fece3e1d8a7d3de1c9a50014c"
+        "43dc340213635d2e0cf9a2868bd16df9ab84d47251b78cf5454ee977e5314bae"
     );
 }
 

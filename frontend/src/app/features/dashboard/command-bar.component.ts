@@ -111,16 +111,16 @@ function fmtDelta(d: number): string {
     .divider { width: 1px; height: 28px; background: var(--sc-border); flex-shrink: 0; }
     .resources { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
     .resources--empty { opacity: 0.4; }
-    .await-text { font: 11px var(--sc-mono); color: var(--sc-text-dim); font-style: italic; }
+    .await-text { font: 12px var(--sc-mono); color: var(--sc-text-dim); font-style: italic; }
     .res-pill {
       display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px;
       border-radius: var(--rounded-pill); background: transparent; border: 1px solid var(--sc-border);
-      font: 600 11px/1 var(--sc-mono); font-variant-numeric: tabular-nums; transition: border-color 0.2s;
+      font: 600 12px/1 var(--sc-mono); font-variant-numeric: tabular-nums; transition: border-color 0.2s;
     }
     .res-pill:hover { border-color: var(--sc-border-bright); }
     .res-glyph { font-size: 12px; }
     .res-val { color: var(--sc-text); }
-    .res-delta { font-size: 9.5px; }
+    .res-delta { font-size: 12px; }
     .pos { color: var(--sc-good); }
     .neg { color: var(--sc-bad); }
     .res-credits .res-glyph, .res-credits .res-val { color: var(--sc-credits); }

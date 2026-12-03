@@ -7,7 +7,7 @@ use axum::{
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use serde::{Deserialize, Serialize};
-use stellar_galaxy::{GameSeed, Planet, SpectralClass, StarId, TileAddress, system};
+use stellar_galaxy::{GalaxyShape, GameSeed, Planet, SpectralClass, StarId, TileAddress, system};
 
 use super::{
     cache::TileCache,
@@ -64,6 +64,25 @@ fn parse_address(level: &str, x: &str, y: &str) -> Result<TileAddress, ApiError>
     TileAddress::new(level, x, y).map_err(|_| out_of_range())
 }
 
+/// `?shape=`: the galaxy size class. Absent means `small` (the original URL space, unchanged);
+/// otherwise it must be the exact lower-case wire name, so each tile keeps one spelling.
+fn parse_shape(shape: Option<&str>) -> Result<GalaxyShape, ApiError> {
+    match shape {
+        None => Ok(GalaxyShape::SMALL),
+        Some(name) => GalaxyShape::from_name(name)
+            .filter(|shape| shape.name() == name)
+            .ok_or_else(|| {
+                ApiError::bad_request("shape must be one of: small, medium, large, colossal")
+            }),
+    }
+}
+
+/// Query of the tile endpoint.
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct TileQuery {
+    shape: Option<String>,
+}
+
 /// The validators and caching headers every representation of an immutable resource carries.
 fn immutable_headers(
     tag: ResourceTag,
@@ -76,7 +95,7 @@ fn immutable_headers(
     ]
 }
 
-/// `GET|HEAD /api/galaxy/{gameSeed}/tile/{level}/{x}/{y}` → `200` tile | `304`.
+/// `GET|HEAD /api/galaxy/{gameSeed}/tile/{level}/{x}/{y}[?shape=]` → `200` tile | `304`.
 ///
 /// A conditional request that matches is answered from the address alone — the tile is
 /// neither generated nor looked up. Otherwise the body comes from the [`TileCache`] already
@@ -84,11 +103,13 @@ fn immutable_headers(
 pub(super) async fn tile(
     State(cache): State<TileCache>,
     ApiPath((seed, level, x, y)): ApiPath<(String, String, String, String)>,
+    ApiQuery(query): ApiQuery<TileQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let seed = parse_seed(&seed)?;
+    let shape = parse_shape(query.shape.as_deref())?;
     let address = parse_address(&level, &x, &y)?;
-    let tag = ResourceTag::tile(seed, address, SCHEMA_VERSION);
+    let tag = ResourceTag::tile_in(seed, shape, address, SCHEMA_VERSION);
     let encoding = Encoding::negotiate(&headers);
 
     if tag.matches_if_none_match(&headers) {
@@ -96,7 +117,7 @@ pub(super) async fn tile(
     }
 
     let body = cache
-        .get(seed, address)
+        .get_in(seed, shape, address)
         .await
         .map_err(ApiError::internal)?
         .bytes(encoding);
@@ -115,9 +136,10 @@ pub(super) async fn tile(
 }
 
 /// Query of the pre-bake endpoint: a fine level and the active region's world bbox.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PrebakeQuery {
+    shape: Option<String>,
     level: u32,
     min_x: f64,
     min_y: f64,
@@ -137,7 +159,7 @@ pub struct PrebakeResult {
     pub total_tiles: usize,
 }
 
-/// `POST /api/galaxy/{gameSeed}/prebake?level=&minX=&minY=&maxX=&maxY=` → [`PrebakeResult`].
+/// `POST /api/galaxy/{gameSeed}/prebake?level=&minX=&minY=&maxX=&maxY=[&shape=]` → [`PrebakeResult`].
 ///
 /// An operations endpoint (it spends CPU and cache capacity on request), so it requires an
 /// authenticated principal.
@@ -148,7 +170,9 @@ pub(super) async fn prebake(
     ApiQuery(query): ApiQuery<PrebakeQuery>,
 ) -> Result<Response, ApiError> {
     let seed = parse_seed(&seed)?;
+    let shape = parse_shape(query.shape.as_deref())?;
     let PrebakeQuery {
+        shape: _,
         level,
         min_x,
         min_y,
@@ -166,14 +190,14 @@ pub(super) async fn prebake(
         max_x,
         max_y,
     };
-    let active = prebake::active_region_tiles(level, region)
+    let active = prebake::active_region_tiles_in(shape, level, region)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let coarse = prebake::coarse_tiles();
+    let coarse = prebake::coarse_tiles_in(shape);
 
-    let coarse_tiles = prebake::warm(&cache, seed, &coarse)
+    let coarse_tiles = prebake::warm_in(&cache, seed, shape, &coarse)
         .await
         .map_err(ApiError::internal)?;
-    let active_tiles = prebake::warm(&cache, seed, &active)
+    let active_tiles = prebake::warm_in(&cache, seed, shape, &active)
         .await
         .map_err(ApiError::internal)?;
     let result = PrebakeResult {

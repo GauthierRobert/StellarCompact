@@ -72,7 +72,26 @@ export interface ZoomAnchor {
 
 export const CAMERA_BASE = 2;
 export const CAMERA_ZMIN = -1.5;
+/** Deepest zoom exponent of the SMALL galaxy (rMax = 1000); see cameraZMax. */
 export const CAMERA_ZMAX = 15;
+/** The galaxy radius CAMERA_ZMAX is calibrated for. */
+export const CAMERA_ZMAX_REFERENCE_R_MAX = 1000;
+
+/**
+ * Deepest zoom exponent for a galaxy of radius `rMax`.
+ *
+ * `scale = fit * 2^z` and `fit ∝ 1 / rMax`, so the same z shows a region
+ * `rMax`-proportionally larger in a bigger galaxy. To reach the SAME absolute
+ * magnification (a single system filling the screen) the range must grow by
+ * `log2(rMax / 1000)`: 15 for the small galaxy, 26 for the billion-star
+ * `colossal` one (rMax = 2 048 000) — over eight orders of magnitude of zoom
+ * between the whole galaxy and one star. Radii at or below the reference keep
+ * the historical range.
+ */
+export function cameraZMax(rMax: number): number {
+  const extra = Math.log2(rMax / CAMERA_ZMAX_REFERENCE_R_MAX);
+  return CAMERA_ZMAX + (Number.isFinite(extra) && extra > 0 ? extra : 0);
+}
 /** Default galaxy radius — matches PoC seed R_MAX; updated from tile metadata when E7-03 lands. */
 export const GALAXY_R_MAX_DEFAULT = 8000;
 
@@ -172,6 +191,9 @@ export class CameraStore {
   /** Target scale used during drag (PoC scaleT). */
   readonly scaleT = computed<number>(() => this.fitScale() * Math.pow(CAMERA_BASE, this._cam().tz));
 
+  /** Deepest zoom exponent for the current galaxy radius (see cameraZMax). */
+  readonly zMax = computed<number>(() => cameraZMax(this._rMax()));
+
   /** Zoom factor relative to fit (1.0 = galaxy fills screen). PoC readout: `s / fit()`. */
   readonly zoomFactor = computed<number>(() => this.scale() / this.fitScale());
 
@@ -219,6 +241,29 @@ export class CameraStore {
     return { minX: x - hw, minY: y - hh, maxX: x + hw, maxY: y + hh };
   });
 
+  constructor() {
+    // Read-only diagnostics probe for the galaxy-scale perf script
+    // (frontend/e2e/galaxy-scale.perf.mjs). Exposes no mutators.
+    (globalThis as { __stellarCamera?: () => Record<string, number> }).__stellarCamera = () => {
+      const c = this._cam();
+      const o = this._origin();
+      const v = this._viewport();
+      return {
+        x: c.x,
+        y: c.y,
+        z: c.z,
+        tz: c.tz,
+        zMax: this.zMax(),
+        rMax: this._rMax(),
+        scale: this.scale(),
+        originX: o.x,
+        originY: o.y,
+        cssWidth: v.cssWidth,
+        cssHeight: v.cssHeight,
+      };
+    };
+  }
+
   // ---- mutators ----
 
   /** Update viewport dimensions — call from renderer on resize. */
@@ -228,7 +273,16 @@ export class CameraStore {
 
   /** Update galaxy radius from tile metadata. */
   setRMax(rMax: number): void {
+    if (rMax === this._rMax()) {
+      return;
+    }
     this._rMax.set(rMax);
+    // A smaller galaxy has a shallower zoom range: keep the camera inside it.
+    const zMax = cameraZMax(rMax);
+    const c = this._cam();
+    if (c.tz > zMax || c.z > zMax) {
+      this._cam.set({ ...c, tz: Math.min(c.tz, zMax), z: Math.min(c.z, zMax) });
+    }
   }
 
   /**
@@ -270,7 +324,7 @@ export class CameraStore {
     const anchorScreen: Vec2 = { x: screenX, y: screenY };
     this._cam.update((c) => ({
       ...c,
-      tz: Math.max(CAMERA_ZMIN, Math.min(CAMERA_ZMAX, c.tz + dz)),
+      tz: Math.max(CAMERA_ZMIN, Math.min(this.zMax(), c.tz + dz)),
     }));
     return { anchorWorld, anchorScreen };
   }
@@ -409,7 +463,7 @@ export class CameraStore {
       ...c,
       tx: worldX,
       ty: worldY,
-      tz: Math.max(CAMERA_ZMIN, Math.min(CAMERA_ZMAX, tz)),
+      tz: Math.max(CAMERA_ZMIN, Math.min(this.zMax(), tz)),
     }));
   }
 }

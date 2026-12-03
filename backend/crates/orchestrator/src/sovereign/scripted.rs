@@ -7,10 +7,11 @@ use serde::{Deserialize, Serialize};
 use stellar_engine::action::{Action, AgentResponse};
 use stellar_engine::compat::is_blank;
 use stellar_engine::state::{
-    BuildingType, FactionId, PlanetId, SystemId, TechId, TreatyStatus, TreatyType,
+    BuildingType, FactionId, MarketSide, PhysicalResource, PlanetId, ResourceBundle, RouteKind,
+    SystemId, TechId, TreatyStatus, TreatyType,
 };
 
-use crate::view::{FleetView, WorldView};
+use crate::view::{FleetView, RulesView, WorldView};
 
 use super::retry::RetryBook;
 use super::{RestoreError, Sovereign, SovereignConfigError};
@@ -44,6 +45,10 @@ pub struct PlanMemory {
     /// One-shot actions being retried with a backoff.
     #[serde(default)]
     pub retries: RetryBook,
+    /// The foreign factions one of whose systems this bot has surveyed
+    /// (`Explore`, the first contact), with the tick it ordered that.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub surveyed: BTreeMap<FactionId, i64>,
 }
 
 impl PlanMemory {
@@ -55,6 +60,7 @@ impl PlanMemory {
             phase: Phase::Fortify,
             contacted: BTreeMap::new(),
             retries: RetryBook::new(),
+            surveyed: BTreeMap::new(),
         }
     }
 }
@@ -94,6 +100,28 @@ impl Default for PlanMemory {
 ///    action, so it is said exactly once however many negotiation rounds a tick
 ///    has) and proposes a Non-Aggression pact to every neighbour it is not at
 ///    war with and has no such pact, proposed or active, with.
+///
+/// With a price list in the view (`rules`) the bot also works the newer
+/// mechanics, never ordering what it cannot pay for:
+///
+/// * **Costs** — a colony, a building, a hull, a tech are ordered only when
+///   the price list says they are unlocked and affordable (one tick's orders
+///   are budgeted together).
+/// * **Market Hub / Terraformer** — one Market Hub once it is unlocked; one
+///   Terraformer on a planet the biome ladder can improve, then a `Terraform`
+///   step whenever it is ready.
+/// * **Routes** — a route of the largest affordable volume between two of its
+///   own systems (or one of its own and a trade partner's) joined by a lane,
+///   carrying its thinnest resource, while it has a free route slot.
+/// * **Trade** — a Trade Pact proposed to every Non-Aggression partner; a
+///   directed offer of its richest stockpile for its thinnest every
+///   [`TRADE_CADENCE`](Self::TRADE_CADENCE) ticks while they are badly out of
+///   balance; fair incoming offers accepted, the rest declined; an offer it
+///   can no longer honour withdrawn. With a market hub in reach it keeps one
+///   limit order on the lowest-id hub's book.
+/// * **Defence** — at war it researches the warship doctrine, keeps up to
+///   [`HOME_GUARD`](Self::HOME_GUARD) warships in its yards and asks every
+///   enemy for a ceasefire.
 ///
 /// "First free slot" is: lowest-id owned system, then lowest-id planet, then its
 /// lowest free slot. The thresholds are stockpile proxies because costs live in
@@ -136,10 +164,12 @@ fn default_research_floor() -> f64 {
 }
 
 fn default_research_queue() -> Vec<TechId> {
-    ScriptedSovereign::DEFAULT_RESEARCH_QUEUE
+    let mut queue: Vec<TechId> = ScriptedSovereign::DEFAULT_RESEARCH_QUEUE
         .iter()
         .map(|id| TechId::new(*id))
-        .collect()
+        .collect();
+    queue.insert(1, TechId::new(ScriptedSovereign::TERRAFORM_TECH));
+    queue
 }
 
 impl ScriptedSovereign {
@@ -162,6 +192,27 @@ impl ScriptedSovereign {
         "colonialLogistics",
         "marketNetworks",
     ];
+    /// The tech researched after the default queue's first entry, so the
+    /// Terraformer becomes available.
+    pub const TERRAFORM_TECH: &'static str = "terraformingI";
+    /// The doctrine researched first once someone is at war with the bot.
+    pub const DEFENCE_TECH: &'static str = "corvetteDoctrine";
+    /// The warship the bot defends itself with.
+    pub const DEFENCE_SPEC: &'static str = "corvette";
+    /// Warships (ships in fleets able to capture, plus hulls in the yards) the
+    /// bot keeps while at war, before the one per owned system.
+    pub const HOME_GUARD: usize = 2;
+    /// The most warships the bot keeps, however many systems it owns (it
+    /// keeps [`HOME_GUARD`](Self::HOME_GUARD) plus one per owned system).
+    pub const HOME_GUARD_CAP: usize = 12;
+    /// Ticks between treaty proposals (so a refused one is not asked every tick).
+    pub const PROPOSAL_CADENCE: i64 = 20;
+    /// Ticks between directed trade proposals and between market orders.
+    pub const TRADE_CADENCE: i64 = 6;
+    /// Units offered in one directed trade or one market order.
+    pub const TRADE_LOT: f64 = 30.0;
+    /// A stockpile the bot will not trade or spend itself below.
+    pub const TRADE_RESERVE: f64 = 60.0;
     /// What the bot says to a faction it meets.
     pub const GREETING: &'static str =
         "Greetings. We seek peaceful borders and propose a non-aggression pact.";
@@ -275,9 +326,19 @@ impl ScriptedSovereign {
     }
 
     /// The development desk: a Shipyard first, then the economy.
-    fn choose_development(&self, view: &WorldView) -> Option<Action> {
-        self.choose_shipyard(view)
-            .or_else(|| self.choose_build(view))
+    fn choose_development(&self, view: &WorldView, budget: &mut Budget) -> Option<Action> {
+        let build = self
+            .choose_shipyard(view)
+            .or_else(|| choose_special_building(view))
+            .or_else(|| self.choose_build(view))?;
+        let Action::Build { building_type, .. } = &build else {
+            return Some(build);
+        };
+        budget
+            .pay(view, |rules| {
+                rules.buildings.get(building_type.name()).copied()
+            })
+            .then_some(build)
     }
 
     /// The expansion desk. Returns the action, its phase and the system it
@@ -286,14 +347,18 @@ impl ScriptedSovereign {
         &self,
         view: &WorldView,
         target: Option<&SystemId>,
+        budget: &mut Budget,
     ) -> Option<(Action, Phase, Option<SystemId>)> {
         if let Some((action, system)) = choose_colonise(view, target) {
-            return Some((action, Phase::Colonise, Some(system)));
+            // Parked at a world it cannot pay for yet: wait there.
+            return budget
+                .pay(view, |rules| Some(rules.colony_cost))
+                .then_some((action, Phase::Colonise, Some(system)));
         }
         if let Some((action, system)) = self.choose_set_out(view, target) {
             return Some((action, Phase::Scout, Some(system)));
         }
-        if let Some(action) = self.choose_construct_colony_ship(view) {
+        if let Some(action) = self.choose_construct_colony_ship(view, budget) {
             return Some((action, Phase::Scout, target.cloned()));
         }
         choose_explore(view, target).map(|action| (action, Phase::Scout, target.cloned()))
@@ -306,44 +371,44 @@ impl ScriptedSovereign {
         view: &WorldView,
         committed: Option<&SystemId>,
     ) -> Option<(Action, SystemId)> {
-        if view.self_view.stockpiles.energy <= self.energy_floor {
-            return None;
-        }
-        if view.own_fleets.iter().any(|f| f.en_route) {
-            return None;
-        }
-        let mut fleets: Vec<_> = view.own_fleets.iter().filter(|f| f.is_idle()).collect();
-        fleets.sort_by(|a, b| a.id.cmp(&b.id));
-        let neutral: BTreeSet<&SystemId> = view
-            .neighbours
-            .iter()
-            .filter(|n| n.is_neutral())
-            .map(|n| &n.system_id)
-            .collect();
-        fleets.into_iter().find_map(|fleet| {
-            let path = route(view, fleet, |system| neutral.contains(system), committed)?;
-            let destination = path.last()?.clone();
-            Some((
-                Action::MoveFleet {
-                    fleet: fleet.id.clone(),
-                    path,
-                    destination: destination.clone(),
-                },
-                destination,
-            ))
-        })
+        set_out(view, committed, self.energy_floor)
     }
 
     /// The research desk: the next tech of the queue, one at a time.
-    fn choose_research(&self, view: &WorldView) -> Option<Action> {
+    fn choose_research(&self, view: &WorldView, budget: &mut Budget) -> Option<Action> {
         let me = &view.self_view;
         if me.stockpiles.tech < self.research_floor || !me.tech_researching.is_empty() {
             return None;
         }
-        self.research_queue
+        let defence = TechId::new(Self::DEFENCE_TECH);
+        let urgent = (!view.at_war_with.is_empty()).then_some(&defence);
+        // Its queue first; with a price list, then whatever else can be
+        // researched, cheapest first (ties by id).
+        let mut further: Vec<(&TechId, f64)> = view
+            .rules
             .iter()
-            .find(|tech| !me.tech_known.contains(tech))
-            .map(|tech| Action::Research {
+            .flat_map(|rules| rules.research.iter().map(|(tech, cost)| (tech, *cost)))
+            .collect();
+        further.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+        let tech = urgent
+            .into_iter()
+            .chain(self.research_queue.iter())
+            .chain(further.into_iter().map(|(tech, _)| tech))
+            .find(|tech| {
+                !me.tech_known.contains(tech)
+                    && view
+                        .rules
+                        .as_ref()
+                        .is_none_or(|rules| rules.research.contains_key(*tech))
+            })?;
+        budget
+            .pay(view, |rules| {
+                rules
+                    .research
+                    .get(tech)
+                    .map(|cost| ResourceBundle::new(0.0, 0.0, 0.0, *cost, 0.0))
+            })
+            .then(|| Action::Research {
                 tech_id: tech.clone(),
             })
     }
@@ -357,25 +422,95 @@ impl ScriptedSovereign {
             .filter(|t| {
                 t.status == TreatyStatus::Proposed
                     && t.parties.first() != Some(&self.faction_id)
-                    && matches!(
+                    && (matches!(
                         t.treaty_type,
                         TreatyType::NonAggression | TreatyType::TradePact | TreatyType::Ceasefire
-                    )
+                    ) || (t.treaty_type == TreatyType::Alliance
+                        && view.rules.is_some()
+                        && t.parties.first().is_some_and(|proposer| {
+                            trade_partner(view, proposer) && !view.at_war_with.contains(proposer)
+                        })))
             })
             .map(|t| Action::AcceptTreaty {
                 treaty_id: t.id.clone(),
             })
             .collect();
+        // With the full rules a refused proposal is asked again only every
+        // `PROPOSAL_CADENCE` ticks (a refusal leaves nothing in the view).
+        let proposal_tick = view.rules.is_none() || view.tick % Self::PROPOSAL_CADENCE == 0;
         for other in foreign_neighbours(view) {
             let has_pact = view.treaties.iter().any(|t| {
                 t.treaty_type == TreatyType::NonAggression
                     && matches!(t.status, TreatyStatus::Proposed | TreatyStatus::Active)
                     && t.parties.contains(other)
             });
-            if !has_pact && !view.at_war_with.contains(other) {
+            if !has_pact && !view.at_war_with.contains(other) && proposal_tick {
                 actions.push(Action::ProposeTreaty {
                     to: other.clone(),
                     treaty_type: TreatyType::NonAggression,
+                    terms: BTreeMap::new(),
+                    duration: None,
+                });
+            }
+        }
+        if view.rules.is_none() || !proposal_tick {
+            return actions;
+        }
+        // Peace first, then commerce: a Trade Pact with every Non-Aggression
+        // partner, a Ceasefire asked of every enemy.
+        let with = |kind: TreatyType, other: &FactionId, live: bool| {
+            view.treaties.iter().any(|t| {
+                t.treaty_type == kind
+                    && t.parties.contains(other)
+                    && (t.status == TreatyStatus::Active
+                        || (!live && t.status == TreatyStatus::Proposed))
+            })
+        };
+        let partners: BTreeSet<&FactionId> = view
+            .treaties
+            .iter()
+            .filter(|t| t.status == TreatyStatus::Active)
+            .flat_map(|t| t.parties.iter())
+            .filter(|party| **party != self.faction_id)
+            .collect();
+        for other in partners {
+            if with(TreatyType::NonAggression, other, true)
+                && !with(TreatyType::TradePact, other, false)
+                && !view.at_war_with.contains(other)
+            {
+                actions.push(Action::ProposeTreaty {
+                    to: other.clone(),
+                    treaty_type: TreatyType::TradePact,
+                    terms: BTreeMap::new(),
+                    duration: None,
+                });
+            }
+        }
+        // At war, commerce becomes a common cause: an Alliance asked of every
+        // Trade Pact partner.
+        if !view.at_war_with.is_empty() {
+            let allies: Vec<&FactionId> = foreign_parties(view, &self.faction_id)
+                .into_iter()
+                .filter(|other| {
+                    with(TreatyType::TradePact, other, true)
+                        && !with(TreatyType::Alliance, other, false)
+                        && !view.at_war_with.contains(*other)
+                })
+                .collect();
+            for other in allies {
+                actions.push(Action::ProposeTreaty {
+                    to: other.clone(),
+                    treaty_type: TreatyType::Alliance,
+                    terms: BTreeMap::new(),
+                    duration: None,
+                });
+            }
+        }
+        for enemy in &view.at_war_with {
+            if !with(TreatyType::Ceasefire, enemy, false) {
+                actions.push(Action::ProposeTreaty {
+                    to: enemy.clone(),
+                    treaty_type: TreatyType::Ceasefire,
                     terms: BTreeMap::new(),
                     duration: None,
                 });
@@ -391,7 +526,7 @@ impl ScriptedSovereign {
         if view.own_systems.iter().any(|s| s.has_shipyard) {
             return None;
         }
-        first_free_slot(view).map(|(planet, slot)| Action::Build {
+        slot_for(view, BuildingType::Shipyard).map(|(planet, slot)| Action::Build {
             planet,
             slot,
             building_type: BuildingType::Shipyard,
@@ -408,43 +543,207 @@ impl ScriptedSovereign {
         // buildings it keeps adding cannot quietly drain one of them to zero
         // (an empty Energy or Food stockpile starves its fleets). Ties go to the
         // Mine, then the Farm.
-        let building_type = if stockpiles.energy <= self.energy_floor {
-            BuildingType::SolarArray
-        } else if stockpiles.food <= self.food_floor {
-            BuildingType::Farm
-        } else if stockpiles.minerals <= stockpiles.energy && stockpiles.minerals <= stockpiles.food
-        {
-            BuildingType::Mine
-        } else if stockpiles.food <= stockpiles.energy {
-            BuildingType::Farm
-        } else {
-            BuildingType::SolarArray
-        };
-        first_free_slot(view).map(|(planet, slot)| Action::Build {
-            planet,
-            slot,
-            building_type,
-        })
+        balanced_build(view, self.energy_floor, self.food_floor)
     }
 
     /// Orders a colony ship — only when the bot has no fleet left to expand
     /// with.
-    fn choose_construct_colony_ship(&self, view: &WorldView) -> Option<Action> {
-        if !view.own_fleets.is_empty() {
+    fn choose_construct_colony_ship(
+        &self,
+        view: &WorldView,
+        budget: &mut Budget,
+    ) -> Option<Action> {
+        if !view.own_fleets.is_empty() || !view.ship_builds.is_empty() {
             return None;
         }
         if view.self_view.stockpiles.minerals < self.ship_economy_mineral_threshold {
             return None;
         }
-        view.own_systems
+        order_hull(view, &self.colony_ship_spec, budget)
+    }
+
+    /// The defence desk: at war, keep [`HOME_GUARD`](Self::HOME_GUARD) warships.
+    fn choose_defence(&self, view: &WorldView, budget: &mut Budget) -> Option<Action> {
+        view.rules.as_ref()?;
+        if view.at_war_with.is_empty() {
+            return None;
+        }
+        let afloat: i32 = view
+            .own_fleets
             .iter()
-            .filter(|s| s.has_active_shipyard)
-            .map(|s| &s.id)
-            .min()
-            .map(|system| Action::BuildFleet {
-                system: system.clone(),
-                ship_spec: self.colony_ship_spec.clone(),
+            .filter(|f| f.can_capture)
+            .map(|f| f.total_ships)
+            .sum();
+        let queued = view
+            .ship_builds
+            .iter()
+            .filter(|b| b.ship_spec == Self::DEFENCE_SPEC)
+            .count();
+        let wanted = (Self::HOME_GUARD + view.own_systems.len()).min(Self::HOME_GUARD_CAP);
+        if usize::try_from(afloat).unwrap_or(0) + queued >= wanted {
+            return None;
+        }
+        order_hull(view, Self::DEFENCE_SPEC, budget)
+    }
+
+    /// The trade desk: answer offers, keep one offer and one order going.
+    fn choose_trade(&self, view: &WorldView, budget: &mut Budget) -> Vec<Action> {
+        let Some(rules) = view.rules.as_ref() else {
+            return Vec::new();
+        };
+        let me = &self.faction_id;
+        let mut actions = Vec::new();
+        // Incoming: accept what is fair and affordable, decline the rest.
+        for offer in view.trade_offers.iter().filter(|o| o.to == *me) {
+            let left = budget.left.minus(offer.receive);
+            let keeps_reserve = budget.left.can_afford(offer.receive)
+                && physical(offer.receive)
+                    .iter()
+                    .zip(physical(left))
+                    .all(|(paid, after)| *paid <= 0.0 || after >= Self::TRADE_RESERVE);
+            let fair = total(offer.give) >= 0.9 * total(offer.receive)
+                && offer.give.influence >= 0.0
+                && offer.receive.influence <= 0.0;
+            if keeps_reserve && fair && !view.at_war_with.contains(&offer.from) {
+                budget.left = left;
+                actions.push(Action::AcceptTrade {
+                    offer_id: offer.id.clone(),
+                });
+            } else {
+                actions.push(Action::DeclineTrade {
+                    offer_id: offer.id.clone(),
+                });
+            }
+        }
+        // Outgoing: withdraw what it can no longer deliver, and anything
+        // offered to a faction that has since become an enemy.
+        let mut open = 0usize;
+        for offer in view.trade_offers.iter().filter(|o| o.from == *me) {
+            if budget.left.can_afford(offer.give) && !view.at_war_with.contains(&offer.to) {
+                open += 1;
+            } else {
+                actions.push(Action::WithdrawTrade {
+                    offer_id: offer.id.clone(),
+                });
+            }
+        }
+        if view.tick % Self::TRADE_CADENCE != 0 {
+            return actions;
+        }
+        let (rich, rich_amount) = richest(budget.left);
+        let (poor, poor_amount) = poorest(budget.left);
+        let lopsided = rich_amount >= 3.0 * poor_amount.max(1.0)
+            && rich_amount >= Self::TRADE_LOT + 2.0 * Self::TRADE_RESERVE;
+        if !lopsided {
+            return actions;
+        }
+        // One directed offer at a time, to the lowest-id partner at peace.
+        let partner = view
+            .treaties
+            .iter()
+            .filter(|t| t.status == TreatyStatus::Active)
+            .flat_map(|t| t.parties.iter())
+            .filter(|party| *party != me && !view.at_war_with.contains(party))
+            .min();
+        if let Some(partner) = partner
+            && open == 0
+            && rules.offer_slots_free > 0
+        {
+            actions.push(Action::ProposeTrade {
+                to: partner.clone(),
+                give: bundle_of(rich, Self::TRADE_LOT),
+                receive: bundle_of(poor, Self::TRADE_LOT),
+                expires_in: None,
+            });
+        }
+        // One order on the lowest-id hub in reach: sell the glut for the
+        // market currency, or buy the shortage with it.
+        if let Some(hub) = view.trade_hubs.iter().min()
+            && view.orders.is_empty()
+            && rules.order_slots_free > 0
+        {
+            let currency = rules.market_currency;
+            let (side, resource) = if rich == currency {
+                (MarketSide::Buy, poor)
+            } else {
+                (MarketSide::Sell, rich)
+            };
+            let backing = match side {
+                MarketSide::Buy => bundle_of(currency, Self::TRADE_LOT),
+                MarketSide::Sell => bundle_of(resource, Self::TRADE_LOT),
+            };
+            if resource != currency && budget.spend(backing) {
+                actions.push(Action::PlaceOrder {
+                    hub: hub.clone(),
+                    side,
+                    resource,
+                    quantity: Self::TRADE_LOT,
+                    price: 1.0,
+                    expires_in: None,
+                });
+            }
+        }
+        actions
+    }
+
+    /// The logistics desk: one new route while a slot is free.
+    fn choose_route(&self, view: &WorldView, budget: &mut Budget) -> Option<Action> {
+        let rules = view.rules.as_ref()?;
+        if rules.route_slots_free <= 0 {
+            return None;
+        }
+        let partners: BTreeSet<&FactionId> = view
+            .treaties
+            .iter()
+            .filter(|t| {
+                t.status == TreatyStatus::Active
+                    && matches!(t.treaty_type, TreatyType::TradePact | TreatyType::Alliance)
             })
+            .flat_map(|t| t.parties.iter())
+            .collect();
+        let serviceable = |system: &SystemId| {
+            view.own_systems.iter().any(|s| s.id == *system)
+                || view.neighbours.iter().any(|n| {
+                    n.system_id == *system && n.owner.as_ref().is_some_and(|o| partners.contains(o))
+                })
+        };
+        let linked = |a: &SystemId, b: &SystemId| {
+            view.routes.iter().any(|r| {
+                (r.system_a == *a && r.system_b == *b) || (r.system_a == *b && r.system_b == *a)
+            })
+        };
+        let mut systems: Vec<_> = view.own_systems.iter().collect();
+        systems.sort_by(|a, b| a.id.cmp(&b.id));
+        let (a, b) = systems.into_iter().find_map(|system| {
+            system
+                .lane_neighbours
+                .iter()
+                .find(|other| serviceable(other) && !linked(&system.id, other))
+                .map(|other| (system.id.clone(), other.clone()))
+        })?;
+        // The largest whole volume the budget covers, keeping a reserve.
+        let per_volume = rules.route_setup_cost_per_volume;
+        let mut volume = rules.route_max_volume.floor();
+        while volume >= 1.0 {
+            let cost = per_volume.scale(volume);
+            let after = budget.left.minus(cost);
+            if budget.left.can_afford(cost)
+                && after.minerals >= Self::TRADE_RESERVE
+                && after.energy >= Self::TRADE_RESERVE
+            {
+                budget.left = after;
+                let (poor, _) = poorest(budget.left);
+                return Some(Action::EstablishRoute {
+                    system_a: a,
+                    system_b: b,
+                    kind: RouteKind::Commercial,
+                    resources: vec![poor],
+                    volume,
+                });
+            }
+            volume -= 1.0;
+        }
+        None
     }
 }
 
@@ -456,14 +755,37 @@ impl Sovereign for ScriptedSovereign {
     fn decide(&mut self, view: &WorldView) -> AgentResponse {
         let tick = view.tick;
         let target = self.reconcile(view);
-        let expansion = self.choose_expansion(view, target.as_ref());
+        // One tick's orders share one budget, most urgent first.
+        let mut budget = Budget::of(view);
+        let defence = self.choose_defence(view, &mut budget);
+        let expansion = self.choose_expansion(view, target.as_ref(), &mut budget);
+        let development = self.choose_development(view, &mut budget);
+        let research = self.choose_research(view, &mut budget);
+        let terraform = choose_terraform(view, &mut budget);
+        let trade = self.choose_trade(view, &mut budget);
+        let route = self.choose_route(view, &mut budget);
+        let aid = choose_aid(view, &self.faction_id, &mut budget);
 
         let mut wanted = Vec::new();
-        wanted.extend(self.choose_development(view));
+        wanted.extend(development);
         wanted.extend(expansion.as_ref().map(|(action, _, _)| action.clone()));
-        wanted.extend(self.choose_research(view));
+        wanted.extend(research);
         wanted.extend(self.choose_diplomacy(view));
+        wanted.extend(route);
+        let contact = choose_contact(view, &self.plan.surveyed);
+        wanted.extend(contact.as_ref().map(|(action, _)| action.clone()));
         let mut actions = self.plan.retries.admit(tick, wanted);
+        // Checked against the price list and conditioned on the view, so a
+        // repeat is a new order, not a nag: these bypass the backoff.
+        actions.extend(defence);
+        actions.extend(terraform);
+        actions.extend(trade);
+        actions.extend(aid);
+        if let Some((action, owner)) = contact
+            && actions.contains(&action)
+        {
+            self.plan.surveyed.insert(owner, tick);
+        }
 
         // A greeting has no effect a later view could show, so the memory of
         // having met someone is what makes it a one-off. It is an action, not a
@@ -507,6 +829,179 @@ impl Sovereign for ScriptedSovereign {
     }
 }
 
+/// What is left of the stockpiles after the orders already chosen this tick.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Budget {
+    /// Unspent stockpiles.
+    pub(super) left: ResourceBundle,
+}
+
+impl Budget {
+    /// The whole stockpile of the view's faction.
+    pub(super) const fn of(view: &WorldView) -> Self {
+        Self {
+            left: view.self_view.stockpiles,
+        }
+    }
+
+    /// Sets `cost` aside if it is covered.
+    pub(super) fn spend(&mut self, cost: ResourceBundle) -> bool {
+        if self.left.can_afford(cost) {
+            self.left = self.left.minus(cost);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Pays what `price` quotes from the view's price list. Without a price
+    /// list the bot cannot know the cost and orders blind (`true`); with one,
+    /// an unlisted item is locked and an uncovered one unaffordable (`false`).
+    pub(super) fn pay(
+        &mut self,
+        view: &WorldView,
+        price: impl FnOnce(&RulesView) -> Option<ResourceBundle>,
+    ) -> bool {
+        view.rules
+            .as_ref()
+            .is_none_or(|rules| price(rules).is_some_and(|cost| self.spend(cost)))
+    }
+}
+
+/// Orders one hull of `spec` at the lowest-id finished Shipyard with queue
+/// room, if the price list (when there is one) allows and covers it.
+pub(super) fn order_hull(view: &WorldView, spec: &str, budget: &mut Budget) -> Option<Action> {
+    let queue_cap = view.rules.as_ref().map_or(usize::MAX, |r| {
+        usize::try_from(r.ship_queue_per_system).unwrap_or(0)
+    });
+    let system = view
+        .own_systems
+        .iter()
+        .filter(|s| s.has_active_shipyard)
+        .filter(|s| view.ship_builds.iter().filter(|b| b.system == s.id).count() < queue_cap)
+        .map(|s| &s.id)
+        .min()?;
+    if let Some(rules) = view.rules.as_ref() {
+        // A hull that launches where no own fleet is parked needs a fleet slot.
+        let joins = view
+            .own_fleets
+            .iter()
+            .any(|f| f.is_idle() && f.location.as_ref() == Some(system));
+        if !joins && rules.fleet_slots_free <= 0 {
+            return None;
+        }
+    }
+    budget
+        .pay(view, |rules| rules.ships.get(spec).map(|ship| ship.cost))
+        .then(|| Action::BuildFleet {
+            system: system.clone(),
+            ship_spec: spec.to_owned(),
+        })
+}
+
+/// The four physical amounts of a bundle, in `PhysicalResource` order.
+fn physical(bundle: ResourceBundle) -> [f64; 4] {
+    [bundle.energy, bundle.minerals, bundle.food, bundle.tech]
+}
+
+fn total(bundle: ResourceBundle) -> f64 {
+    physical(bundle).iter().sum()
+}
+
+/// `amount` of one physical resource.
+fn bundle_of(resource: PhysicalResource, amount: f64) -> ResourceBundle {
+    match resource {
+        PhysicalResource::Energy => ResourceBundle::new(amount, 0.0, 0.0, 0.0, 0.0),
+        PhysicalResource::Minerals => ResourceBundle::new(0.0, amount, 0.0, 0.0, 0.0),
+        PhysicalResource::Food => ResourceBundle::new(0.0, 0.0, amount, 0.0, 0.0),
+        PhysicalResource::Tech => ResourceBundle::new(0.0, 0.0, 0.0, amount, 0.0),
+    }
+}
+
+/// The three bulk stockpiles (Tech is spent on research, not traded).
+fn bulk(bundle: ResourceBundle) -> [(PhysicalResource, f64); 3] {
+    [
+        (PhysicalResource::Energy, bundle.energy),
+        (PhysicalResource::Minerals, bundle.minerals),
+        (PhysicalResource::Food, bundle.food),
+    ]
+}
+
+/// The fullest bulk stockpile (first in Energy, Minerals, Food order on a tie).
+fn richest(bundle: ResourceBundle) -> (PhysicalResource, f64) {
+    bulk(bundle)
+        .into_iter()
+        .reduce(|best, next| if next.1 > best.1 { next } else { best })
+        .unwrap_or((PhysicalResource::Energy, 0.0))
+}
+
+/// The thinnest bulk stockpile (first in Energy, Minerals, Food order on a tie).
+fn poorest(bundle: ResourceBundle) -> (PhysicalResource, f64) {
+    bulk(bundle)
+        .into_iter()
+        .reduce(|best, next| if next.1 < best.1 { next } else { best })
+        .unwrap_or((PhysicalResource::Energy, 0.0))
+}
+
+/// A Research Lab while the bot has too few; else a Market Hub once it is
+/// unlocked and the bot has none; else a Terraformer
+/// on the lowest-id planet the biome ladder can improve, while it has none.
+/// Only with a price list (which says what is unlocked).
+pub(super) fn choose_special_building(view: &WorldView) -> Option<Action> {
+    let rules = view.rules.as_ref()?;
+    let unlocked = |kind: BuildingType| rules.buildings.contains_key(kind.name());
+    let have =
+        |kind: BuildingType| -> i32 { view.own_systems.iter().map(|s| s.count_of(kind)).sum() };
+    let systems = i32::try_from(view.own_systems.len()).unwrap_or(i32::MAX);
+    // Research needs Tech income: one lab, then one more per three systems.
+    let labs_wanted = 1 + systems / 3;
+    let wanted =
+        if unlocked(BuildingType::ResearchLab) && have(BuildingType::ResearchLab) < labs_wanted {
+            Some(BuildingType::ResearchLab)
+        } else if unlocked(BuildingType::MarketHub) && have(BuildingType::MarketHub) == 0 {
+            Some(BuildingType::MarketHub)
+        } else {
+            None
+        };
+    if let Some(building_type) = wanted
+        && let Some((planet, slot)) = slot_for(view, building_type)
+    {
+        return Some(Action::Build {
+            planet,
+            slot,
+            building_type,
+        });
+    }
+    let planets = || view.own_systems.iter().flat_map(|s| s.owned_planets.iter());
+    if unlocked(BuildingType::Terraformer) && !planets().any(|p| p.has_terraformer) {
+        return planets()
+            .filter(|p| p.terraforms_to.is_some() && p.has_free_slot())
+            .min_by(|a, b| a.id.cmp(&b.id))
+            .map(|planet| Action::Build {
+                planet: planet.id.clone(),
+                slot: planet.first_free_slot,
+                building_type: BuildingType::Terraformer,
+            });
+    }
+    None
+}
+
+/// One terraform step on the lowest-id planet that is ready for one.
+fn choose_terraform(view: &WorldView, budget: &mut Budget) -> Option<Action> {
+    let rules = view.rules.as_ref()?;
+    let planet = view
+        .own_systems
+        .iter()
+        .flat_map(|s| s.owned_planets.iter())
+        .filter(|p| p.terraform_ready)
+        .min_by(|a, b| a.id.cmp(&b.id))?;
+    budget
+        .spend(rules.terraform_step_cost)
+        .then(|| Action::Terraform {
+            planet: planet.id.clone(),
+        })
+}
+
 fn non_negative(value: f64, message: &'static str) -> Result<f64, SovereignConfigError> {
     if value >= 0.0 {
         Ok(value)
@@ -523,6 +1018,91 @@ fn is_live_target(view: &WorldView, target: &SystemId) -> bool {
 }
 
 /// The foreign owners of revealed neighbour systems, ascending and distinct.
+/// True iff the view shows an ACTIVE Trade Pact with `other`.
+fn trade_partner(view: &WorldView, other: &FactionId) -> bool {
+    view.treaties.iter().any(|t| {
+        t.treaty_type == TreatyType::TradePact
+            && t.status == TreatyStatus::Active
+            && t.parties.contains(other)
+    })
+}
+
+/// Every other party of an ACTIVE treaty in the view.
+fn foreign_parties<'a>(view: &'a WorldView, me: &FactionId) -> BTreeSet<&'a FactionId> {
+    view.treaties
+        .iter()
+        .filter(|t| t.status == TreatyStatus::Active)
+        .flat_map(|t| t.parties.iter())
+        .filter(|party| *party != me)
+        .collect()
+}
+
+/// First contact: the lowest-id system of a faction not yet in `surveyed`
+/// that lies one lane from an own system or fleet. Only with the full rules.
+fn choose_contact(
+    view: &WorldView,
+    surveyed: &BTreeMap<FactionId, i64>,
+) -> Option<(Action, FactionId)> {
+    view.rules.as_ref()?;
+    let in_reach: BTreeSet<&SystemId> = view
+        .own_systems
+        .iter()
+        .flat_map(|s| s.lane_neighbours.iter())
+        .chain(
+            view.own_fleets
+                .iter()
+                .flat_map(|f| f.lane_neighbours.iter()),
+        )
+        .collect();
+    view.neighbours
+        .iter()
+        .filter(|n| !n.surveyed && in_reach.contains(&n.system_id))
+        .filter_map(|n| Some((&n.system_id, n.owner.as_ref()?)))
+        .filter(|(_, owner)| {
+            // Asked again within the tick it gave the order, it gives it again.
+            **owner != view.self_view.id && surveyed.get(*owner).is_none_or(|at| *at == view.tick)
+        })
+        .min()
+        .map(|(target, owner)| {
+            (
+                Action::Explore {
+                    target_system: target.clone(),
+                },
+                owner.clone(),
+            )
+        })
+}
+
+/// War aid: on a proposal tick, one trade lot of the fullest stockpile to
+/// each ally, while the reserve allows it.
+fn choose_aid(view: &WorldView, me: &FactionId, budget: &mut Budget) -> Vec<Action> {
+    let mut actions = Vec::new();
+    if view.rules.is_none() || view.tick % ScriptedSovereign::PROPOSAL_CADENCE != 0 {
+        return actions;
+    }
+    let allies: BTreeSet<&FactionId> = view
+        .treaties
+        .iter()
+        .filter(|t| t.treaty_type == TreatyType::Alliance && t.status == TreatyStatus::Active)
+        .flat_map(|t| t.parties.iter())
+        .filter(|party| *party != me)
+        .collect();
+    for ally in allies {
+        let (rich, amount) = richest(budget.left);
+        let lot = ScriptedSovereign::TRADE_LOT;
+        if amount < lot + 3.0 * ScriptedSovereign::TRADE_RESERVE {
+            break;
+        }
+        let gift = bundle_of(rich, lot);
+        budget.left = budget.left.minus(gift);
+        actions.push(Action::Tribute {
+            to: ally.clone(),
+            resources: gift,
+        });
+    }
+    actions
+}
+
 fn foreign_neighbours(view: &WorldView) -> BTreeSet<&FactionId> {
     view.neighbours
         .iter()
@@ -622,6 +1202,112 @@ pub(super) fn first_free_slot(view: &WorldView) -> Option<(PlanetId, i32)> {
         }
     }
     None
+}
+
+/// Sends the lowest-id idle fleet that can reach a neutral system there (to
+/// `committed` if reachable, else the nearest). Needs Energy above
+/// `energy_floor`; nothing sets out while a fleet is under way. With a price
+/// list, a fleet that cannot capture (a colony ship, scouts) goes before a
+/// warfleet.
+pub(super) fn set_out(
+    view: &WorldView,
+    committed: Option<&SystemId>,
+    energy_floor: f64,
+) -> Option<(Action, SystemId)> {
+    if view.self_view.stockpiles.energy <= energy_floor {
+        return None;
+    }
+    if view.own_fleets.iter().any(|f| f.en_route) {
+        return None;
+    }
+    let mut fleets: Vec<_> = view.own_fleets.iter().filter(|f| f.is_idle()).collect();
+    fleets.sort_by(|a, b| a.can_capture.cmp(&b.can_capture).then(a.id.cmp(&b.id)));
+    let neutral: BTreeSet<&SystemId> = view
+        .neighbours
+        .iter()
+        .filter(|n| n.is_neutral())
+        .map(|n| &n.system_id)
+        .collect();
+    fleets.into_iter().find_map(|fleet| {
+        let path = route(view, fleet, |system| neutral.contains(system), committed)?;
+        let destination = path.last()?.clone();
+        Some((
+            Action::MoveFleet {
+                fleet: fleet.id.clone(),
+                path,
+                destination: destination.clone(),
+            },
+            destination,
+        ))
+    })
+}
+
+/// The economy building the stockpiles call for, where a planet can yield it:
+/// a Solar Array under `energy_floor`, a Farm under `food_floor`, otherwise
+/// the producer of the thinnest of Minerals, Food and Energy (ties in that
+/// order) — falling back along that order when no free slot yields it.
+pub(super) fn balanced_build(
+    view: &WorldView,
+    energy_floor: f64,
+    food_floor: f64,
+) -> Option<Action> {
+    let stockpiles = &view.self_view.stockpiles;
+    let mut by_need = [
+        (stockpiles.minerals, BuildingType::Mine),
+        (stockpiles.food, BuildingType::Farm),
+        (stockpiles.energy, BuildingType::SolarArray),
+    ];
+    by_need.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let urgent = if stockpiles.energy <= energy_floor {
+        Some(BuildingType::SolarArray)
+    } else if stockpiles.food <= food_floor {
+        Some(BuildingType::Farm)
+    } else {
+        None
+    };
+    urgent
+        .into_iter()
+        .chain(by_need.into_iter().map(|(_, kind)| kind))
+        .find_map(|building_type| {
+            slot_for(view, building_type).map(|(planet, slot)| Action::Build {
+                planet,
+                slot,
+                building_type,
+            })
+        })
+}
+
+/// Where to put a `kind`: for a producer, the free slot on the planet whose
+/// biome yields the most of what it produces (none if no planet with a free
+/// slot yields any); otherwise, and without a price list, the first free slot.
+pub(super) fn slot_for(view: &WorldView, kind: BuildingType) -> Option<(PlanetId, i32)> {
+    let Some(rules) = view.rules.as_ref() else {
+        return first_free_slot(view);
+    };
+    let output: fn(&ResourceBundle) -> f64 = match kind {
+        BuildingType::Mine => |b| b.minerals,
+        BuildingType::SolarArray => |b| b.energy,
+        BuildingType::Farm => |b| b.food,
+        BuildingType::ResearchLab => |b| b.tech,
+        _ => return first_free_slot(view),
+    };
+    let mut systems: Vec<_> = view.own_systems.iter().collect();
+    systems.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut best: Option<(f64, &crate::view::PlanetView)> = None;
+    for system in systems {
+        let mut planets: Vec<_> = system.owned_planets.iter().collect();
+        planets.sort_by(|a, b| a.id.cmp(&b.id));
+        for planet in planets.into_iter().filter(|p| p.has_free_slot()) {
+            let yields = planet
+                .biome
+                .and_then(|biome| rules.biome_yields.get(biome.name()))
+                .map_or(0.0, output);
+            if yields > best.map_or(0.0, |(most, _)| most) {
+                best = Some((yields, planet));
+            }
+        }
+    }
+    best.map(|(_, planet)| (planet.id.clone(), planet.first_free_slot))
 }
 
 /// Settles the committed target if it is colonisable now, else the lowest-id

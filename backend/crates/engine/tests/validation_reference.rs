@@ -343,8 +343,19 @@ fn every_recorded_verdict_is_reproduced() {
 
     // The matrix must reach every known action type both ways (Hold is never
     // rejected for a known actor, but is for an unknown one) ...
+    // The matrix was recorded from the JVM engine, so it cannot reach what
+    // that engine never had: `PlaceOrder` did not exist, and no recorded state
+    // meets today's route rules (a lane, an owned end, a free slot, the setup
+    // cost), so no recorded `EstablishRoute` is valid any more. Both are
+    // covered, accepted and rejected, in `tests/resolve_mechanics.rs` and
+    // `tests/validation_action_validator.rs`.
+    let beyond_the_matrix =
+        |known: &str, valid: bool| known == "PlaceOrder" || (known == "EstablishRoute" && valid);
     for known in Action::KNOWN_TYPES {
         for valid in [true, false] {
+            if beyond_the_matrix(known, valid) {
+                continue;
+            }
             assert!(
                 outcomes.contains(&(known.to_owned(), valid)),
                 "matrix has no {known} case with valid={valid}"

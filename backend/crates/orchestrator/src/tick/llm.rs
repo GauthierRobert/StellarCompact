@@ -131,11 +131,12 @@ impl Seat for LlmSeat {
         ctx: &TickContext,
         call: PhaseCall,
     ) -> Result<SeatDecision, SeatError> {
-        let view = WorldViewBuilder::build(
+        let view = WorldViewBuilder::build_with_profile(
             &ctx.state,
             &ctx.adjacency,
             &self.faction_id,
             ctx.inbox.for_recipient(&self.faction_id),
+            &ctx.profile,
         )?;
         let prompt = self
             .prompt_assembler

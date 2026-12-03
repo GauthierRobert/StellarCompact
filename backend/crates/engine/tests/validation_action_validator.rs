@@ -263,6 +263,15 @@ fn terraform_with_active_terraformer_valid() {
         BTreeMap::new(),
         vec![active_building(0, BuildingType::Terraformer)],
     );
+    // A terran world is the top of the fixture's chain: nothing to improve.
+    assert_rejected(
+        &validate_as(&state, &alpha(), terraform(planet_a())),
+        RejectionReason::Malformed,
+    );
+    let mut state = state;
+    for planet in &mut state.systems.get_mut(&sys_a()).unwrap().planets {
+        planet.biome = stellar_engine::state::Biome::Toxic;
+    }
     assert_valid(&validate_as(&state, &alpha(), terraform(planet_a())));
 }
 
@@ -399,8 +408,32 @@ fn move_path_not_ending_at_destination_rejected_no_path() {
 // ===== EstablishRoute =====
 
 #[test]
-fn establish_route_from_owned_endpoint_valid() {
-    assert_valid(&validate(establish_route(sys_a(), sys_neutral())));
+fn establish_route_to_a_trade_partner_valid() {
+    let state = base_state_with(
+        vec![active_treaty(TreatyType::TradePact, alpha(), beta())],
+        rich(),
+        BTreeMap::new(),
+        Vec::new(),
+    );
+    assert_valid(&validate_as(
+        &state,
+        &alpha(),
+        establish_route(sys_a(), sys_b()),
+    ));
+}
+
+/// The far end must be the actor's or a trade partner's: an unowned system,
+/// or one of a faction with no trade pact, is not serviceable.
+#[test]
+fn establish_route_to_an_unfriendly_far_end_rejected_not_owned() {
+    assert_rejected(
+        &validate(establish_route(sys_a(), sys_neutral())),
+        RejectionReason::NotOwned,
+    );
+    assert_rejected(
+        &validate(establish_route(sys_a(), sys_b())),
+        RejectionReason::NotOwned,
+    );
 }
 
 #[test]

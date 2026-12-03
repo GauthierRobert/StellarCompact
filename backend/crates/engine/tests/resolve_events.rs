@@ -24,6 +24,12 @@ fn target() -> SystemId {
 fn endpoint() -> SystemId {
     SystemId::new("endpoint-sys")
 }
+fn rear_a() -> SystemId {
+    SystemId::new("rear-a-sys")
+}
+fn rear_b() -> SystemId {
+    SystemId::new("rear-b-sys")
+}
 fn strike() -> FleetId {
     FleetId::new("alpha-strike")
 }
@@ -81,6 +87,10 @@ fn scenario_state() -> GameState {
         .with_faction(faction(gamma()))
         .with_system(system(target(), "Target", 2, Some(beta()), Vec::new()))
         .with_system(system(endpoint(), "Endpoint", 3, Some(alpha()), Vec::new()))
+        // Beta's hinterland: its route runs between two worlds the strike
+        // does not reach, so it is still serviceable when the raid lands.
+        .with_system(system(rear_a(), "Rear A", 4, Some(beta()), Vec::new()))
+        .with_system(system(rear_b(), "Rear B", 5, Some(beta()), Vec::new()))
         .with_fleet(Fleet::stationed(
             strike(),
             alpha(),
@@ -100,8 +110,8 @@ fn scenario_state() -> GameState {
         .with_route(Route {
             id: betas_route(),
             owner: beta(),
-            system_a: target(),
-            system_b: endpoint(),
+            system_a: rear_a(),
+            system_b: rear_b(),
             kind: RouteKind::Commercial,
             resources: vec![PhysicalResource::Minerals],
             volume: 100.0,
@@ -128,7 +138,7 @@ fn batch() -> Vec<SubmittedAction> {
                 system_b: target(),
                 kind: RouteKind::Commercial,
                 resources: vec![PhysicalResource::Minerals],
-                volume: 50.0,
+                volume: 5.0,
             },
             3,
         ),
@@ -513,6 +523,26 @@ fn every_event_kind_round_trips_through_the_wire_form() {
         PublicEvent::TechUnlocked {
             faction: alpha(),
             tech_id: "x".to_owned(),
+            tick: 1,
+        },
+        PublicEvent::RouteBlockaded {
+            blockader: alpha(),
+            victim: beta(),
+            endpoint: target(),
+            tick: 1,
+        },
+        PublicEvent::TradeCompleted {
+            proposer: alpha(),
+            acceptor: beta(),
+            tick: 1,
+        },
+        PublicEvent::PlanetTerraformed {
+            faction: alpha(),
+            system: target(),
+            tick: 1,
+        },
+        PublicEvent::VictoryImminent {
+            leader: alpha(),
             tick: 1,
         },
     ];

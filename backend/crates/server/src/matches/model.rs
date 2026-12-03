@@ -14,6 +14,7 @@ use stellar_engine::{
     resolve::{Scoring, scoring, victory},
     state::{FactionId, GameState, GameStatus, RouteStatus, SystemId},
 };
+use stellar_galaxy::GalaxyShape;
 use stellar_orchestrator::Inbox;
 use uuid::Uuid;
 
@@ -44,6 +45,10 @@ pub struct MatchParams {
     pub seats: Vec<String>,
     /// `SMALL` | `MEDIUM` | `LARGE`.
     pub size: String,
+    /// Galaxy shape (size class of the procedural galaxy): `small` | `medium` | `large` |
+    /// `colossal`. Absent in rows written before shapes existed, which are `small`.
+    #[serde(default = "default_galaxy_shape")]
+    pub galaxy_shape: String,
     /// Tick cadence in milliseconds (already clamped to the configured bounds).
     pub tick_interval_ms: u64,
     /// The principal that created the match, if it was authenticated.
@@ -55,6 +60,10 @@ pub struct MatchParams {
     /// Informational only: the active victory condition lives in the balance profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub victory_condition: Option<String>,
+}
+
+fn default_galaxy_shape() -> String {
+    GalaxyShape::SMALL.name().to_owned()
 }
 
 /// One seat's static identity.
@@ -85,6 +94,8 @@ pub struct MatchMeta {
     pub seats: Vec<SeatMeta>,
     /// Neutral-space size.
     pub size: GalaxySize,
+    /// The shape (size class) of the procedural galaxy the match is played in.
+    pub shape: GalaxyShape,
     /// Tick cadence.
     pub tick_interval: Duration,
     /// The creator, when authenticated.
@@ -125,6 +136,7 @@ impl MatchMeta {
             profile,
             seats,
             size,
+            shape: GalaxyShape::from_name(&params.galaxy_shape).unwrap_or_default(),
             tick_interval: Duration::from_millis(params.tick_interval_ms.max(1)),
             created_by: params.created_by.clone(),
             demo: params.demo,
@@ -188,6 +200,42 @@ pub struct GameSummaryDto {
     pub balance_profile: String,
     /// Faction ids in seat order.
     pub factions: Vec<String>,
+    /// Neutral-space size (`SMALL` | `MEDIUM` | `LARGE`).
+    pub size: String,
+    /// Galaxy shape name — the `shape` of this match's tile URLs.
+    pub galaxy_shape: &'static str,
+    /// The galaxy's geometry, so a client needs no table of shapes.
+    pub galaxy: GalaxyDto,
+}
+
+/// The geometry of a match's galaxy (`GameSummary.galaxy`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GalaxyDto {
+    /// Shape name (`small` | `medium` | `large` | `colossal`).
+    pub shape: &'static str,
+    /// Galactic radius in galaxy units; the galaxy square is `[-rMax, rMax]^2`.
+    pub r_max: f64,
+    /// First tile level served as a star list (coarser levels are aggregates).
+    pub star_list_min_level: u32,
+    /// Deepest tile level served.
+    pub max_level: u32,
+    /// Expected number of stars in the whole galaxy (never counted).
+    pub expected_stars: f64,
+}
+
+impl GalaxyDto {
+    /// The geometry of `shape`.
+    #[must_use]
+    pub fn of(shape: GalaxyShape) -> Self {
+        Self {
+            shape: shape.name(),
+            r_max: shape.r_max(),
+            star_list_min_level: shape.star_list_min_level(),
+            max_level: shape.max_level(),
+            expected_stars: shape.expected_star_count(),
+        }
+    }
 }
 
 /// One row of the public reputation ledger.
@@ -768,6 +816,9 @@ impl PublishedMatch {
             tick: self.tick,
             balance_profile: meta.profile.name.clone(),
             factions: meta.faction_names(),
+            size: meta.size.name().to_owned(),
+            galaxy_shape: meta.shape.name(),
+            galaxy: GalaxyDto::of(meta.shape),
         }
     }
 

@@ -179,6 +179,15 @@ fn accept_treaty(
         });
     }
     treaty.status = TreatyStatus::Active;
+    // A signed ceasefire is what ends a war: the parties stop being at war
+    // with each other (a later `DeclareWar` starts a new one, once the
+    // ceasefire is broken or has lapsed).
+    if treaty.treaty_type == TreatyType::Ceasefire {
+        let parties = treaty.parties.clone();
+        state
+            .wars
+            .retain(|war| !(parties.contains(war.a()) && parties.contains(war.b())));
+    }
 }
 
 fn decline_treaty(state: &mut GameState, treaty_id: &TreatyId) {

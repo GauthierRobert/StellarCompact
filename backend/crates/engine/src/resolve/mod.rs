@@ -466,7 +466,7 @@ fn apply_step(
             // this tick's progress.
             apply_actions(state, slice, ctx);
             development::advance(state, ctx.profile, ctx.tick, &mut ctx.events);
-            shipyard::advance(state);
+            shipyard::advance(state, ctx.profile);
         }
         ResolutionStep::Colonisation => apply_actions(state, slice, ctx),
         ResolutionStep::Market => {
@@ -646,7 +646,31 @@ fn explore(state: &mut GameState, actor: &FactionId, target: &SystemId, ctx: &mu
     }
 }
 
-/// Founds a colony: the actor pays `colonisation.cost`, the unowned system
+/// Systems `faction` owns right now.
+#[must_use]
+pub fn systems_owned_by(state: &GameState, faction: &FactionId) -> usize {
+    state
+        .systems
+        .values()
+        .filter(|s| s.is_owned_by(faction))
+        .count()
+}
+
+/// What founding its next colony costs `faction`
+/// ([`Colonisation::cost_for`](crate::config::Colonisation::cost_for) its
+/// current number of systems).
+#[must_use]
+pub fn colony_cost(
+    state: &GameState,
+    faction: &FactionId,
+    profile: &BalanceProfile,
+) -> crate::state::ResourceBundle {
+    profile
+        .colonisation
+        .cost_for(systems_owned_by(state, faction))
+}
+
+/// Founds a colony: the actor pays the colony cost ([`colony_cost`]), the unowned system
 /// hosting `planet` becomes the actor's (and is on its map), the planet
 /// receives `colonisation.starterPopulation` settlers, and
 /// [`PublicEvent::ColonyFounded`] is emitted — once, because a system that
@@ -676,6 +700,7 @@ fn colonise(
     if !ctx.network.is_empty() && (fleet.en_route() || fleet.location.as_ref() != Some(&host)) {
         return;
     }
+    let owned = systems_owned_by(state, actor);
     let Some(system) = state.systems.get_mut(&host) else {
         return;
     };
@@ -687,7 +712,8 @@ fn colonise(
         .factions
         .get(actor)
         .map_or(crate::state::ResourceBundle::ZERO, |f| f.stockpiles);
-    if !jmath::is_zero_bundle(cfg.cost) && !ctx.ledger.try_escrow(actor, stockpiles, cfg.cost) {
+    let cost = cfg.cost_for(owned);
+    if !jmath::is_zero_bundle(cost) && !ctx.ledger.try_escrow(actor, stockpiles, cost) {
         return;
     }
     system.owner = Some(actor.clone());

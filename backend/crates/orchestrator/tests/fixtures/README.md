@@ -43,7 +43,7 @@ The header comment of each sidecar records how far the JVM recording is still re
 
 | Test | Input | Expected | Status |
 |---|---|---|---|
-| `views_match_the_jvm_on_every_recorded_state` | every recorded pre-tick state (1,032 ticks, 2,700+ views) | the JVM's view JSON | **JVM-exact**, once the fields appended since (`atWarWith`, `self.techResearching`, `laneNeighbours`, `hasActiveShipyard`) are set aside |
+| `views_match_the_jvm_on_every_recorded_state` | every recorded pre-tick state (1,032 ticks, 2,700+ views) | the JVM's view JSON | **JVM-exact**, once the fields appended since (`atWarWith`, `self.techResearching`, `laneNeighbours`, `hasActiveShipyard`, `buildings`, and on own planets `biome` / `hasTerraformer`) are set aside. The other appended sections (`shipBuilds`, `routes`, `tradeOffers`, `rules`, ...) are written only when non-empty, and are empty for every recorded state built without a profile |
 | `recorded_states_hash_to_the_jvm_witnesses` | every recorded state | the JVM's state hashes | **JVM-exact** (state model, canonical form, hashing) |
 | `rust_built_scenarios_equal_the_jvm_built_ones` (`tests/matches.rs`) | the Rust scenario builders | the recorded initial states, lanes and adjacency | **JVM-exact** (galaxy generation, promotion) |
 | `headless_matches_reproduce_the_golden_matches_end_to_end` | the header of each recording | the sidecar | Rust-golden |
@@ -61,12 +61,21 @@ first batch differs.
 | Fixture | JVM | Rust | Note |
 |---|---|---|---|
 | `galaxy2_scripted` | 160 ticks, tick limit | 160 ticks, tick limit | first divergence tick 0 (batch, state hash) |
-| `galaxy2_scripted_vs_aggressive` | 160, tick limit | 160, tick limit | tick 0 (batch, events, state hash) |
+| `galaxy2_scripted_vs_aggressive` | 160, tick limit | **13 ticks, victory** | tick 0; the aggressor researches its doctrine, builds corvettes in its yard and takes the (barely populated) rival home: last faction standing |
 | `galaxy3_scripted` | 200, tick limit | 200, tick limit | tick 0 (batch, state hash) |
 | `frontier3_scripted` | 180, tick limit | 180, tick limit | tick 0 (batch, events, state hash) |
 | `frontier4_mixed` | 180, tick limit | 180, tick limit | tick 0 (batch, events, state hash) |
-| `frontier3_mixed` | 150, tick limit | **19 ticks, victory** | tick 0; the bots now really expand, so the domination share is reached |
-| `duel_aggressive` | 2, victory | 2, victory | tick 0 (batch, events, state hash) |
+| `frontier3_mixed` | 150, tick limit | **61 ticks, victory** | tick 0; the bots expand and fight, so the domination share is reached and then held for `victory.domination.holdTicks` |
+| `duel_aggressive` | 2, victory | **10 ticks, victory** | tick 0; the victim's population now defends its home (`combat.militiaDefensePerPop`): the 12 corvettes wait for reinforcements from the yard before they assault |
+
+The recorded scenarios start every faction with 5,000 of each resource (the JVM test fixture), far
+above the profile's `progression.starterStockpile`; matches from the real starting position are
+measured by `tests/balance_sim.rs` (game-design 08, "Measured balance").
+
+The bots now read the price list the runner and the tick orchestrator put in their view
+(`WorldViewBuilder::build_with_profile`) and play the full rule set: paid colonies, hulls built over
+time, routes, trade offers and market orders, terraforming, Research Labs, wars fought only by fleets
+that can capture and outgun the target's militia.
 
 ## 4. Re-blessing
 

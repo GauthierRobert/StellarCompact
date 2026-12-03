@@ -1,49 +1,76 @@
-/* You can add global styles to this file, and also import other style files */
-
-/* Make the router outlet + root fill the full viewport */
-html,
-body {
-  margin: 0;
-  padding: 0;
-  width: 100%;
-  height: 100%;
-  overflow: hidden;
-  background: #000000;
-}
-
-app-root {
-  display: block;
-  width: 100%;
-  height: 100%;
-}
-
-router-outlet + * {
-  display: block;
-  width: 100%;
-  height: 100%;
-}
-
 /* ===========================================================================
-   Stellar Compact — design tokens + shared HUD primitives.
+   Stellar Compact — design system (see frontend/DESIGN.md).
 
-   Design language: see frontend/DESIGN.md (Spasex-inspired). Pure black canvas,
-   white type, uppercase D-DIN display, 1px hairlines, ghost-outlined pill CTAs.
-   No accent colour: black + white do the chromatic work; the live galaxy and
-   faction/resource data supply the only hue (the "photography" of this brand).
+   One visual language for every screen: pure black canvas, white type, 1px
+   hairlines, uppercase condensed display caps, pill buttons. Chrome has no
+   accent colour; hue is reserved for GAME DATA (faction tints from the server,
+   resources, status semantics).
 
-   Tokens below follow DESIGN.md. The legacy --sc-* names are kept as aliases so
-   every component re-skins without per-file churn — only their VALUES changed.
-   Global (unscoped) so dashboard/HUD components keep their scoped styles tiny.
+   Sections: 1 fonts · 2 tokens · 3 base · 4 type · 5 primitives · 6 a11y
+   Component styles stay tiny: they compose these global primitives.
    =========================================================================== */
-:root {
-  /* --- DESIGN.md type stack. D-DIN display + body; Inter/Arial fallbacks.
-         "No mono" — the legacy --sc-mono now points at the same stack so the
-         HUD loses its monospace look but keeps number alignment via
-         font-variant-numeric: tabular-nums on numeric runs. --- */
-  --din-display: 'D-DIN-Bold', 'D-DIN', 'Inter', 'Arial Narrow', Arial, Verdana, sans-serif;
-  --din-body: 'D-DIN', 'Inter', Arial, Verdana, sans-serif;
 
-  /* --- DESIGN.md colour tokens --- */
+/* ── 1. Fonts (self-hosted, SIL OFL — public/fonts/OFL.txt) ─────────────────
+   Barlow is the open-licence DIN-family face standing in for D-DIN: Barlow for
+   UI/body, Barlow Semi Condensed for display caps. latin subset only. */
+@font-face {
+  font-family: 'Barlow';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('/fonts/barlow-latin-400-normal.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Barlow';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url('/fonts/barlow-latin-500-normal.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Barlow';
+  font-style: normal;
+  font-weight: 600 700;
+  font-display: swap;
+  src: url('/fonts/barlow-latin-600-normal.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Barlow Semi Condensed';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url('/fonts/barlow-semi-condensed-latin-600-normal.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Barlow Semi Condensed';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url('/fonts/barlow-semi-condensed-latin-700-normal.woff2') format('woff2');
+}
+
+/* ── 2. Tokens ────────────────────────────────────────────────────────────── */
+:root {
+  color-scheme: dark;
+
+  /* type families */
+  --din-display: 'Barlow Semi Condensed', 'D-DIN-Bold', 'Arial Narrow', Arial, sans-serif;
+  --din-body: 'Barlow', 'D-DIN', 'Inter', Arial, Verdana, sans-serif;
+  --sc-font: var(--din-body);
+  --sc-display: var(--din-display);
+  --sc-mono: var(--din-body); /* "no mono": numerals align via tabular-nums */
+
+  /* type scale — 12px is the floor for any text */
+  --fs-micro: 12px;
+  --fs-label: 13px;
+  --fs-sm: 14px;
+  --fs-md: 16px;
+  --fs-lg: 20px;
+  --fs-xl: 24px;
+  --fs-2xl: 32px;
+  --fs-3xl: 48px;
+
+  /* colour — surfaces */
   --canvas-night: #000000;
   --canvas-night-soft: #0a0a0a;
   --canvas-light: #ffffff;
@@ -51,194 +78,890 @@ router-outlet + * {
   --on-primary: #ffffff;
   --on-primary-mute: #f0f0fa;
   --hairline-on-dark: #3a3a3f;
-  --hairline-on-light: #e0e0e8;
   --ink: #000000;
-  --ink-mute: #5a5a5f;
 
-  /* --- DESIGN.md radius + spacing --- */
+  --sc-bg: var(--canvas-night);
+  --sc-panel: rgba(10, 10, 12, 0.86); /* floating over the galaxy */
+  --sc-panel-solid: #0b0b0d;
+  --sc-panel-2: rgba(255, 255, 255, 0.04); /* inset tiles */
+  --sc-raise: #141417; /* dialogs, menus */
+  --sc-border: rgba(255, 255, 255, 0.16);
+  --sc-border-bright: rgba(255, 255, 255, 0.42);
+  --sc-hover: rgba(255, 255, 255, 0.08);
+
+  /* colour — text (all ≥ AA 4.5:1 on black / panel) */
+  --sc-text: #ffffff;
+  --sc-text-dim: #b4b4bd; /* 9.9:1 */
+  --sc-text-faint: #8b8b95; /* 6.0:1 */
+  --sc-accent: #ffffff;
+
+  /* colour — data semantics (never chrome) */
+  --sc-good: #5fd6a4;
+  --sc-warn: #e8c061;
+  --sc-bad: #ff6b7c;
+  --sc-info: #7fd8ef;
+  --sc-energy: #7fd8ef;
+  --sc-minerals: #b7c4d2;
+  --sc-food: #8fd67a;
+  --sc-tech: #c2a8e8;
+  --sc-influence: #e89ac4;
+  --sc-credits: #e8c061;
+  --sc-alloys: #c2a8e8;
+
+  /* spacing (8px base) */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 24px;
+  --sp-6: 32px;
+  --sp-7: 48px;
+
+  /* radii */
   --rounded-xs: 4px;
   --rounded-sm: 8px;
   --rounded-md: 16px;
   --rounded-pill: 32px;
   --rounded-full: 9999px;
 
-  /* ===== Legacy --sc-* aliases, remapped onto the new palette ===== */
-  --sc-font: var(--din-body);
-  --sc-mono: var(--din-body); /* "No mono": fold mono onto the body stack */
-  --sc-display: var(--din-display);
+  /* elevation — flat by default; only overlays (dialog/menu) lift */
+  --elev-overlay: 0 16px 48px rgba(0, 0, 0, 0.7);
 
-  --sc-bg: var(--canvas-night);
-  /* HUD panels float over the live galaxy; near-black + a faint blur buys
-     legibility without a glow. (Pragmatic deviation from the marketing
-     "no blur" rule — there is moving starfield behind, not graded photography.) */
-  --sc-panel: rgba(10, 10, 10, 0.82);
-  --sc-panel-solid: var(--canvas-night-soft);
-  --sc-panel-2: rgba(10, 10, 10, 0.66);
-  --sc-border: rgba(255, 255, 255, 0.14); /* hairline-on-dark, soft */
-  --sc-border-bright: rgba(255, 255, 255, 0.3);
-  --sc-accent: #ffffff; /* no accent colour — white is the chrome */
-  --sc-accent-dim: rgba(255, 255, 255, 0.55);
-  --sc-text: var(--on-primary);
-  --sc-text-dim: rgba(255, 255, 255, 0.6);
-  --sc-text-faint: rgba(255, 255, 255, 0.34);
+  /* motion */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 120ms;
+  --dur-med: 220ms;
 
-  /* Functional data semantics — the only colour in the system, reserved for
-     game data (deltas, alerts, resources, factions). Kept muted so the chrome
-     stays black-and-white. */
-  --sc-good: #5fd6a4;
-  --sc-warn: #e8c061;
-  --sc-bad: #ff5468;
-  --sc-credits: #e8c061;
-  --sc-minerals: #b7c4d2;
-  --sc-energy: #7fd8ef;
-  --sc-alloys: #c2a8e8;
-  --sc-influence: #e89ac4;
+  /* focus */
+  --focus-ring: 2px solid #ffffff;
+
+  /* layout */
+  --shell-bar-h: 56px;
+  --tap: 40px;
+}
+@media (pointer: coarse), (max-width: 767px) {
+  :root {
+    --tap: 44px;
+  }
 }
 
-/* Flat command panel — elevation 0, hairline edge, near-black surface. */
+/* ── 3. Base ──────────────────────────────────────────────────────────────── */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--sc-bg);
+  color: var(--sc-text);
+  font: 400 var(--fs-md) / 1.5 var(--din-body);
+  letter-spacing: 0.2px;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+app-root {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+a {
+  color: inherit;
+}
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+h1,
+h2,
+h3,
+h4,
+p {
+  margin: 0;
+}
+
+/* ── 4. Type utilities ───────────────────────────────────────────────────── */
+.sc-display {
+  font: 700 var(--fs-3xl) / 1 var(--din-display);
+  letter-spacing: 1px;
+  text-transform: uppercase;
+}
+.sc-h1 {
+  font: 700 var(--fs-2xl) / 1.1 var(--din-display);
+  letter-spacing: 0.9px;
+  text-transform: uppercase;
+}
+.sc-h2 {
+  font: 700 var(--fs-xl) / 1.15 var(--din-display);
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+}
+.sc-h3 {
+  font: 600 var(--fs-lg) / 1.2 var(--din-display);
+  letter-spacing: 0.7px;
+  text-transform: uppercase;
+}
+.sc-eyebrow {
+  font: 500 var(--fs-micro) / 1.3 var(--din-body);
+  letter-spacing: 1.4px;
+  text-transform: uppercase;
+  color: var(--sc-text-faint);
+}
+.sc-lead {
+  font-size: var(--fs-md);
+  color: var(--sc-text-dim);
+  max-width: 68ch;
+}
+.sc-small {
+  font-size: var(--fs-sm);
+}
+.sc-caption {
+  font-size: var(--fs-label);
+  color: var(--sc-text-dim);
+}
+.sc-dim {
+  color: var(--sc-text-dim);
+}
+.sc-faint {
+  color: var(--sc-text-faint);
+}
+.sc-num {
+  font-variant-numeric: tabular-nums;
+}
+.sc-good {
+  color: var(--sc-good);
+}
+.sc-warn {
+  color: var(--sc-warn);
+}
+.sc-bad {
+  color: var(--sc-bad);
+}
+.sc-truncate {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sc-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ── 5. Primitives ───────────────────────────────────────────────────────── */
+
+/* Page container for document-style screens (lobby, config, empire…). */
+.sc-page {
+  width: 100%;
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: var(--sp-6) var(--sp-5) var(--sp-7);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-5);
+}
+.sc-page--narrow {
+  max-width: 760px;
+}
+.sc-page-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--sp-4);
+}
+.sc-page-head > div:not(.sc-row-wrap) {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.sc-crumbs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  font: 500 var(--fs-micro) / 1.3 var(--din-body);
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  color: var(--sc-text-faint);
+}
+.sc-crumbs a {
+  color: var(--sc-text-dim);
+  text-decoration: none;
+}
+.sc-crumbs a:hover {
+  color: var(--sc-text);
+  text-decoration: underline;
+}
+@media (max-width: 767px) {
+  .sc-page {
+    padding: var(--sp-5) var(--sp-4) var(--sp-7);
+    gap: var(--sp-4);
+  }
+  .sc-h1 {
+    font-size: 26px;
+  }
+}
+
+/* Panel — flat, hairline, near-black. */
 .sc-panel {
   background: var(--sc-panel);
   border: 1px solid var(--sc-border);
   border-radius: var(--rounded-sm);
-  backdrop-filter: blur(7px);
-  -webkit-backdrop-filter: blur(7px);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  min-width: 0;
 }
-
-/* Section header inside panels — all-caps micro eyebrow (DESIGN micro-cap). */
+.sc-panel--solid {
+  background: var(--sc-panel-solid);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+.sc-panel-body {
+  padding: var(--sp-3) var(--sp-4) var(--sp-4);
+}
 .sc-head {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font: 400 11px/1 var(--din-body);
-  letter-spacing: 1.6px;
+  gap: var(--sp-2);
+  margin: 0;
+  font: 500 var(--fs-micro) / 1.2 var(--din-body);
+  letter-spacing: 1.5px;
   text-transform: uppercase;
   color: var(--sc-text-dim);
-  padding: 11px 12px 9px;
+  padding: 12px 14px 10px;
 }
 .sc-head .sc-head-rule {
   flex: 1;
   height: 1px;
-  background: var(--hairline-on-dark);
+  background: var(--sc-border);
 }
-
-.sc-pill {
-  display: inline-flex;
+.sc-grid {
+  display: grid;
+  gap: var(--sp-4);
+}
+.sc-grid--2 {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+}
+.sc-grid--3 {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+}
+.sc-row-wrap {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
-  padding: 4px 10px;
-  border-radius: var(--rounded-pill);
-  background: transparent;
-  border: 1px solid var(--sc-border);
-  font: 400 12px/1 var(--din-body);
-  font-variant-numeric: tabular-nums;
-  letter-spacing: 0.3px;
-  color: var(--sc-text);
-  white-space: nowrap;
+  gap: var(--sp-2);
 }
 
-.sc-bar-track {
-  position: relative;
-  height: 4px;
-  border-radius: var(--rounded-full);
-  background: rgba(255, 255, 255, 0.1);
-  overflow: hidden;
-}
-.sc-bar-fill {
-  position: absolute;
-  inset: 0 auto 0 0;
-  border-radius: var(--rounded-full);
-  transition: width 0.5s cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.sc-tag {
-  font: 700 9px/1 var(--din-body);
-  letter-spacing: 1.17px;
-  text-transform: uppercase;
-  padding: 3px 6px;
-  border-radius: var(--rounded-xs);
-  border: 1px solid var(--sc-border);
-}
-
-/* Ghost-outlined pill CTA — the brand's only button (DESIGN button-ghost-on-dark).
-   Transparent over the canvas, 1px white hairline, uppercase caps label. */
+/* Buttons — pill. Ghost is the default; primary is the single filled CTA. */
 .sc-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 8px;
+  min-height: var(--tap);
+  padding: 0 18px;
   cursor: pointer;
-  font: 700 12px/1 var(--din-body);
-  letter-spacing: 1.17px;
+  font: 600 var(--fs-label) / 1 var(--din-body);
+  letter-spacing: 1.1px;
   text-transform: uppercase;
+  text-decoration: none;
+  white-space: nowrap;
   color: var(--sc-text);
   background: transparent;
   border: 1px solid var(--sc-border-bright);
   border-radius: var(--rounded-pill);
-  padding: 8px 14px;
   transition:
-    background 0.15s ease,
-    border-color 0.15s ease,
-    color 0.15s ease,
-    transform 0.05s ease;
+    background var(--dur-fast) ease,
+    border-color var(--dur-fast) ease,
+    color var(--dur-fast) ease;
 }
-.sc-btn:hover {
-  background: rgba(255, 255, 255, 0.08);
-  border-color: var(--on-primary);
+.sc-btn:hover:not(:disabled) {
+  background: var(--sc-hover);
+  border-color: #fff;
 }
-.sc-btn:active {
+.sc-btn:active:not(:disabled) {
   transform: translateY(1px);
 }
+.sc-btn:disabled,
+.sc-btn[aria-disabled='true'] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.sc-btn--primary,
 .sc-btn--active {
-  background: var(--on-primary);
-  border-color: var(--on-primary);
-  color: var(--ink);
+  background: #fff;
+  border-color: #fff;
+  color: #000;
+}
+.sc-btn--primary:hover:not(:disabled),
+.sc-btn--active:hover:not(:disabled) {
+  background: var(--canvas-cool);
+  border-color: var(--canvas-cool);
+}
+.sc-btn--quiet {
+  border-color: transparent;
+  color: var(--sc-text-dim);
+}
+.sc-btn--quiet:hover:not(:disabled) {
+  border-color: transparent;
+  color: #fff;
+}
+.sc-btn--danger {
+  border-color: var(--sc-bad);
+  color: var(--sc-bad);
+}
+.sc-btn--sm {
+  min-height: 32px;
+  padding: 0 12px;
+  font-size: var(--fs-micro);
+}
+.sc-btn--icon {
+  width: var(--tap);
+  padding: 0;
+  font-size: 16px;
+  letter-spacing: 0;
+}
+.sc-btn--icon.sc-btn--sm {
+  width: 32px;
+}
+@media (pointer: coarse), (max-width: 767px) {
+  .sc-btn--sm {
+    min-height: 44px;
+  }
+  .sc-btn--icon.sc-btn--sm {
+    width: 44px;
+  }
 }
 
-/* Thin, monochrome scrollbars for HUD lists. */
+/* Chip / badge — status + metadata. */
+.sc-chip,
+.sc-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: var(--rounded-pill);
+  border: 1px solid var(--sc-border);
+  font: 600 var(--fs-micro) / 1 var(--din-body);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.9px;
+  text-transform: uppercase;
+  color: var(--sc-text-dim);
+  white-space: nowrap;
+}
+.sc-chip--good {
+  color: var(--sc-good);
+  border-color: color-mix(in srgb, var(--sc-good) 55%, transparent);
+}
+.sc-chip--warn {
+  color: var(--sc-warn);
+  border-color: color-mix(in srgb, var(--sc-warn) 55%, transparent);
+}
+.sc-chip--bad {
+  color: var(--sc-bad);
+  border-color: color-mix(in srgb, var(--sc-bad) 55%, transparent);
+}
+.sc-chip--info {
+  color: var(--sc-info);
+  border-color: color-mix(in srgb, var(--sc-info) 55%, transparent);
+}
+.sc-chip--solid {
+  background: #fff;
+  border-color: #fff;
+  color: #000;
+}
+.sc-tag {
+  display: inline-block;
+  font: 600 var(--fs-micro) / 1 var(--din-body);
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  padding: 4px 6px;
+  border-radius: var(--rounded-xs);
+  border: 1px solid var(--sc-border);
+  color: var(--sc-text-dim);
+  white-space: nowrap;
+}
+.sc-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+.sc-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  flex-shrink: 0;
+  background: var(--sc-text-faint);
+}
+
+/* Stat tile. */
+.sc-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(104px, 1fr));
+  gap: var(--sp-2);
+}
+.sc-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  min-width: 0;
+  border: 1px solid var(--sc-border);
+  border-radius: var(--rounded-xs);
+  background: var(--sc-panel-2);
+}
+.sc-stat-value {
+  font: 600 22px/1 var(--din-display);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.4px;
+}
+.sc-stat-label {
+  font: 500 var(--fs-micro) / 1.2 var(--din-body);
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  color: var(--sc-text-faint);
+}
+
+/* Progress / meter. */
+.sc-meter,
+.sc-bar-track {
+  position: relative;
+  height: 6px;
+  border-radius: var(--rounded-full);
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+.sc-meter > span,
+.sc-bar-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: var(--rounded-full);
+  background: #fff;
+  transition: width var(--dur-med) var(--ease-out);
+}
+
+/* Tabs. */
+.sc-tabs {
+  display: flex;
+  gap: var(--sp-1);
+  overflow-x: auto;
+  scrollbar-width: none;
+  border-bottom: 1px solid var(--sc-border);
+}
+.sc-tabs::-webkit-scrollbar {
+  display: none;
+}
+.sc-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: var(--tap);
+  padding: 0 14px;
+  background: none;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  cursor: pointer;
+  font: 600 var(--fs-label) / 1 var(--din-body);
+  letter-spacing: 1.1px;
+  text-transform: uppercase;
+  text-decoration: none;
+  white-space: nowrap;
+  color: var(--sc-text-dim);
+}
+.sc-tab:hover {
+  color: #fff;
+}
+.sc-tab--active,
+.sc-tab[aria-selected='true'],
+.sc-tab[aria-current='page'] {
+  color: #fff;
+  border-bottom-color: #fff;
+}
+
+/* List rows + table. */
+.sc-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.sc-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-height: 40px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--sc-border);
+  font-size: var(--fs-sm);
+  min-width: 0;
+}
+.sc-row:first-child {
+  border-top: 0;
+}
+.sc-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.sc-row-sub {
+  font-size: var(--fs-micro);
+  color: var(--sc-text-faint);
+}
+.sc-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-sm);
+}
+.sc-table th {
+  text-align: left;
+  font: 500 var(--fs-micro) / 1.2 var(--din-body);
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  color: var(--sc-text-faint);
+  padding: 10px 14px;
+  white-space: nowrap;
+}
+.sc-table td {
+  padding: 10px 14px;
+  border-top: 1px solid var(--sc-border);
+  vertical-align: middle;
+}
+.sc-table .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.sc-table-wrap {
+  overflow-x: auto;
+}
+.sc-kv {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px var(--sp-4);
+  margin: 0;
+  font-size: var(--fs-sm);
+}
+.sc-kv dt {
+  color: var(--sc-text-faint);
+}
+.sc-kv dd {
+  margin: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Form field. */
+.sc-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.sc-label {
+  font: 500 var(--fs-micro) / 1.3 var(--din-body);
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  color: var(--sc-text-dim);
+}
+.sc-input,
+.sc-select,
+.sc-textarea {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 14px;
+  background: #000;
+  color: #fff;
+  border: 1px solid var(--sc-border-bright);
+  border-radius: var(--rounded-xs);
+  font: 400 var(--fs-md) / 1.4 var(--din-body);
+}
+.sc-textarea {
+  resize: vertical;
+  min-height: 96px;
+}
+.sc-input::placeholder,
+.sc-textarea::placeholder {
+  color: var(--sc-text-faint);
+}
+.sc-input:disabled,
+.sc-select:disabled,
+.sc-textarea:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.sc-input[aria-invalid='true'],
+.sc-textarea[aria-invalid='true'] {
+  border-color: var(--sc-bad);
+}
+.sc-hint {
+  font-size: var(--fs-label);
+  color: var(--sc-text-faint);
+}
+.sc-error {
+  font-size: var(--fs-label);
+  color: var(--sc-bad);
+}
+.sc-field-foot {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--sp-3);
+}
+
+/* Segmented control (radio group rendered as pills). */
+.sc-seg {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.sc-seg .sc-btn {
+  min-height: 36px;
+  padding: 0 14px;
+}
+@media (pointer: coarse), (max-width: 767px) {
+  .sc-seg .sc-btn {
+    min-height: 44px;
+  }
+}
+
+/* Notice / toast. */
+.sc-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-3);
+  padding: 12px 14px;
+  border: 1px solid var(--sc-border);
+  border-left: 3px solid var(--sc-info);
+  border-radius: var(--rounded-xs);
+  background: var(--sc-panel-solid);
+  font-size: var(--fs-sm);
+}
+.sc-notice--warn {
+  border-left-color: var(--sc-warn);
+}
+.sc-notice--error {
+  border-left-color: var(--sc-bad);
+}
+.sc-notice--good {
+  border-left-color: var(--sc-good);
+}
+.sc-notice > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Skeleton. */
+@keyframes sc-shimmer {
+  0% {
+    background-position: 100% 0;
+  }
+  100% {
+    background-position: -100% 0;
+  }
+}
+.sc-skel {
+  display: block;
+  height: 16px;
+  border-radius: var(--rounded-xs);
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.06) 25%,
+    rgba(255, 255, 255, 0.14) 50%,
+    rgba(255, 255, 255, 0.06) 75%
+  );
+  background-size: 200% 100%;
+  animation: sc-shimmer 1.4s linear infinite;
+}
+.sc-skel--row {
+  height: 56px;
+}
+
+/* Empty state. */
+.sc-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-6) var(--sp-4);
+  text-align: center;
+  color: var(--sc-text-dim);
+  font-size: var(--fs-sm);
+}
+.sc-empty--compact {
+  padding: var(--sp-4);
+  align-items: flex-start;
+  text-align: left;
+}
+.sc-empty-title {
+  font: 600 var(--fs-lg) / 1.2 var(--din-display);
+  letter-spacing: 0.7px;
+  text-transform: uppercase;
+  color: #fff;
+}
+
+/* Dialog (native <dialog>). */
+.sc-dialog {
+  width: min(640px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  padding: 0;
+  color: var(--sc-text);
+  background: var(--sc-raise);
+  border: 1px solid var(--sc-border-bright);
+  border-radius: var(--rounded-md);
+  box-shadow: var(--elev-overlay);
+  overflow: hidden;
+}
+.sc-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.sc-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.72);
+}
+.sc-dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: var(--sp-4) var(--sp-5);
+  border-bottom: 1px solid var(--sc-border);
+}
+.sc-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  padding: var(--sp-5);
+  overflow-y: auto;
+}
+.sc-dialog-foot {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--sp-2);
+  padding: var(--sp-4) var(--sp-5);
+  border-top: 1px solid var(--sc-border);
+}
+@media (max-width: 767px) {
+  .sc-dialog {
+    width: 100vw;
+    max-width: 100vw;
+    max-height: 92dvh;
+    margin: auto 0 0;
+    border-radius: var(--rounded-md) var(--rounded-md) 0 0;
+  }
+  .sc-dialog-head,
+  .sc-dialog-body,
+  .sc-dialog-foot {
+    padding-left: var(--sp-4);
+    padding-right: var(--sp-4);
+  }
+}
+
+/* Menu (popover list). */
+.sc-menu {
+  position: absolute;
+  z-index: 60;
+  min-width: 200px;
+  padding: 6px;
+  background: var(--sc-raise);
+  border: 1px solid var(--sc-border-bright);
+  border-radius: var(--rounded-sm);
+  box-shadow: var(--elev-overlay);
+  display: flex;
+  flex-direction: column;
+}
+.sc-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--tap);
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--rounded-xs);
+  background: none;
+  cursor: pointer;
+  text-align: left;
+  text-decoration: none;
+  font: 500 var(--fs-sm) / 1 var(--din-body);
+  color: var(--sc-text);
+}
+.sc-menu-item:hover {
+  background: var(--sc-hover);
+}
+
+/* Scrollbars. */
 .sc-scroll {
   scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+  scrollbar-color: rgba(255, 255, 255, 0.28) transparent;
 }
 .sc-scroll::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
 }
 .sc-scroll::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.24);
   border-radius: var(--rounded-full);
-}
-.sc-scroll::-webkit-scrollbar-track {
-  background: transparent;
 }
 
 @keyframes sc-pulse {
   0%,
   100% {
-    opacity: 0.5;
+    opacity: 0.45;
   }
   50% {
     opacity: 1;
   }
 }
 .sc-live-dot {
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
-  background: var(--on-primary);
+  background: var(--sc-good);
   animation: sc-pulse 1.6s ease-in-out infinite;
+  flex-shrink: 0;
 }
 
-/* ── Accessibility baselines (apply app-wide; components may refine) ────────── */
-
-/* Keyboard focus must always be visible on the dark canvas; pointer focus stays
-   quiet. Components that draw their own ring override this. */
+/* ── 6. Accessibility baselines ──────────────────────────────────────────── */
 :focus-visible {
-  outline: 2px solid rgba(255, 255, 255, 0.9);
+  outline: var(--focus-ring);
   outline-offset: 2px;
 }
-
-/* Honour the OS "reduce motion" setting: no looping/decorative animation and
-   near-instant transitions. (The galaxy canvas freezes its own shader clock.) */
+.sc-btn--primary:focus-visible,
+.sc-btn--active:focus-visible {
+  outline-offset: 3px;
+}
+.sc-skip {
+  position: absolute;
+  left: 8px;
+  top: -64px;
+  z-index: 100;
+  transition: top var(--dur-fast) ease;
+}
+.sc-skip:focus {
+  top: 8px;
+  background: #000;
+}
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

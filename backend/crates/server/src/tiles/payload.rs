@@ -2,7 +2,7 @@
 //!
 //! A tile is either an [`AggregateTile`] (coarse zoom: density impostors and summary stats)
 //! or a [`StarListTile`] (fine zoom: the procedural stars inside the footprint). Both are pure
-//! functions of `(gameSeed, level, x, y, schemaVersion)` — nothing mutable is ever part of a
+//! functions of `(gameSeed, shape, level, x, y, schemaVersion)` — nothing mutable is ever part of a
 //! tile, which is what makes the `immutable` caching contract sound.
 
 use serde::{Serialize, Serializer};
@@ -18,16 +18,19 @@ use stellar_galaxy::{CatalogStar, SpectralClass, StarId, TileBounds};
 /// * `2` — `localId` is the star id's **unsigned decimal string** (a 64-bit id does not
 ///   survive a JSON number in a browser); `activeSystemId` is gone (a mutable pointer has no
 ///   place in an immutable body — the overlay layer carries the join).
-pub const SCHEMA_VERSION: u32 = 2;
+/// * `3` — galaxy shapes: every tile names its `shape`; an aggregate tile also carries
+///   `stars`, a capped sample of real catalog stars (brightest first), and
+///   `colorStats.estimatedStars`.
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// The LOD tile union, discriminated on the wire by `kind`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind")]
 pub enum TilePayload {
-    /// Coarse zoom (`level < STAR_LIST_MIN_LEVEL`).
+    /// Coarse zoom (levels below the shape's first star-list level).
     #[serde(rename = "aggregate")]
     Aggregate(AggregateTile),
-    /// Fine zoom (`level >= STAR_LIST_MIN_LEVEL`).
+    /// Fine zoom (the shape's first star-list level and deeper).
     #[serde(rename = "starlist")]
     StarList(StarListTile),
 }
@@ -42,10 +45,16 @@ pub struct AggregateTile {
     pub x: u64,
     /// Tile row.
     pub y: u64,
+    /// The galaxy shape (size class) the tile belongs to.
+    pub shape: &'static str,
     /// World-space footprint.
     pub bbox: TileBounds,
     /// The densest sample points, brightest first (bounded).
     pub impostors: Vec<Impostor>,
+    /// Representative stars: real catalog stars from a bounded, nested sample of the
+    /// footprint's cells, brightest first, at most
+    /// [`MAX_REPRESENTATIVES`](stellar_galaxy::aggregate::MAX_REPRESENTATIVES).
+    pub stars: Vec<StarDto>,
     /// Density summary of the region.
     pub color_stats: ColorStats,
     /// [`SCHEMA_VERSION`].
@@ -73,6 +82,8 @@ pub struct ColorStats {
     pub peak_density: f64,
     /// Number of samples taken.
     pub sample_count: u32,
+    /// Estimated number of stars in the footprint (it is never counted).
+    pub estimated_stars: f64,
 }
 
 /// Fine-zoom star list: every catalog star inside the footprint, ordered by unsigned id.
@@ -85,6 +96,8 @@ pub struct StarListTile {
     pub x: u64,
     /// Tile row.
     pub y: u64,
+    /// The galaxy shape (size class) the tile belongs to.
+    pub shape: &'static str,
     /// World-space footprint.
     pub bbox: TileBounds,
     /// The stars, sorted by unsigned id.

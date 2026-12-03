@@ -243,7 +243,13 @@ fn resolve_system_assault(
     } else {
         1.0
     };
-    let defend_power = garrison_defense * c.terrain_defense_mod * platform;
+    // The population of an owned system fights for it alongside the garrison.
+    let militia = if defender_owner.is_some() {
+        jmath::long_to_f64(system.population.max(0)) * c.militia_defense_per_pop
+    } else {
+        0.0
+    };
+    let defend_power = (garrison_defense + militia) * c.terrain_defense_mod * platform;
 
     let key = format!("s|{attacker_id}|{}", system.id);
     let battle_id = jmath::mix_id(SaltDomain::Combat.salt_str(&key), game_seed, tick);
@@ -320,6 +326,30 @@ const fn loss_fractions(attacker_wins: bool, c: &Combat) -> (f64, f64) {
     } else {
         (c.loss_fraction_loser, c.loss_fraction_winner)
     }
+}
+
+/// The attack power `fleet` brings to an assault (ship attack x tier x count,
+/// times the stance modifier).
+#[must_use]
+pub fn attack_power(fleet: &Fleet, profile: &BalanceProfile) -> f64 {
+    fleet_attack_power(fleet, &profile.combat)
+}
+
+/// The defence an owned system's population alone puts up against an assault
+/// (`population x combat.militiaDefensePerPop x combat.terrainDefenseMod`,
+/// before garrison fleets and a defence platform).
+#[must_use]
+pub fn militia_defense(population: i64, profile: &BalanceProfile) -> f64 {
+    jmath::long_to_f64(population.max(0))
+        * profile.combat.militia_defense_per_pop
+        * profile.combat.terrain_defense_mod
+}
+
+/// True iff `fleet`, winning an assault, would also take the system: its
+/// attack power reaches `combat.captureMinAttackPower`.
+#[must_use]
+pub fn can_capture(fleet: &Fleet, profile: &BalanceProfile) -> bool {
+    fleet_attack_power(fleet, &profile.combat) >= profile.combat.capture_min_attack_power
 }
 
 fn fleet_attack_power(fleet: &Fleet, c: &Combat) -> f64 {

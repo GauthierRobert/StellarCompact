@@ -103,6 +103,9 @@ fn profile() -> BalanceProfile {
     let mut p = resolve::profile();
     p.market.blockade_throughput_factor = 0.75;
     p.market.raid_steal_fraction = 0.5;
+    // Routes neither earn nor cost here: these tests isolate interdiction.
+    p.routes.yield_per_volume = 0.0;
+    p.routes.upkeep_per_volume = ResourceBundle::ZERO;
     p
 }
 

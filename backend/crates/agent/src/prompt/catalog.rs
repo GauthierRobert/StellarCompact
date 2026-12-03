@@ -11,7 +11,7 @@
 
 use serde_json::{Map, Value, json};
 use stellar_engine::action::{Action, AgentResponse, EspionageOperation};
-use stellar_engine::state::{BuildingType, PhysicalResource, RouteKind, TreatyType};
+use stellar_engine::state::{BuildingType, MarketSide, PhysicalResource, RouteKind, TreatyType};
 
 /// Marker line that opens the world-view block in the user message.
 pub const WORLD_VIEW_OPEN: &str = "<<<WORLDVIEW_JSON";
@@ -33,6 +33,8 @@ enum Kind {
     Building,
     Route,
     Resources,
+    Resource,
+    Side,
     Treaty,
     EspionageOp,
     AttackTarget,
@@ -74,7 +76,7 @@ struct Variant {
 
 const ESPIONAGE_OPS_PLACEHOLDER: &str = "%ESPIONAGE_OPS%";
 
-const VARIANTS: [Variant; 25] = [
+const VARIANTS: [Variant; 26] = [
     Variant {
         name: "Explore",
         doc: r#"Explore        { "type":"Explore",        "targetSystem": "<systemId>" }"#,
@@ -251,6 +253,19 @@ const VARIANTS: [Variant; 25] = [
         ],
     },
     Variant {
+        name: "PlaceOrder",
+        doc: r#"PlaceOrder     { "type":"PlaceOrder",     "hub": "<systemId>", "side": "<MarketSide>", "resource": "<PhysicalResource>", "quantity": <number>, "price": <number>, "expiresIn": <int|null> }"#,
+        example: r#"{"type":"PlaceOrder","hub":"system-1","side":"SELL","resource":"MINERALS","quantity":20.0,"price":1.5,"expiresIn":12}"#,
+        fields: &[
+            req("hub", Kind::Id),
+            req("side", Kind::Side),
+            req("resource", Kind::Resource),
+            opt("quantity", Kind::Number),
+            opt("price", Kind::Number),
+            opt("expiresIn", Kind::OptInt),
+        ],
+    },
+    Variant {
         name: "Hold",
         doc: r#"Hold           { "type":"Hold" }"#,
         example: r#"{"type":"Hold"}"#,
@@ -271,8 +286,36 @@ RULES OF PLAY (compact summary):
   a non-aggression/alliance/ceasefire treaty FORBIDS attacking that partner until broken.
 - Spend only what your stockpiles cover; build only on owned planets with a free slot;
   move fleets only along real lanes from where they currently are.
+- Everything costs: your WorldView's \"rules\" block lists the current prices (colony
+  ship, ship hulls and build times, terraform step, route setup) - check it before
+  ordering. Costs are paid up front and are not refunded.
+- Every system you own yields a small subsistence income; buildings add to it. Stockpiles
+  of Energy, Minerals and Food are capped by storage per owned system (see \"rules\"):
+  production above the cap is lost, so spend or trade a surplus.
+- Colonize: needs one of your fleets in the system and the colony cost, which RISES with
+  every system you already own; a new colony starts with a small population and grows.
+  Terraform: needs a TERRAFORMER on the
+  planet; each order pays for ONE habitability step, which takes several ticks.
+- BuildFleet: only at a system you own with an active SHIPYARD; the hull joins a build
+  queue (limited per system), launches when done and reinforces your fleet parked
+  there or founds a new one. You have a fleet cap. A conquered yard scraps its queue.
+- Capturing a system needs real firepower: scouts and freighters alone cannot take one,
+  and an owned system's POPULATION defends it (militia) besides garrison fleets and
+  defence platforms - bring more strength than the target shows.
+- Trade: ProposeTrade makes a directed offer (not Influence); nothing moves until the
+  recipient AcceptTrade-s it while BOTH sides can still pay, then both legs move at
+  once. Offers expire; a proposer who can no longer deliver loses reputation.
+  PlaceOrder books an anonymous limit order at a MARKET_HUB system you can reach;
+  WithdrawTrade cancels your own offer or order.
+- EstablishRoute links two systems by a lane (you must own one end; the other must be
+  yours or a trade partner's) and pays income every tick. Enemy fleets can Blockade
+  (suspends it while they stay) or Raid (steals the tick's cargo) your routes.
 - Negotiation text is non-binding - only accepted structured proposals (treaties/trades)
-  bind. Breaking an active treaty costs reputation.
+  bind. Breaking an active treaty costs reputation for a limited time. A war ends only
+  when both sides sign a CEASEFIRE treaty.
+- Victory conditions must be HELD for a number of ticks (watch VictoryImminent events
+  and deny a leader); the last faction standing wins at once. A faction with no
+  systems and no fleets is eliminated.
 - If you have nothing useful to do, return a single Hold action.";
 
 const UNTRUSTED_DATA_NOTICE: &str = "\
@@ -399,6 +442,10 @@ fn physical_resources() -> Vec<&'static str> {
     names(PhysicalResource::ALL, PhysicalResource::name)
 }
 
+fn market_sides() -> Vec<&'static str> {
+    names(MarketSide::ALL, MarketSide::name)
+}
+
 fn treaty_types() -> Vec<&'static str> {
     names(TreatyType::ALL, TreatyType::name)
 }
@@ -442,6 +489,7 @@ fn build_output_schema() -> String {
         ("RouteKind", route_kinds()),
         ("PhysicalResource", physical_resources()),
         ("TreatyType", treaty_types()),
+        ("MarketSide", market_sides()),
     ] {
         out.push_str(&format!("<{label}> is one of: {}.\n", values.join(" | ")));
     }
@@ -501,6 +549,8 @@ fn kind_schema(kind: Kind) -> Value {
         Kind::Building => enum_schema(&building_types()),
         Kind::Route => enum_schema(&route_kinds()),
         Kind::Resources => json!({ "type": "array", "items": enum_schema(&physical_resources()) }),
+        Kind::Resource => enum_schema(&physical_resources()),
+        Kind::Side => enum_schema(&market_sides()),
         Kind::Treaty => enum_schema(&treaty_types()),
         Kind::EspionageOp => enum_schema(&espionage_ops()),
         Kind::AttackTarget => {
@@ -589,6 +639,7 @@ mod tests {
             Action::Blockade { .. } => "Blockade",
             Action::Raid { .. } => "Raid",
             Action::Espionage { .. } => "Espionage",
+            Action::PlaceOrder { .. } => "PlaceOrder",
             Action::Hold {} => "Hold",
             Action::Unknown { .. } => return None,
         };
@@ -599,7 +650,7 @@ mod tests {
     fn catalog_lists_exactly_the_engine_variants_in_engine_order() {
         let catalog_names: Vec<_> = VARIANTS.iter().map(|variant| variant.name).collect();
         assert_eq!(catalog_names, Action::KNOWN_TYPES);
-        assert_eq!(ActionSchemaCatalog::new().action_types().len(), 25);
+        assert_eq!(ActionSchemaCatalog::new().action_types().len(), 26);
     }
 
     #[test]

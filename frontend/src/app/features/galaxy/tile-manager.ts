@@ -11,8 +11,10 @@ import {
   toRenderStar,
   type LodTransition,
   type TileAddress,
+  type TileBbox,
   type TilePayloadDto,
 } from './tile.service';
+import { shapeForRMax, type GalaxyShape } from './catalog-generator';
 import type { RenderAggregate, RenderStar } from './render-model';
 
 /**
@@ -36,17 +38,36 @@ import type { RenderAggregate, RenderStar } from './render-model';
  *      enter fades in — no popping. Outside the fade window only one level is
  *      fetched (bounded data-in-flight).
  *
+ *   4. Placeholders (map-app behaviour): `snapshot()` assembles, synchronously,
+ *      whatever is already cached for the current view — each missing tile is
+ *      stood in for by its nearest cached ancestor (clipped to the missing
+ *      tile's footprint) or by its cached children. The component draws that
+ *      immediately and swaps in the real tiles when `assemble()` resolves, so a
+ *      slow tile shows coarser data, never a hole.
+ *
+ * Galaxy shape: the LOD split (aggregate vs star list) and the tile URL depend
+ * on the galaxy's size class, derived from `rMax` (GalaxyShape). In a
+ * billion-star galaxy 14 levels are aggregates; each aggregate tile carries a
+ * bounded sample of real stars next to its density impostors, so every zoom
+ * level shows a star field and the per-frame work stays O(screen).
+ *
  * The manager owns NO drawing and NO camera logic; it produces the decoupled
  * RenderStar/RenderAggregate arrays the component folds into a RenderScene.
  */
 
 /** Render-mapped LRU capacity (tiles). Bounded → memory O(capacity). */
 export const MANAGER_CACHE_CAPACITY = 384;
+/** How many levels up `snapshot()` looks for a cached ancestor placeholder. */
+export const PLACEHOLDER_MAX_ANCESTORS = 6;
 
-/** The mapped render-input for a single tile (stars OR aggregates, never both). */
+/**
+ * The mapped render-input for a single tile. A star-list tile has stars only;
+ * an aggregate tile has its density impostors AND its representative stars.
+ */
 interface MappedTile {
   readonly stars: readonly RenderStar[];
   readonly aggregates: readonly RenderAggregate[];
+  readonly bbox: TileBbox;
 }
 
 /**
@@ -63,6 +84,16 @@ export interface LayeredScene {
   readonly failedTiles: number;
 }
 
+/** A synchronous, cache-only assembly of a view (see TileManager.snapshot). */
+export interface SceneSnapshot extends LayeredScene {
+  /** Wanted tiles that were in the cache. */
+  readonly ready: number;
+  /** Wanted tiles drawn from a coarser/finer cached stand-in. */
+  readonly placeholders: number;
+  /** Wanted tiles with nothing cached to show yet. */
+  readonly missing: number;
+}
+
 /**
  * The LOD plan actually fetched for a viewport: lodTransition() with each level
  * coarsened to fit the per-view tile budget (see effectiveTileLevel). When both
@@ -70,9 +101,11 @@ export interface LayeredScene {
  * full-weight level (no double fetch, no double draw).
  */
 export function viewTransition(bbox: WorldBbox, levelF: number, rMax: number): LodTransition {
+  const shape = shapeForRMax(rMax);
   const t = lodTransition(levelF);
-  const primary = effectiveTileLevel(bbox, t.primary, rMax);
-  const secondary = t.secondary === null ? null : effectiveTileLevel(bbox, t.secondary, rMax);
+  const primary = effectiveTileLevel(bbox, t.primary, rMax, shape);
+  const secondary =
+    t.secondary === null ? null : effectiveTileLevel(bbox, t.secondary, rMax, shape);
   if (secondary === null || secondary === primary) {
     return { primary, primaryWeight: 1, secondary: null, secondaryWeight: 0 };
   }
@@ -112,6 +145,18 @@ function withAggWeight(aggs: readonly RenderAggregate[], weight: number): Render
   return aggs.map((g) => ({ ...g, a: weight }));
 }
 
+function inside(b: TileBbox, x: number, y: number): boolean {
+  return x >= b.minX && x < b.maxX && y >= b.minY && y < b.maxY;
+}
+
+/** World footprint of a tile address (mirrors the server's tile bounds). */
+export function tileBbox(a: TileAddress, rMax: number): TileBbox {
+  const side = (2 * rMax) / 2 ** a.level;
+  const minX = -rMax + a.x * side;
+  const minY = -rMax + a.y * side;
+  return { minX, minY, maxX: minX + side, maxY: minY + side };
+}
+
 @Injectable({ providedIn: 'root' })
 export class TileManager {
   private readonly tiles = inject(TileService);
@@ -120,8 +165,28 @@ export class TileManager {
   private readonly mapped = new Map<string, MappedTile>();
   private readonly capacity = MANAGER_CACHE_CAPACITY;
 
-  private key(seed: string, level: number, x: number, y: number): string {
-    return `${seed}/${level}/${x}/${y}`;
+  /** The last view assembled (levels + primitive counts). For diagnostics. */
+  private lastView: Record<string, number | null> = {};
+
+  constructor() {
+    // Read-only diagnostics probe for the galaxy-scale perf script
+    // (frontend/e2e/galaxy-scale.perf.mjs): cache occupancy, requests on the
+    // wire, and what the last assembled view drew. Exposes no mutators.
+    (globalThis as { __stellarTiles?: () => Record<string, number | null> }).__stellarTiles = () =>
+      this.diagnostics();
+  }
+
+  /** Bounded-resource counters: every number here is capped by the screen, not the galaxy. */
+  diagnostics(): Record<string, number | null> {
+    return {
+      mappedTiles: this.mapped.size,
+      mappedCapacity: this.capacity,
+      cachedPrimitives: this.cachedPrimitives,
+      payloadTiles: this.tiles.cacheSize,
+      inFlight: this.tiles.inFlightCount,
+      requestsStarted: this.tiles.requestsStarted,
+      ...this.lastView,
+    };
   }
 
   /** Current mapped-LRU occupancy (bounded). For tests/diagnostics. */
@@ -129,9 +194,18 @@ export class TileManager {
     return this.mapped.size;
   }
 
+  /** Stars + impostors currently held by the mapped LRU. For diagnostics. */
+  get cachedPrimitives(): number {
+    let n = 0;
+    for (const m of this.mapped.values()) {
+      n += m.stars.length + m.aggregates.length;
+    }
+    return n;
+  }
+
   /** Map a payload to render input, caching the result keyed by its quadkey. */
-  private ingest(seed: string, payload: TilePayloadDto): MappedTile {
-    const k = this.key(seed, payload.level, payload.x, payload.y);
+  private ingest(seed: string, shape: GalaxyShape, payload: TilePayloadDto): MappedTile {
+    const k = tileKey(seed, payload, shape);
     const hit = this.mapped.get(k);
     if (hit) {
       // Cache HIT: refresh recency.
@@ -141,8 +215,14 @@ export class TileManager {
     }
     const m: MappedTile =
       payload.kind === 'starlist'
-        ? { stars: payload.stars.map(toRenderStar), aggregates: [] }
-        : { stars: [], aggregates: toRenderAggregates(payload) };
+        ? { stars: payload.stars.map(toRenderStar), aggregates: [], bbox: payload.bbox }
+        : {
+            // An aggregate tile: its density glow plus its representative stars
+            // (real catalog stars — the same ids the star lists below carry).
+            stars: (payload.stars ?? []).map(toRenderStar),
+            aggregates: toRenderAggregates(payload),
+            bbox: payload.bbox,
+          };
     this.mapped.set(k, m);
     while (this.mapped.size > this.capacity) {
       const oldest = this.mapped.keys().next().value;
@@ -155,8 +235,9 @@ export class TileManager {
   }
 
   /** Whether a tile's MAPPED render input is cached (re-entry → hit). For tests. */
-  hasMapped(seed: string, addr: TileAddress): boolean {
-    return this.mapped.has(this.key(seed, addr.level, addr.x, addr.y));
+  hasMapped(seed: string, addr: TileAddress, rMax?: number): boolean {
+    const shape = rMax === undefined ? undefined : shapeForRMax(rMax);
+    return this.mapped.has(tileKey(seed, addr, shape));
   }
 
   /**
@@ -170,6 +251,7 @@ export class TileManager {
     levelF: number,
     rMax: number,
   ): Promise<LayeredScene> {
+    const shape = shapeForRMax(rMax);
     const transition = viewTransition(bbox, levelF, rMax);
     const primaryAddrs = tilesForBbox(bbox, transition.primary, rMax);
     const secondaryAddrs =
@@ -178,14 +260,14 @@ export class TileManager {
     // Request cancellation: anything still loading that this view no longer
     // covers (panned/zoomed away mid-flight) is aborted before we fan out.
     const wanted = new Set<string>();
-    for (const a of primaryAddrs) wanted.add(tileKey(seed, a));
-    for (const a of secondaryAddrs) wanted.add(tileKey(seed, a));
+    for (const a of primaryAddrs) wanted.add(tileKey(seed, a, shape));
+    for (const a of secondaryAddrs) wanted.add(tileKey(seed, a, shape));
     this.tiles.cancelExcept(wanted);
 
     // Both blended levels load in parallel (they are independent).
     const [primary, secondary] = await Promise.all([
-      this.tiles.fetchAddresses(seed, primaryAddrs),
-      this.tiles.fetchAddresses(seed, secondaryAddrs),
+      this.tiles.fetchAddresses(seed, primaryAddrs, shape),
+      this.tiles.fetchAddresses(seed, secondaryAddrs, shape),
     ]);
 
     const stars: RenderStar[] = [];
@@ -194,7 +276,7 @@ export class TileManager {
     // can exceed the engine's argument limit and throw a RangeError.
     const append = (payloads: readonly TilePayloadDto[], weight: number): void => {
       for (const p of payloads) {
-        const m = this.ingest(seed, p);
+        const m = this.ingest(seed, shape, p);
         const ms = withStarWeight(m.stars, weight);
         for (const st of ms) stars.push(st);
         const ma = withAggWeight(m.aggregates, weight);
@@ -204,12 +286,100 @@ export class TileManager {
     append(primary.payloads, transition.primaryWeight);
     append(secondary.payloads, transition.secondaryWeight);
 
+    this.lastView = {
+      primaryLevel: transition.primary,
+      secondaryLevel: transition.secondary,
+      starListMinLevel: shape.starListMinLevel,
+      viewTiles: primaryAddrs.length + secondaryAddrs.length,
+      viewStars: stars.length,
+      viewAggregates: aggregates.length,
+      failedTiles: primary.failed + secondary.failed,
+    };
     return {
       stars,
       aggregates,
       transition,
       failedTiles: primary.failed + secondary.failed,
     };
+  }
+
+  /**
+   * Cache-only, synchronous assembly of the same view `assemble()` would fetch.
+   * Each wanted tile contributes, in order of preference:
+   *   1. itself, if mapped;
+   *   2. its cached children one level down (a finer stand-in while zooming out);
+   *   3. its nearest cached ancestor, clipped to the tile's footprint (a coarser
+   *      stand-in while zooming in or panning into fresh territory).
+   * Never touches the network; work is bounded by the per-view tile budget.
+   */
+  snapshot(seed: string, bbox: WorldBbox, levelF: number, rMax: number): SceneSnapshot {
+    const shape = shapeForRMax(rMax);
+    const transition = viewTransition(bbox, levelF, rMax);
+    const stars: RenderStar[] = [];
+    const aggregates: RenderAggregate[] = [];
+    let ready = 0;
+    let placeholders = 0;
+    let missing = 0;
+
+    const emit = (m: MappedTile, weight: number, clip: TileBbox | null): void => {
+      if (clip === null) {
+        for (const st of withStarWeight(m.stars, weight)) stars.push(st);
+        for (const ag of withAggWeight(m.aggregates, weight)) aggregates.push(ag);
+        return;
+      }
+      for (const st of m.stars) {
+        if (inside(clip, st.x, st.y)) stars.push(weight >= 1 ? st : { ...st, a: weight });
+      }
+      for (const ag of m.aggregates) {
+        if (inside(clip, ag.x, ag.y)) aggregates.push(weight >= 1 ? ag : { ...ag, a: weight });
+      }
+    };
+
+    const level = (lvl: number, weight: number): void => {
+      for (const a of tilesForBbox(bbox, lvl, rMax)) {
+        const own = this.mapped.get(tileKey(seed, a, shape));
+        if (own) {
+          ready++;
+          emit(own, weight, null);
+          continue;
+        }
+        // Finer stand-in: any cached children (they partition this tile).
+        let shown = false;
+        if (a.level < shape.maxLevel) {
+          for (let i = 0; i < 4; i++) {
+            const child = { level: a.level + 1, x: a.x * 2 + (i & 1), y: a.y * 2 + (i >> 1) };
+            const m = this.mapped.get(tileKey(seed, child, shape));
+            if (m) {
+              emit(m, weight, null);
+              shown = true;
+            }
+          }
+        }
+        // Coarser stand-in: nearest cached ancestor, clipped to this footprint.
+        if (!shown) {
+          const clip = tileBbox(a, rMax);
+          for (let up = 1; up <= PLACEHOLDER_MAX_ANCESTORS && up <= a.level; up++) {
+            const anc = { level: a.level - up, x: a.x >> up, y: a.y >> up };
+            const m = this.mapped.get(tileKey(seed, anc, shape));
+            if (m) {
+              emit(m, weight, clip);
+              shown = true;
+              break;
+            }
+          }
+        }
+        if (shown) {
+          placeholders++;
+        } else {
+          missing++;
+        }
+      }
+    };
+    level(transition.primary, transition.primaryWeight);
+    if (transition.secondary !== null) {
+      level(transition.secondary, transition.secondaryWeight);
+    }
+    return { stars, aggregates, transition, failedTiles: 0, ready, placeholders, missing };
   }
 
   /** Abort every tile request still in flight (the view is going away). */

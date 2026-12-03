@@ -99,13 +99,33 @@ pub fn begin(
     );
 }
 
+/// Fleets `owner` fields.
+#[must_use]
+pub fn fleets_of(state: &GameState, owner: &FactionId) -> usize {
+    state.fleets.values().filter(|f| f.owner == *owner).count()
+}
+
+/// True iff `owner` has a fleet parked (not under way) at `system`.
+#[must_use]
+pub fn has_parked_fleet(state: &GameState, owner: &FactionId, system: &SystemId) -> bool {
+    state
+        .fleets
+        .values()
+        .any(|f| f.owner == *owner && !f.en_route() && f.location.as_ref() == Some(system))
+}
+
 /// Advances every hull under construction by one tick, in build-id order.
 ///
 /// * A hull whose system is no longer its owner's (captured, or the owner is
 ///   gone) is scrapped without refund.
 /// * A hull whose shipyard is not active (sabotaged) waits.
-/// * A hull whose last tick this is launches (see [`launch`](self)).
-pub fn advance(state: &mut GameState) {
+/// * A hull whose last tick this is launches: it joins the owner's lowest-id
+///   fleet parked at the system, or founds a new fleet there. A finished hull
+///   that would found a fleet beyond `shipyard.maxFleetsPerFaction` waits in
+///   dock (keeping its berth) until a fleet parks at the yard or the owner
+///   fields fewer fleets.
+pub fn advance(state: &mut GameState, profile: &BalanceProfile) {
+    let max_fleets = usize::try_from(profile.shipyard.max_fleets_per_faction).unwrap_or(0);
     let ids: Vec<ShipBuildId> = state.ship_builds.keys().cloned().collect();
     for id in ids {
         let Some(build) = state.ship_builds.get(&id).cloned() else {
@@ -121,8 +141,11 @@ pub fn advance(state: &mut GameState) {
         if !host.is_some_and(has_active_shipyard) {
             continue;
         }
-        let remaining = build.remaining_ticks.saturating_sub(1);
-        if remaining > 0 {
+        let remaining = build.remaining_ticks.saturating_sub(1).max(0);
+        let docked = remaining == 0
+            && !has_parked_fleet(state, &build.owner, &build.system)
+            && fleets_of(state, &build.owner) >= max_fleets;
+        if remaining > 0 || docked {
             if let Some(b) = state.ship_builds.get_mut(&id) {
                 b.remaining_ticks = remaining;
             }

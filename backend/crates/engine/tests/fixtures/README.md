@@ -36,7 +36,7 @@ into a sidecar:
 
 | Sidecar | Overrides | Contents |
 |---|---|---|
-| `validator_reference.rust_golden.tsv` | individual verdicts of `validator_reference.tsv` | only the cases whose verdict changed: 595 of 18,095. The other 17,500 are still checked against the JVM, byte for byte |
+| `validator_reference.rust_golden.tsv` | individual verdicts of `validator_reference.tsv` | only the cases whose verdict changed: 790 of 18,095. The other 17,305 are still checked against the JVM, byte for byte |
 | `resolver_replay_reference.rust_golden.txt` | `resolver_replay_reference.txt` | per-tick hashes and events of the golden replay scenario (seed and flipped-seed runs) |
 | `resolver_differential_<name>.rust_golden.jsonl` | the outputs of `resolver_differential_<name>.jsonl` | per-tick state hash, events and per-step digests from the first diverging tick on. The recorded batches are still the input |
 
@@ -46,24 +46,37 @@ JVM recording otherwise, and a sidecar entry that merely repeats the JVM value f
 ### What is still JVM-exact
 
 - Everything in `java_reference.txt`: RNG, salts, canonical serialisation, hashing, parsing, Kardashev
-  maths, the fixture states. The one exception is the **balance-profile hashes** — the `gas` →
-  `gasGiant` key rename changes the canonical form of both shipped profiles, so
-  `tests/balance_profile.rs` pins the new hashes. The differential fixtures embed the *old* profile
-  text; the tests migrate that one key when loading it (the files themselves are untouched).
-- 17,500 of 18,095 validator verdicts.
-- The resolver: tick 0 of the golden replay; tick 0 of `small`. Every later tick differs: once a fix
-  has changed the state, the hash of every following tick differs too, whatever that tick does.
+  maths, the fixture *states*. The exception is every **balance-profile hash** (the shipped profiles
+  in `tests/balance_profile.rs`, the testkit profiles in `tests/testkit_parity.rs`): a profile's
+  canonical record now carries the groups and knobs of the mechanics completed in Rust (`shipyard`,
+  `trade`, `routes`, `colonisation`, capture strength, militia, hold timers, ...) and the shipped
+  numbers went through a balance pass, so those pins are Rust-golden. The differential fixtures embed
+  the *old* profile text; the tests migrate the `gas` → `gasGiant` key when loading it and every
+  group the text lacks takes its documented default (the files themselves are untouched).
+- 17,305 of 18,095 validator verdicts.
+- The resolver: nothing after the initial state. With the mechanics of
+  `docs/game-design/11-rust-port-rule-fixes.md` §6 the very first tick differs (population growth has
+  a floor, ships are built in the yard instead of appearing, routes pay, holds are timed), and once
+  a state differs the hash of every following tick differs too, whatever that tick does.
 
 ### Why each sidecar differs (first divergence)
 
-| Fixture | JVM-exact ticks | First divergence | Fix that explains it |
+| Fixture | JVM-exact ticks | First divergence | What explains it |
 |---|---|---|---|
-| golden replay (both seeds) | 1 of 14 | tick 1, state hash | closed market orders are pruned; later: `FactionEliminated` once instead of every tick; the capital assault needs the fleet in range (the scenario script moves it up first) |
-| `small` | 1 of 200 | tick 1, state hash only (no event or per-step digest differs) | the state-bounding sweeps of the tick wrapper: closed orders, ended treaties, empty fleets |
-| `large` | 0 of 200 | tick 0, espionage step + events + hash | espionage cost must be affordable; loot is a capped transfer; out-of-range strikes are dropped |
-| `skirmish` | 0 of 200 | tick 0, events | `Colonize` by a fleet that is not there no longer announces a colony |
-| `famine` | 0 of 200 | tick 0, state hash only | the same sweeps (attrition empties fleets from the first tick) |
-| validator | 17,500 of 18,095 | — | by action: `Research` 81, `ProposeTrade` 72, `BuildFleet` 193, `Colonize` 133, `DemandTribute` 36, `Tribute` 36, `MoveFleet` 12, `DeclareWar` 9, `WithdrawTrade` 6, `AcceptTreaty` 4, `Explore` 3, `ProposeTreaty` 3, `AcceptTrade` 2, `DeclineTrade` 2, kinetic range 3 |
+| golden replay (both seeds) | 0 of 14 | tick 0, state hash | the scenario script itself was adapted (the route is founded between owned, lane-joined systems; raid and blockade follow it); then: closed orders pruned, `FactionEliminated` once, strikes need range, routes pay |
+| `small` | 0 of 200 | tick 0: development, economy, WONDER sub-step, state hash | `BuildFleet` queues a hull instead of doing nothing; the population growth floor; the wonder hold timer |
+| `large` | 0 of 200 | tick 0: espionage, interdiction, development, economy, events, hash | espionage must be affordable and loot is a capped transfer; a blockade needs a route in range and announces itself; hulls are built; growth floor |
+| `skirmish` | 0 of 200 | tick 0: development, economy, events, hash | `Colonize` needs the fleet there and the colony cost; hulls are built; growth floor |
+| `famine` | 0 of 200 | tick 0: development, economy, WONDER/ASCENSION sub-steps, hash | seeded attrition rounding; the hold timers; the state-bounding sweeps |
+| validator | 17,305 of 18,095 | — | by action: `ProposeTrade` 218, `BuildFleet` 193, `Colonize` 133, `Research` 81, `DemandTribute` 36, `Tribute` 36, `EstablishRoute` 36, `MoveFleet` 12, `DeclareWar` 9, `Build` 7, `Terraform` 6, `WithdrawTrade` 6, `AcceptTreaty` 4, `Explore` 3, `ProposeTreaty` 3, `AcceptTrade` 2, `DeclineTrade` 2, kinetic range 3 |
+
+The verdicts that moved with the completed mechanics: `ProposeTrade` (an offer may not carry
+Influence, must be a real exchange and must not duplicate an open one), `EstablishRoute` (a lane, an
+owned end, a free slot, a sane volume and the setup cost — no recorded case meets them all, see the
+note in `tests/validation_reference.rs`), `Build` (the Terraformer is gated by `terraformingI`),
+`Terraform` (needs a finished, idle Terraformer and a rung left on the ladder) and `BuildFleet`
+(queue room, the fleet cap and the hull's cost). `PlaceOrder` did not exist in the JVM engine and is
+not in the matrix at all.
 
 Event totals over the 200-tick matches fell from 1,238–2,119 (JVM) to 132–292: most JVM events were
 interception battles re-fought against fleets with no ships, `FactionEliminated` repeated every tick,

@@ -10,6 +10,7 @@
 //! in a streaming, allocation-free form ([`cell_stars`], [`for_each_in_bounds`])
 //! next to the `Vec` conveniences.
 
+use crate::shape::GalaxyShape;
 use crate::star::{CatalogStar, Cell, GameSeed, Star, cell_index};
 use crate::starfield;
 use crate::system::star_attributes;
@@ -24,6 +25,15 @@ pub fn generate_cell(seed: GameSeed, cell: Cell) -> Vec<CatalogStar> {
 /// Allocation-free iterator over the catalog stars of one cell.
 pub fn cell_stars(seed: GameSeed, cell: Cell) -> impl Iterator<Item = CatalogStar> {
     starfield::cell_stars(seed, cell).map(move |star| derive_star(seed, star))
+}
+
+/// The catalog stars of one cell of a galaxy of the given shape.
+pub fn cell_stars_in(
+    seed: GameSeed,
+    shape: GalaxyShape,
+    cell: Cell,
+) -> impl Iterator<Item = CatalogStar> {
+    starfield::cell_stars_in(seed, shape, cell).map(move |star| derive_star(seed, star))
 }
 
 /// Joins a placed star with its derived spectral class, brightness and size.
@@ -91,9 +101,19 @@ impl CellRange {
 /// cell. Work is proportional to the cells the box overlaps — callers decide
 /// which boxes are small enough to enumerate (the tile scheme only lists stars
 /// from [`STAR_LIST_MIN_LEVEL`](crate::tile::STAR_LIST_MIN_LEVEL) down).
-pub fn for_each_in_bounds(seed: GameSeed, bounds: &TileBounds, mut visit: impl FnMut(CatalogStar)) {
+pub fn for_each_in_bounds(seed: GameSeed, bounds: &TileBounds, visit: impl FnMut(CatalogStar)) {
+    for_each_in_bounds_in(seed, GalaxyShape::SMALL, bounds, visit);
+}
+
+/// [`for_each_in_bounds`] for a galaxy of the given shape.
+pub fn for_each_in_bounds_in(
+    seed: GameSeed,
+    shape: GalaxyShape,
+    bounds: &TileBounds,
+    mut visit: impl FnMut(CatalogStar),
+) {
     for cell in CellRange::covering(bounds).cells() {
-        for star in starfield::cell_stars(seed, cell).clipped_to(*bounds) {
+        for star in starfield::cell_stars_in(seed, shape, cell).clipped_to(*bounds) {
             visit(derive_star(seed, star));
         }
     }
@@ -112,7 +132,14 @@ pub fn stars_in_bounds(seed: GameSeed, bounds: &TileBounds) -> Vec<CatalogStar> 
 /// of cell iteration.
 #[must_use]
 pub fn tile_stars(seed: GameSeed, bounds: &TileBounds) -> Vec<CatalogStar> {
-    let mut out = stars_in_bounds(seed, bounds);
+    tile_stars_in(seed, GalaxyShape::SMALL, bounds)
+}
+
+/// [`tile_stars`] for a galaxy of the given shape.
+#[must_use]
+pub fn tile_stars_in(seed: GameSeed, shape: GalaxyShape, bounds: &TileBounds) -> Vec<CatalogStar> {
+    let mut out = Vec::new();
+    for_each_in_bounds_in(seed, shape, bounds, |star| out.push(star));
     out.sort_unstable_by(|a, b| a.id.cmp_unsigned(&b.id));
     out
 }

@@ -70,7 +70,7 @@ fn resolve(before: GameState) -> GameState {
     Resolver::resolve(
         before,
         &[],
-        &BalanceProfile::small_default(),
+        &stellar_engine::testkit::without_subsistence(BalanceProfile::small_default()),
         seed,
         &LaneNetwork::empty(),
     )

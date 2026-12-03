@@ -3,14 +3,21 @@
 use serde::{Deserialize, Serialize};
 
 use std::collections::BTreeSet;
-use stellar_engine::action::{Action, AgentResponse, AttackTarget};
+use stellar_engine::action::{
+    Action, AgentResponse, AttackTarget, BlockadeTarget, EspionageOperation,
+};
 
-use stellar_engine::state::{BuildingType, FactionId, SystemId, TechId, TreatyStatus, TreatyType};
+use stellar_engine::state::{
+    BuildingType, FactionId, ResourceBundle, RouteStatus, SystemId, TechId, TreatyStatus,
+    TreatyType,
+};
 
 use crate::view::{FleetView, WorldView};
 
 use super::retry::RetryBook;
-use super::scripted::{choose_colonise, route};
+use super::scripted::{
+    Budget, balanced_build, choose_colonise, order_hull, route, set_out, slot_for,
+};
 use super::{RestoreError, Sovereign, SovereignConfigError};
 
 /// A deterministic, model-free Sovereign that escalates to war, so combat,
@@ -44,6 +51,32 @@ use super::{RestoreError, Sovereign, SovereignConfigError};
 /// validator checks against the pre-tick state, so an attack submitted alongside
 /// the declaration could only be rejected.
 ///
+/// With a price list in the view (`rules`) it plays the full game instead of
+/// the legacy script above:
+///
+/// * it pays for what it orders (colony, building, hull) out of one budget,
+///   and adds a Solar Array or Farm when Energy or Food run low, so its fleets
+///   do not starve;
+/// * it keeps building warships — up to
+///   [`WARSHIPS_PER_SYSTEM`](Self::WARSHIPS_PER_SYSTEM) per owned system plus
+///   [`WARSHIP_BASE`](Self::WARSHIP_BASE), and up to
+///   [`WARSHIP_CAP`](Self::WARSHIP_CAP) while every system of its rival
+///   outguns it — not just one;
+/// * it only declares war once a fleet of its own can capture a system, and
+///   sabre-rattles until then (a `DemandTribute` every
+///   [`DEMAND_CADENCE`](Self::DEMAND_CADENCE) ticks);
+/// * it assaults only with a fleet that can capture and outguns the target's
+///   estimated defence, advances when it is strong enough for a target out of
+///   range, and otherwise musters at its Shipyard, where new hulls join it;
+///   enemy routes its fleets sight are blockaded, then raided;
+/// * at peace it sends a fleet that cannot capture to settle neutral systems;
+/// * every [`SABOTAGE_CADENCE`](Self::SABOTAGE_CADENCE) ticks at war it runs a
+///   sabotage operation it can pay for;
+/// * it turns down its rival's treaty proposals, signs Non-Aggression with
+///   everyone else (one war at a time), accepts a Ceasefire when it has no
+///   fleet left that can capture, and — strong and without a rival — breaks
+///   its oldest Non-Aggression pact to find one.
+///
 /// Rungs 1–5 and 7 are one-shot actions and go through a [`RetryBook`], the bot's only
 /// memory: one that comes back unchanged (unaffordable, or a doctrine this
 /// profile does not have) is retried with a backoff, not every tick. The attack
@@ -68,6 +101,28 @@ impl AggressiveScriptedSovereign {
     pub const DEFAULT_MIN_MINERALS_FOR_SHIPYARD: f64 = 70.0;
     /// The line warship archetype this bot builds.
     pub const WARSHIP_SPEC: &'static str = "corvette";
+
+    /// Warships kept regardless of size.
+    pub const WARSHIP_BASE: i32 = 4;
+    /// Further warships kept per owned system.
+    pub const WARSHIPS_PER_SYSTEM: i32 = 2;
+    /// The most ships the bot keeps under arms.
+    pub const WARSHIP_CAP: i32 = 24;
+    /// How far a fleet's strength must exceed a target's estimated defence
+    /// before the bot assaults it.
+    pub const ASSAULT_MARGIN: f64 = 1.2;
+    /// Stockpile of Energy / Food under which the bot builds a producer first.
+    pub const SUPPLY_FLOOR: f64 = 40.0;
+    /// Minerals and Energy the bot keeps back when ordering warships.
+    pub const WAR_CHEST_RESERVE: f64 = 30.0;
+    /// Ticks between tribute demands on a rival it cannot attack yet.
+    pub const DEMAND_CADENCE: i64 = 12;
+    /// Ticks between sabotage operations while at war.
+    pub const SABOTAGE_CADENCE: i64 = 20;
+    /// Ticks between raids on a blockaded route.
+    pub const RAID_CADENCE: i64 = 6;
+    /// Ships a fleet needs before the bot breaks a pact to start a new war.
+    pub const BREAKOUT_SHIPS: i32 = 4;
 
     /// A bot for `faction_id` with the default thresholds.
     #[must_use]
@@ -113,11 +168,29 @@ impl AggressiveScriptedSovereign {
         if minerals < self.min_minerals_to_build {
             return None;
         }
-        let preferred = if minerals >= self.min_minerals_for_shipyard {
+        let stock = &view.self_view.stockpiles;
+        let preferred = if view.rules.is_some() && stock.energy <= Self::SUPPLY_FLOOR {
+            BuildingType::SolarArray
+        } else if view.rules.is_some() && stock.food <= Self::SUPPLY_FLOOR {
+            BuildingType::Farm
+        } else if minerals >= self.min_minerals_for_shipyard {
             BuildingType::Shipyard
         } else {
             BuildingType::Mine
         };
+        if view.rules.is_some() {
+            // Full rules: put producers where the biome yields something, and
+            // one Shipyard in all is enough.
+            let has_yard = view.own_systems.iter().any(|s| s.has_shipyard);
+            if preferred == BuildingType::Shipyard && !has_yard {
+                return slot_for(view, preferred).map(|(planet, slot)| Action::Build {
+                    planet,
+                    slot,
+                    building_type: preferred,
+                });
+            }
+            return balanced_build(view, Self::SUPPLY_FLOOR, Self::SUPPLY_FLOOR);
+        }
         let mut systems: Vec<_> = view.own_systems.iter().collect();
         systems.sort_by(|a, b| a.id.cmp(&b.id));
         for system in systems {
@@ -176,12 +249,228 @@ impl AggressiveScriptedSovereign {
     }
 }
 
+impl AggressiveScriptedSovereign {
+    /// The full game, played against the view's price list.
+    fn decide_priced(&mut self, view: &WorldView) -> AgentResponse {
+        let Some(rules) = view.rules.as_ref() else {
+            return AgentResponse::now(Vec::new(), vec![Action::hold()]);
+        };
+        let tick = view.tick;
+        let rival = self.choose_rival(view);
+        let at_war = rival.is_some_and(|rival| view.at_war_with.contains(rival));
+        let armed = view.own_fleets.iter().any(|f| f.can_capture);
+        let mut budget = Budget::of(view);
+
+        // One-shot orders, conditioned on the view and paid for: no backoff.
+        let mut actions = Vec::new();
+        // Warships first: the war chest is what this bot is for.
+        let doctrine = TechId::new(Self::WARSHIP_TECH);
+        let ships: i32 = view.own_fleets.iter().map(|f| f.total_ships).sum();
+        let queued = i32::try_from(view.ship_builds.len()).unwrap_or(i32::MAX);
+        let systems = i32::try_from(view.own_systems.len()).unwrap_or(i32::MAX);
+        // Outgunned by every system of the rival it can see: arm to the cap.
+        let outgunned = rival.is_some_and(|rival| {
+            let best = view
+                .own_fleets
+                .iter()
+                .map(|f| f.strength)
+                .max()
+                .unwrap_or(0);
+            !view
+                .neighbours
+                .iter()
+                .filter(|n| n.owner.as_ref() == Some(rival))
+                .any(|n| {
+                    f64::from(best)
+                        >= Self::ASSAULT_MARGIN
+                            * f64::from(n.rough_strength)
+                            * rules.system_defense_per_pop
+                })
+        });
+        let wanted_ships = if outgunned {
+            Self::WARSHIP_CAP
+        } else {
+            Self::WARSHIP_BASE
+                .saturating_add(Self::WARSHIPS_PER_SYSTEM.saturating_mul(systems))
+                .min(Self::WARSHIP_CAP)
+        };
+        if view.self_view.tech_known.contains(&doctrine)
+            && ships.saturating_add(queued) < wanted_ships
+        {
+            let reserve = ResourceBundle::new(
+                Self::WAR_CHEST_RESERVE,
+                Self::WAR_CHEST_RESERVE,
+                0.0,
+                0.0,
+                0.0,
+            );
+            let mut chest = Budget {
+                left: budget.left.minus(reserve),
+            };
+            if let Some(order) = order_hull(view, Self::WARSHIP_SPEC, &mut chest) {
+                budget.left = chest.left.plus(reserve);
+                actions.push(order);
+            }
+        }
+        if let Some((colonise, _)) = choose_colonise(view, None) {
+            if budget.spend(rules.colony_cost) {
+                actions.push(colonise);
+            }
+        } else if !at_war && let Some((expedition, _)) = set_out(view, None, Self::SUPPLY_FLOOR) {
+            // At peace it grows; at war its fleets have other orders.
+            actions.push(expedition);
+        }
+        // One lab so the doctrine can be researched at all.
+        let labs: i32 = view
+            .own_systems
+            .iter()
+            .map(|s| s.count_of(BuildingType::ResearchLab))
+            .sum();
+        let lab = (labs == 0).then(|| {
+            slot_for(view, BuildingType::ResearchLab).map(|(planet, slot)| Action::Build {
+                planet,
+                slot,
+                building_type: BuildingType::ResearchLab,
+            })
+        });
+        if let Some(build) = lab.flatten().or_else(|| self.choose_build(view))
+            && let Action::Build { building_type, .. } = &build
+            && rules
+                .buildings
+                .get(building_type.name())
+                .is_some_and(|cost| budget.spend(*cost))
+        {
+            actions.push(build);
+        }
+        if view.self_view.tech_researching.is_empty()
+            && let Some(cost) = rules.research.get(&doctrine)
+            && budget.spend(ResourceBundle::new(0.0, 0.0, 0.0, *cost, 0.0))
+        {
+            actions.push(Action::Research { tech_id: doctrine });
+        }
+
+        // Diplomacy: refuse the rival, sign with the rest, yield when disarmed.
+        for treaty in view.treaties.iter().filter(|t| {
+            t.status == TreatyStatus::Proposed && t.parties.first() != Some(&self.faction_id)
+        }) {
+            let from_rival = rival.is_some_and(|rival| treaty.parties.contains(rival));
+            let accept = match treaty.treaty_type {
+                TreatyType::Ceasefire => !armed,
+                TreatyType::NonAggression => !from_rival,
+                _ => false,
+            };
+            actions.push(if accept {
+                Action::AcceptTreaty {
+                    treaty_id: treaty.id.clone(),
+                }
+            } else {
+                Action::DeclineTreaty {
+                    treaty_id: treaty.id.clone(),
+                }
+            });
+        }
+        // Offers are not this bot's business: it turns them down.
+        for offer in view.trade_offers.iter().filter(|o| o.to == self.faction_id) {
+            actions.push(Action::DeclineTrade {
+                offer_id: offer.id.clone(),
+            });
+        }
+
+        match rival {
+            Some(rival) if at_war => {
+                actions.extend(choose_campaign(view, rival, rules.system_defense_per_pop));
+                if tick % Self::SABOTAGE_CADENCE == 0
+                    && let Some(cost) = rules.espionage.get(EspionageOperation::Sabotage.name())
+                    && budget.spend(*cost)
+                {
+                    actions.push(Action::Espionage {
+                        target: rival.clone(),
+                        operation_type: EspionageOperation::Sabotage,
+                    });
+                }
+            }
+            Some(rival) if armed => actions.push(Action::DeclareWar {
+                target: rival.clone(),
+            }),
+            Some(rival) => {
+                if tick % Self::DEMAND_CADENCE == 0 {
+                    actions.push(Action::DemandTribute {
+                        from: rival.clone(),
+                        resources: ResourceBundle::new(0.0, 50.0, 0.0, 0.0, 0.0),
+                        or_else: Some("war".to_owned()),
+                    });
+                }
+            }
+            None => {
+                // Everyone in reach is behind a pact: strong enough, it breaks
+                // the lowest-id one.
+                let strong = view
+                    .own_fleets
+                    .iter()
+                    .any(|f| f.can_capture && f.total_ships >= Self::BREAKOUT_SHIPS);
+                let neighbours: BTreeSet<&FactionId> = view
+                    .neighbours
+                    .iter()
+                    .filter_map(|n| n.owner.as_ref())
+                    .collect();
+                let pact = view
+                    .treaties
+                    .iter()
+                    .filter(|t| {
+                        t.status == TreatyStatus::Active
+                            && matches!(
+                                t.treaty_type,
+                                TreatyType::NonAggression | TreatyType::Ceasefire
+                            )
+                            && t.parties
+                                .iter()
+                                .any(|p| *p != self.faction_id && neighbours.contains(p))
+                    })
+                    .map(|t| &t.id)
+                    .min();
+                if let Some(pact) = pact
+                    && strong
+                {
+                    actions.push(Action::BreakTreaty {
+                        treaty_id: pact.clone(),
+                    });
+                }
+            }
+        }
+        // Commerce raiding: blockade a working route, raid a blockaded one.
+        for sighted in &view.sighted_routes {
+            match sighted.status {
+                RouteStatus::Active => actions.push(Action::Blockade {
+                    fleet: sighted.via_fleet.clone(),
+                    target: BlockadeTarget::Route {
+                        route: sighted.id.clone(),
+                    },
+                }),
+                RouteStatus::Blockaded if tick % Self::RAID_CADENCE == 0 => {
+                    actions.push(Action::Raid {
+                        fleet: sighted.via_fleet.clone(),
+                        route_id: sighted.id.clone(),
+                    });
+                }
+                RouteStatus::Blockaded | RouteStatus::Suspended => {}
+            }
+        }
+        if actions.is_empty() {
+            actions.push(Action::hold());
+        }
+        AgentResponse::now(Vec::new(), actions)
+    }
+}
+
 impl Sovereign for AggressiveScriptedSovereign {
     fn faction_id(&self) -> &FactionId {
         &self.faction_id
     }
 
     fn decide(&mut self, view: &WorldView) -> AgentResponse {
+        if view.rules.is_some() {
+            return self.decide_priced(view);
+        }
         let rival = self.choose_rival(view);
         let at_war = rival.is_some_and(|rival| view.at_war_with.contains(rival));
 
@@ -200,12 +489,12 @@ impl Sovereign for AggressiveScriptedSovereign {
         // At war: strike if a fleet is in range, else move one into range.
         let attack = rival
             .filter(|_| at_war)
-            .and_then(|rival| choose_attack(view, rival));
+            .and_then(|rival| choose_attack(view, rival, false));
         if let Some(rival) = rival
             && at_war
             && attack.is_none()
         {
-            wanted.extend(choose_advance(view, rival));
+            wanted.extend(choose_advance(view, rival, false));
         }
         let mut actions = self.retries.admit(view.tick, wanted);
         actions.extend(attack);
@@ -300,9 +589,13 @@ fn target_in_range<'a>(
 
 /// Assaults `rival`'s lowest-id revealed system in range with the lowest-id
 /// idle fleet that has one in range.
-fn choose_attack(view: &WorldView, rival: &FactionId) -> Option<Action> {
+fn choose_attack(view: &WorldView, rival: &FactionId, capturing_only: bool) -> Option<Action> {
     let targets = targets(view, rival);
-    let mut fleets: Vec<&FleetView> = view.own_fleets.iter().filter(|f| f.is_idle()).collect();
+    let mut fleets: Vec<&FleetView> = view
+        .own_fleets
+        .iter()
+        .filter(|f| f.is_idle() && (f.can_capture || !capturing_only))
+        .collect();
     fleets.sort_by(|a, b| a.id.cmp(&b.id));
     fleets.into_iter().find_map(|fleet| {
         let target = target_in_range(view, fleet, &targets)?;
@@ -315,10 +608,98 @@ fn choose_attack(view: &WorldView, rival: &FactionId) -> Option<Action> {
     })
 }
 
+/// The war desk under the full rules, for the lowest-id idle fleet that can
+/// capture and has something to do:
+///
+/// 1. **Assault** the weakest of `rival`'s revealed systems in its range whose
+///    estimated defence (`roughStrength x defence_per_pop`) it outguns by
+///    [`ASSAULT_MARGIN`](AggressiveScriptedSovereign::ASSAULT_MARGIN).
+/// 2. Strong enough for one of the rival's systems but not in range of it:
+///    **advance** to an own system one lane hop from such a system.
+/// 3. Too weak for any of them: **fall back** to the nearest own finished
+///    Shipyard, where new hulls join it, and wait there.
+///
+/// Moves need Energy above the supply floor.
+fn choose_campaign(view: &WorldView, rival: &FactionId, defence_per_pop: f64) -> Option<Action> {
+    let needed = |rough: i32| {
+        AggressiveScriptedSovereign::ASSAULT_MARGIN * f64::from(rough) * defence_per_pop
+    };
+    let mut targets: Vec<_> = view
+        .neighbours
+        .iter()
+        .filter(|n| n.owner.as_ref() == Some(rival))
+        .collect();
+    targets.sort_by(|a, b| {
+        a.rough_strength
+            .cmp(&b.rough_strength)
+            .then_with(|| a.system_id.cmp(&b.system_id))
+    });
+    let no_range = range_is_not_modelled(view);
+    let can_move = view.self_view.stockpiles.energy > AggressiveScriptedSovereign::SUPPLY_FLOOR
+        && !view.own_fleets.iter().any(|f| f.en_route && f.can_capture);
+    let yards: BTreeSet<&SystemId> = view
+        .own_systems
+        .iter()
+        .filter(|s| s.has_active_shipyard)
+        .map(|s| &s.id)
+        .collect();
+    let mut fleets: Vec<&FleetView> = view
+        .own_fleets
+        .iter()
+        .filter(|f| f.is_idle() && f.can_capture)
+        .collect();
+    fleets.sort_by(|a, b| a.id.cmp(&b.id));
+    fleets.into_iter().find_map(|fleet| {
+        let strength = f64::from(fleet.strength);
+        let beatable: Vec<&SystemId> = targets
+            .iter()
+            .filter(|n| strength >= needed(n.rough_strength))
+            .map(|n| &n.system_id)
+            .collect();
+        let in_range = |system: &SystemId| {
+            no_range
+                || fleet.location.as_ref() == Some(system)
+                || fleet.lane_neighbours.contains(system)
+        };
+        if let Some(target) = beatable.iter().find(|system| in_range(system)) {
+            return Some(Action::Attack {
+                fleet: fleet.id.clone(),
+                target: AttackTarget::System {
+                    system: (*target).clone(),
+                },
+            });
+        }
+        if !can_move {
+            return None;
+        }
+        let path = if beatable.is_empty() {
+            // Outgunned everywhere: muster at a yard (stay if already there).
+            if fleet.location.as_ref().is_some_and(|at| yards.contains(at)) {
+                return None;
+            }
+            route(view, fleet, |system| yards.contains(system), None)?
+        } else {
+            let staging: BTreeSet<&SystemId> = view
+                .own_systems
+                .iter()
+                .filter(|s| beatable.iter().any(|t| s.lane_neighbours.contains(*t)))
+                .map(|s| &s.id)
+                .collect();
+            route(view, fleet, |system| staging.contains(system), None)?
+        };
+        let destination = path.last()?.clone();
+        Some(Action::MoveFleet {
+            fleet: fleet.id.clone(),
+            path,
+            destination,
+        })
+    })
+}
+
 /// No fleet is in range of `rival` and none is under way: sends the lowest-id
 /// idle fleet that can get there to the nearest own system one lane hop from
 /// one of the rival's revealed systems.
-fn choose_advance(view: &WorldView, rival: &FactionId) -> Option<Action> {
+fn choose_advance(view: &WorldView, rival: &FactionId, capturing_only: bool) -> Option<Action> {
     if view.own_fleets.iter().any(|f| f.en_route) {
         return None;
     }
@@ -329,7 +710,11 @@ fn choose_advance(view: &WorldView, rival: &FactionId) -> Option<Action> {
         .filter(|s| targets.iter().any(|t| s.lane_neighbours.contains(*t)))
         .map(|s| &s.id)
         .collect();
-    let mut fleets: Vec<&FleetView> = view.own_fleets.iter().filter(|f| f.is_idle()).collect();
+    let mut fleets: Vec<&FleetView> = view
+        .own_fleets
+        .iter()
+        .filter(|f| f.is_idle() && (f.can_capture || !capturing_only))
+        .collect();
     fleets.sort_by(|a, b| a.id.cmp(&b.id));
     fleets.into_iter().find_map(|fleet| {
         let path = route(view, fleet, |system| staging.contains(system), None)?;

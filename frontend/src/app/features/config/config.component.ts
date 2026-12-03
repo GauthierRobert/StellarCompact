@@ -1,711 +1,727 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  OnDestroy,
   computed,
+  effect,
   inject,
   signal,
+  untracked,
 } from '@angular/core';
-import { CommonModule } from '@angular/common';
-import { FormsModule } from '@angular/forms';
+import { toSignal } from '@angular/core/rxjs-interop';
+import { ActivatedRoute, RouterLink } from '@angular/router';
+import { map } from 'rxjs';
 import {
   FactionConfigService,
-  AttachFactionResponse,
-  FactionConfigView,
-  ModelTier,
-  DirectivesLockedException,
+  type CreateFactionRequest,
+  type ModelTier,
 } from '../../services/faction-config.service';
+import {
+  MatchRestClientService,
+  problemMessage,
+  type FactionRow,
+  type GameSummary,
+  type LlmStatus,
+} from '../../services/match-rest-client.service';
+import { MeRestClientService } from '../../services/me-rest-client.service';
+import { shortId } from '../../util/format';
+import { seatTypeLabel, statusChip } from '../../util/status';
 
-// ---------------------------------------------------------------------------
-// Persona preset catalogue — non-exhaustive; user may choose "custom" instead.
-// Names & descriptions are display-only; actual prompt text is assembled server-
-// side from the SovereignConfig (principle 2 — frontend is untrusted).
-// ---------------------------------------------------------------------------
+/** Server caps (`stellar-agent` SovereignConfig) — keep in sync with rest-api.md. */
+export const MAX_PERSONA_CHARS = 2000;
+export const MAX_LIST_ENTRIES = 12;
+export const MAX_ENTRY_CHARS = 280;
 
 export interface PersonaPreset {
   readonly id: string;
   readonly label: string;
   readonly description: string;
 }
-
+/** The server's closed preset list; `id` is what `personaPreset` carries. */
 export const PERSONA_PRESETS: readonly PersonaPreset[] = [
-  {
-    id: 'expansionist',
-    label: 'Expansionist',
-    description:
-      'Prioritises rapid territorial growth; colonises aggressively and contests frontier systems.',
-  },
-  {
-    id: 'merchant',
-    label: 'Merchant',
-    description:
-      'Builds wealth through trade pacts and commercial routes; avoids open conflict.',
-  },
-  {
-    id: 'diplomat',
-    label: 'Diplomat',
-    description:
-      'Pursues alliances and reputation; negotiates from a position of goodwill.',
-  },
-  {
-    id: 'warlord',
-    label: 'Warlord',
-    description:
-      'Projects military force; takes what it needs and breaks treaties when convenient.',
-  },
-  {
-    id: 'isolationist',
-    label: 'Isolationist',
-    description:
-      'Fortifies its own systems; engages diplomatically only when threatened.',
-  },
-  {
-    id: 'custom',
-    label: 'Custom',
-    description: 'Write your own persona instructions.',
-  },
-] as const;
+  { id: 'expansionist', label: 'Expansionist', description: 'Prioritises rapid territorial growth, colonises aggressively and contests frontier systems.' },
+  { id: 'merchant', label: 'Merchant', description: 'Builds wealth through trade pacts and commercial routes, and avoids open conflict.' },
+  { id: 'diplomat', label: 'Diplomat', description: 'Pursues alliances and reputation, and negotiates from a position of goodwill.' },
+  { id: 'warlord', label: 'Warlord', description: 'Projects military force, takes what it needs and breaks treaties when convenient.' },
+  { id: 'isolationist', label: 'Isolationist', description: 'Fortifies its own systems and engages diplomatically only when threatened.' },
+];
+const TIERS: readonly { value: ModelTier; label: string; desc: string }[] = [
+  { value: 'SMALL', label: 'Small', desc: 'Fastest — answers well inside the tick deadline' },
+  { value: 'MEDIUM', label: 'Medium', desc: 'Balanced reasoning and speed' },
+  { value: 'LARGE', label: 'Large', desc: 'Deepest reasoning; may miss short tick deadlines' },
+];
 
-// ---------------------------------------------------------------------------
-// Form state — plain signal-based model (no reactive forms dependency)
-// ---------------------------------------------------------------------------
-
-export interface ConfigFormState {
-  gameId: string;
-  personaPresetId: string;
-  customPersona: string;
-  goalsRaw: string; // newline-separated
-  hardConstraintsRaw: string; // newline-separated
-  modelTier: ModelTier;
+export interface Brief {
+  readonly preset: string; // a PERSONA_PRESETS id, or 'custom'
+  readonly customPersona: string;
+  readonly goals: readonly string[];
+  readonly constraints: readonly string[];
+  readonly tier: ModelTier;
 }
+export const EMPTY_BRIEF: Brief = {
+  preset: 'expansionist',
+  customPersona: '',
+  goals: [''],
+  constraints: [''],
+  tier: 'SMALL',
+};
 
-/** Map form state to the REST body. Exported for unit tests. */
-export function parseLines(raw: string): string[] {
-  return raw
-    .split('\n')
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0);
-}
-
-// ---------------------------------------------------------------------------
-// Validation
-// ---------------------------------------------------------------------------
-
-export interface FormErrors {
-  gameId?: string;
+export interface BriefErrors {
   persona?: string;
   goals?: string;
-  modelTier?: string;
+  constraints?: string;
 }
 
-export function validate(f: ConfigFormState): FormErrors {
-  const errors: FormErrors = {};
-  if (!f.gameId.trim()) errors.gameId = 'Game ID is required.';
-  if (f.personaPresetId === 'custom' && !f.customPersona.trim()) {
-    errors.persona = 'Custom persona text is required when Custom is selected.';
+const clean = (list: readonly string[]): string[] => list.map((s) => s.trim()).filter((s) => s !== '');
+
+/** Client-side mirror of the server caps (the server stays the authority). */
+export function validateBrief(b: Brief): BriefErrors {
+  const e: BriefErrors = {};
+  if (b.preset === 'custom') {
+    const n = b.customPersona.trim().length;
+    if (n === 0) e.persona = 'Describe the persona, or pick a preset.';
+    else if (n > MAX_PERSONA_CHARS) e.persona = `Persona must be at most ${MAX_PERSONA_CHARS} characters.`;
   }
-  if (parseLines(f.goalsRaw).length === 0) {
-    errors.goals = 'At least one goal is required.';
-  }
-  if (!f.modelTier) errors.modelTier = 'Model tier is required.';
-  return errors;
+  const check = (list: readonly string[], what: string): string | undefined => {
+    const c = clean(list);
+    if (c.length > MAX_LIST_ENTRIES) return `At most ${MAX_LIST_ENTRIES} ${what}.`;
+    if (c.some((s) => s.length > MAX_ENTRY_CHARS)) return `Each entry must be at most ${MAX_ENTRY_CHARS} characters.`;
+    return undefined;
+  };
+  const g = check(b.goals, 'goals');
+  if (g) e.goals = g;
+  const c = check(b.constraints, 'hard constraints');
+  if (c) e.constraints = c;
+  return e;
 }
 
-// ---------------------------------------------------------------------------
-// Screen mode — create a new config or edit directives for an existing one
-// ---------------------------------------------------------------------------
+/** Brief → `POST /api/games/{id}/factions` body. */
+export function toRequest(b: Brief): CreateFactionRequest {
+  return {
+    ...(b.preset === 'custom' ? { customPersona: b.customPersona.trim() } : { personaPreset: b.preset }),
+    goals: clean(b.goals),
+    hardConstraints: clean(b.constraints),
+    modelTier: b.tier,
+  };
+}
 
-type ScreenMode = 'create' | 'edit';
+/** Which seat the server will hand a new owner: a free LLM seat, else any free seat. */
+export function predictSeat(roster: readonly FactionRow[]): FactionRow | null {
+  const free = roster.filter((r) => !r.configured && r.status !== 'ELIMINATED');
+  return free.find((r) => r.seatType === 'LLM') ?? free[0] ?? null;
+}
 
 /**
- * Sovereign config screen — create/edit a Sovereign's persona, goals, hard
- * constraints, and model tier.
+ * Sovereign configuration (`/config/:gameId`): brief the Sovereign of the seat
+ * you own in a match, or claim a seat by saving a first brief. `/config`
+ * without a match shows a picker (never a free-text game id).
  *
- * Create mode: fills in all fields, POSTs to attach the config to a game.
- * Edit mode (activated when a factionId is pre-loaded): shows current config
- *   and sends PATCH for directive updates; surfaces the 409 "locked" state.
- *
- * Uses signal-based reactive state; standalone; no NgModules; zoneless-friendly.
- * Styling matches the HUD dark palette (monospace, dark bg, accent blues/greens).
+ * Saving is optimistic: the form flips to "saved" at once and rolls back with
+ * the server's message if the write is refused. A brief is locked while the
+ * match is RUNNING (the server answers 409) — the screen says so up front.
  */
 @Component({
   selector: 'app-config',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  standalone: true,
-  imports: [CommonModule, FormsModule],
+  imports: [RouterLink],
   template: `
-    <div class="sc-config">
-      <header class="sc-config__header">
-        <span class="sc-config__title">SOVEREIGN CONFIGURATION</span>
-        <span class="sc-config__mode-badge">{{ mode() === 'create' ? 'NEW' : 'EDIT DIRECTIVES' }}</span>
-      </header>
+    <div class="sc-page">
+      <nav class="sc-crumbs" aria-label="Breadcrumb">
+        <a routerLink="/matches">Matches</a><span aria-hidden="true">/</span>
+        @if (gameId()) {
+          <a [routerLink]="['/spectate', gameId()]">Match {{ short(gameId()) }}</a><span aria-hidden="true">/</span>
+        }
+        <span aria-current="page">Sovereign</span>
+      </nav>
 
-      <!-- Success banner -->
-      @if (successMsg()) {
-        <div class="sc-banner sc-banner--success" role="status">
-          {{ successMsg() }}
-        </div>
-      }
-
-      <!-- Error banner -->
-      @if (errorMsg()) {
-        <div class="sc-banner sc-banner--error" role="alert">
-          {{ errorMsg() }}
-        </div>
-      }
-
-      <!-- Locked banner (409 response) -->
-      @if (lockedWhileRunning()) {
-        <div class="sc-banner sc-banner--locked" role="alert">
-          Directives are locked while the match is RUNNING. Pause or wait for the match to conclude before re-configuring.
-        </div>
-      }
-
-      <form class="sc-config__form" (ngSubmit)="submit()" novalidate>
-
-        <!-- Game ID (create mode only) -->
-        @if (mode() === 'create') {
-          <div class="sc-field" [class.sc-field--error]="errors().gameId">
-            <label class="sc-label" for="gameId">Game ID</label>
-            <input
-              id="gameId"
-              class="sc-input"
-              type="text"
-              placeholder="e.g. game-42"
-              [(ngModel)]="formState().gameId"
-              (ngModelChange)="patchField('gameId', $event)"
-              name="gameId"
-              autocomplete="off"
-            />
-            @if (errors().gameId) {
-              <span class="sc-error">{{ errors().gameId }}</span>
+      @if (!gameId()) {
+        <header class="sc-page-head">
+          <div>
+            <h1 class="sc-h1">Brief a Sovereign</h1>
+            <p class="sc-lead">Pick the match in which you want to own a seat.</p>
+          </div>
+        </header>
+        @if (pickerError()) {
+          <div class="sc-notice sc-notice--error" role="alert"><span>{{ pickerError() }}</span>
+            <button type="button" class="sc-btn sc-btn--sm" (click)="loadPicker()">Retry</button></div>
+        } @else if (openGames() === null) {
+          <span class="sc-skel sc-skel--row"></span><span class="sc-skel sc-skel--row"></span>
+        } @else {
+          <ul class="sc-list picker">
+            @for (g of openGames(); track g.gameId) {
+              <li class="sc-panel sc-panel--solid pick">
+                <span class="sc-chip" [class]="'sc-chip ' + chip(g.status).cls">{{ chip(g.status).label }}</span>
+                <span class="sc-row-main">
+                  <span class="pick-name">Match {{ short(g.gameId) }}</span>
+                  <span class="sc-row-sub">Tick {{ g.tick }} · {{ g.factions.length }} Sovereigns · {{ g.balanceProfile }}</span>
+                </span>
+                <a class="sc-btn sc-btn--sm sc-btn--primary" [routerLink]="['/config', g.gameId]">
+                  {{ ownedSeat(g.gameId) ? 'Edit brief' : 'Claim a seat' }}
+                </a>
+              </li>
+            } @empty {
+              <li class="sc-panel sc-panel--solid sc-empty">
+                <span class="sc-empty-title">No open matches</span>
+                <span>Create a match in the lobby, then come back to brief a Sovereign.</span>
+                <a class="sc-btn sc-btn--primary" routerLink="/matches">Go to the lobby</a>
+              </li>
             }
+          </ul>
+        }
+      } @else {
+        <header class="sc-page-head">
+          <div>
+            <span class="sc-eyebrow">{{ seatId() ? 'Your seat · ' + seatName() : 'Claim a seat' }}</span>
+            <h1 class="sc-h1">Sovereign brief</h1>
+            <p class="sc-lead">
+              You do not play — your Sovereign does. Give it a character, goals to pursue and lines it
+              must never cross; the engine referees everything it tries.
+            </p>
+          </div>
+          <a class="sc-btn" [routerLink]="['/spectate', gameId()]">Watch match</a>
+        </header>
+
+        @if (loadError(); as e) {
+          <div class="sc-notice sc-notice--error" role="alert"><span>{{ e }}</span>
+            <a class="sc-btn sc-btn--sm" routerLink="/config">Pick another match</a></div>
+        }
+        @if (locked()) {
+          <div class="sc-notice sc-notice--warn" role="status">
+            <span><strong>Locked while the match is running.</strong> A brief cannot change mid-match — pause the match to edit it.</span>
+            <button type="button" class="sc-btn sc-btn--sm" [disabled]="busy()" (click)="pause()">Pause match</button>
           </div>
         }
+        @if (finished()) {
+          <div class="sc-notice" role="status"><span>This match has concluded; its briefs are read-only.</span></div>
+        }
+        @if (noSeat()) {
+          <div class="sc-notice sc-notice--warn" role="status"><span>Every seat in this match already has an owner.</span></div>
+        }
 
-        <!-- Persona preset selector -->
-        <div class="sc-field" [class.sc-field--error]="errors().persona">
-          <span class="sc-label" role="group" aria-label="Persona Preset">Persona Preset</span>
-          <div class="sc-preset-grid">
-            @for (p of presets; track p.id) {
-              <button
-                type="button"
-                class="sc-preset-card"
-                [class.sc-preset-card--selected]="formState().personaPresetId === p.id"
-                (click)="selectPreset(p.id)"
-              >
-                <span class="sc-preset-label">{{ p.label }}</span>
-                <span class="sc-preset-desc">{{ p.description }}</span>
+        <div class="layout">
+          <form class="form" (submit)="save($event)" novalidate>
+            <fieldset class="sc-panel sc-panel--solid block" [disabled]="readOnly()">
+              <legend class="sc-h3">Persona</legend>
+              <div class="presets" role="radiogroup" aria-label="Persona preset">
+                @for (p of presets; track p.id) {
+                  <button type="button" class="preset" role="radio" [attr.aria-checked]="brief().preset === p.id"
+                    [class.preset--on]="brief().preset === p.id" (click)="patch({ preset: p.id })">
+                    <span class="preset-name">{{ p.label }}</span>
+                    <span class="preset-desc">{{ p.description }}</span>
+                  </button>
+                }
+                <button type="button" class="preset" role="radio" [attr.aria-checked]="brief().preset === 'custom'"
+                  [class.preset--on]="brief().preset === 'custom'" (click)="patch({ preset: 'custom' })">
+                  <span class="preset-name">Custom</span>
+                  <span class="preset-desc">Write the character yourself.</span>
+                </button>
+              </div>
+              @if (brief().preset === 'custom') {
+                <label class="sc-field">
+                  <span class="sc-label">Custom persona</span>
+                  <textarea class="sc-textarea" rows="5" [attr.maxlength]="maxPersona" [value]="brief().customPersona"
+                    (input)="patch({ customPersona: $any($event.target).value })"
+                    [attr.aria-invalid]="shown().persona ? 'true' : null" aria-describedby="persona-foot"
+                    placeholder="A patient trading republic that never strikes first but never forgets a betrayal…"></textarea>
+                  <span class="sc-field-foot" id="persona-foot">
+                    <span class="sc-error" role="alert">{{ shown().persona }}</span>
+                    <span class="sc-hint sc-num">{{ brief().customPersona.length }} / {{ maxPersona }}</span>
+                  </span>
+                </label>
+              }
+            </fieldset>
+
+            @for (l of lists; track l.key) {
+              <fieldset class="sc-panel sc-panel--solid block" [disabled]="readOnly()">
+                <legend class="sc-h3">{{ l.title }}</legend>
+                <p class="sc-caption">{{ l.help }}</p>
+                <ol class="entries">
+                  @for (v of brief()[l.key]; track $index; let i = $index) {
+                    <li class="entry">
+                      <input class="sc-input" [attr.maxlength]="maxEntry" [value]="v" [placeholder]="l.placeholder"
+                        [attr.aria-label]="l.single + ' ' + (i + 1)" (input)="setEntry(l.key, i, $any($event.target).value)" />
+                      <span class="sc-hint sc-num count">{{ v.length }}/{{ maxEntry }}</span>
+                      <button type="button" class="sc-btn sc-btn--quiet sc-btn--icon sc-btn--sm"
+                        [attr.aria-label]="'Remove ' + l.single + ' ' + (i + 1)" (click)="removeEntry(l.key, i)">✕</button>
+                    </li>
+                  }
+                </ol>
+                <div class="sc-field-foot">
+                  <button type="button" class="sc-btn sc-btn--sm" [disabled]="brief()[l.key].length >= maxEntries"
+                    (click)="addEntry(l.key)">Add {{ l.single }}</button>
+                  <span class="sc-hint sc-num">{{ brief()[l.key].length }} / {{ maxEntries }}</span>
+                </div>
+                @if (shown()[l.key]; as e) { <span class="sc-error" role="alert">{{ e }}</span> }
+              </fieldset>
+            }
+
+            <fieldset class="sc-panel sc-panel--solid block" [disabled]="readOnly()">
+              <legend class="sc-h3">Model tier</legend>
+              <div class="tiers" role="radiogroup" aria-label="Model tier">
+                @for (t of tiers; track t.value) {
+                  <button type="button" class="preset" role="radio" [attr.aria-checked]="brief().tier === t.value"
+                    [class.preset--on]="brief().tier === t.value" (click)="patch({ tier: t.value })">
+                    <span class="preset-name">{{ t.label }}</span>
+                    <span class="preset-desc">{{ t.desc }}</span>
+                  </button>
+                }
+              </div>
+              <p class="sc-caption">
+                A tier is a size class, not a vendor: the server maps it to whichever model its provider is configured with.
+                @if (llm(); as l) {
+                  Provider <strong>{{ l.provider }}</strong> is
+                  <strong [class.sc-good]="l.reachable" [class.sc-warn]="!l.reachable">{{ l.reachable ? 'reachable' : 'not reachable' }}</strong>.
+                }
+              </p>
+            </fieldset>
+
+            @if (error(); as e) {
+              <div class="sc-notice sc-notice--error" role="alert"><span>{{ e }}</span></div>
+            }
+            @if (saved()) {
+              <div class="sc-notice sc-notice--good" role="status">
+                <span><strong>{{ saving() ? 'Saving…' : 'Brief saved.' }}</strong>
+                  @if (!saving()) { Your Sovereign plays seat {{ seatName() }}. }</span>
+                <a class="sc-btn sc-btn--sm" [routerLink]="['/spectate', gameId()]">Watch it play</a>
+              </div>
+            }
+            <div class="submit">
+              <button type="submit" class="sc-btn sc-btn--primary" [disabled]="readOnly() || saving() || !dirty()">
+                {{ saving() ? 'Saving…' : seatId() ? 'Save brief' : 'Claim seat & save' }}
               </button>
-            }
-          </div>
+              @if (dirty() && seatId() && !readOnly()) {
+                <button type="button" class="sc-btn" (click)="revert()">Discard changes</button>
+              }
+            </div>
+          </form>
 
-          <!-- Custom persona textarea — visible only when custom is selected -->
-          @if (formState().personaPresetId === 'custom') {
-            <textarea
-              id="customPersona"
-              class="sc-textarea sc-textarea--persona"
-              placeholder="Describe your Sovereign's personality, priorities, and style in plain text…"
-              rows="4"
-              [value]="formState().customPersona"
-              (input)="patchField('customPersona', $any($event.target).value)"
-              name="customPersona"
-            ></textarea>
-          }
-          @if (errors().persona) {
-            <span class="sc-error">{{ errors().persona }}</span>
-          }
+          <aside class="side" aria-label="Match and seat">
+            <section class="sc-panel sc-panel--solid">
+              <h2 class="sc-head">Match<span class="sc-head-rule"></span></h2>
+              <div class="pad">
+                @if (game(); as g) {
+                  <dl class="sc-kv">
+                    <dt>Status</dt><dd>{{ chip(g.status).label }}</dd>
+                    <dt>Tick</dt><dd>{{ g.tick }}</dd>
+                    <dt>Profile</dt><dd>{{ g.balanceProfile }}</dd>
+                  </dl>
+                } @else if (!loadError()) {
+                  <span class="sc-skel"></span><span class="sc-skel"></span>
+                }
+              </div>
+            </section>
+            <section class="sc-panel sc-panel--solid">
+              <h2 class="sc-head">Seats<span class="sc-head-rule"></span></h2>
+              <ul class="sc-list">
+                @for (r of roster(); track r.factionId) {
+                  <li class="sc-row">
+                    <span class="sc-swatch" [style.background]="r.tint"></span>
+                    <span class="sc-row-main">
+                      <span class="sc-truncate" [title]="r.name">{{ r.name }}</span>
+                      <span class="sc-row-sub">{{ seatLabel(r.seatType) }}</span>
+                    </span>
+                    @if (r.factionId === seatId()) {
+                      <span class="sc-chip sc-chip--solid">Yours</span>
+                    } @else if (!seatId() && r.factionId === predicted()?.factionId) {
+                      <span class="sc-chip sc-chip--info" title="The server assigns a free LLM seat first, else any free seat">Likely yours</span>
+                    } @else if (r.configured) {
+                      <span class="sc-chip">Taken</span>
+                    } @else {
+                      <span class="sc-chip">Free</span>
+                    }
+                  </li>
+                }
+              </ul>
+              <p class="sc-caption pad">
+                The server assigns the seat: a free LLM seat first, otherwise any free seat.
+                @if (mySeatType() && mySeatType() !== 'LLM') {
+                  <strong class="sc-warn">Your seat is played by a {{ seatLabel(mySeatType()).toLowerCase() }}</strong> — it
+                  follows its script; only LLM seats read the brief.
+                }
+              </p>
+            </section>
+          </aside>
         </div>
-
-        <!-- Goals -->
-        <div class="sc-field" [class.sc-field--error]="errors().goals">
-          <label class="sc-label" for="goals">
-            Goals
-            <span class="sc-hint">One per line — e.g. "Colonise 10 systems before tick 50"</span>
-          </label>
-          <textarea
-            id="goals"
-            class="sc-textarea"
-            rows="5"
-            placeholder="Expand to the galactic rim&#10;Achieve a trade pact with every faction&#10;Never lose a system once claimed"
-            [value]="formState().goalsRaw"
-            (input)="patchField('goalsRaw', $any($event.target).value)"
-            name="goals"
-          ></textarea>
-          @if (errors().goals) {
-            <span class="sc-error">{{ errors().goals }}</span>
-          }
-        </div>
-
-        <!-- Hard constraints -->
-        <div class="sc-field">
-          <label class="sc-label" for="constraints">
-            Hard Constraints
-            <span class="sc-hint">One per line — the Sovereign will refuse to violate these</span>
-          </label>
-          <textarea
-            id="constraints"
-            class="sc-textarea"
-            rows="4"
-            placeholder="Never break a treaty&#10;Never declare war unprovoked&#10;Honour all defensive pacts"
-            [value]="formState().hardConstraintsRaw"
-            (input)="patchField('hardConstraintsRaw', $any($event.target).value)"
-            name="constraints"
-          ></textarea>
-        </div>
-
-        <!-- Model tier -->
-        <div class="sc-field" [class.sc-field--error]="errors().modelTier">
-          <span class="sc-label" role="group" aria-label="Model Tier">Model Tier</span>
-          <div class="sc-tier-row">
-            @for (tier of tiers; track tier.value) {
-              <button
-                type="button"
-                class="sc-tier-btn"
-                [class.sc-tier-btn--selected]="formState().modelTier === tier.value"
-                (click)="patchField('modelTier', tier.value)"
-              >
-                <span class="sc-tier-label">{{ tier.label }}</span>
-                <span class="sc-tier-desc">{{ tier.desc }}</span>
-              </button>
-            }
-          </div>
-          @if (errors().modelTier) {
-            <span class="sc-error">{{ errors().modelTier }}</span>
-          }
-        </div>
-
-        <!-- Submit -->
-        <div class="sc-actions">
-          <button
-            type="submit"
-            class="sc-btn sc-btn--primary"
-            [disabled]="submitting()"
-          >
-            @if (submitting()) {
-              SENDING…
-            } @else if (mode() === 'create') {
-              ATTACH SOVEREIGN
-            } @else {
-              SAVE DIRECTIVES
-            }
-          </button>
-
-          @if (attachedFactionId()) {
-            <span class="sc-faction-id">
-              Faction: <code>{{ attachedFactionId() }}</code>
-            </span>
-          }
-        </div>
-
-      </form>
+      }
     </div>
   `,
-  styles: [`
-    :host {
-      display: block;
-      min-height: 100vh;
-      background: #00060e;
-      color: #b0d8f0;
-      font-family: 'Courier New', monospace;
-    }
-
-    .sc-config {
-      max-width: 760px;
-      margin: 0 auto;
-      padding: 32px 20px 64px;
-    }
-
-    /* Header */
-    .sc-config__header {
-      display: flex;
-      align-items: baseline;
-      gap: 14px;
-      margin-bottom: 28px;
-      border-bottom: 1px solid rgba(80,180,255,0.2);
-      padding-bottom: 12px;
-    }
-    .sc-config__title {
-      font-size: 16px;
-      font-weight: bold;
-      letter-spacing: 3px;
-      color: #50b4ff;
-    }
-    .sc-config__mode-badge {
-      font-size: 10px;
-      letter-spacing: 2px;
-      color: rgba(80,180,255,0.5);
-      border: 1px solid rgba(80,180,255,0.25);
-      padding: 2px 6px;
-      border-radius: 2px;
-    }
-
-    /* Banners */
-    .sc-banner {
-      padding: 10px 14px;
-      margin-bottom: 18px;
-      border-radius: 2px;
-      font-size: 12px;
-      letter-spacing: 0.5px;
-      border-left: 3px solid;
-    }
-    .sc-banner--success {
-      background: rgba(74,214,160,0.1);
-      border-color: #4ad6a0;
-      color: #4ad6a0;
-    }
-    .sc-banner--error {
-      background: rgba(240,96,96,0.1);
-      border-color: #f06060;
-      color: #f06060;
-    }
-    .sc-banner--locked {
-      background: rgba(255,180,40,0.08);
-      border-color: #ffb428;
-      color: #ffb428;
-    }
-
-    /* Form fields */
-    .sc-field {
-      margin-bottom: 24px;
-    }
-    .sc-field--error .sc-input,
-    .sc-field--error .sc-textarea {
-      border-color: #f06060;
-    }
-    .sc-label {
-      display: block;
-      font-size: 11px;
-      letter-spacing: 1.5px;
-      text-transform: uppercase;
-      color: rgba(80,180,255,0.7);
-      margin-bottom: 8px;
-    }
-    .sc-hint {
-      font-size: 10px;
-      color: rgba(80,180,255,0.35);
-      text-transform: none;
-      letter-spacing: 0.3px;
-      margin-left: 8px;
-    }
-    .sc-input,
-    .sc-textarea {
-      width: 100%;
-      background: rgba(0,30,55,0.6);
-      border: 1px solid rgba(80,180,255,0.2);
-      border-radius: 3px;
-      color: #e8f4ff;
-      font-family: 'Courier New', monospace;
-      font-size: 13px;
-      padding: 8px 10px;
-      box-sizing: border-box;
-      transition: border-color 0.15s;
-      resize: vertical;
-    }
-    .sc-input:focus,
-    .sc-textarea:focus {
-      outline: none;
-      border-color: rgba(80,180,255,0.6);
-    }
-    .sc-textarea--persona {
-      background: rgba(20,10,50,0.5);
-      border-color: rgba(160,100,255,0.3);
-    }
-    .sc-error {
-      display: block;
-      font-size: 11px;
-      color: #f06060;
-      margin-top: 5px;
-    }
-
-    /* Persona preset grid */
-    .sc-preset-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
-      gap: 8px;
-      margin-bottom: 10px;
-    }
-    .sc-preset-card {
-      background: rgba(0,30,55,0.5);
-      border: 1px solid rgba(80,180,255,0.15);
-      border-radius: 3px;
-      padding: 10px 12px;
-      text-align: left;
-      cursor: pointer;
-      transition: border-color 0.12s, background 0.12s;
-      color: #b0d8f0;
-    }
-    .sc-preset-card:hover {
-      border-color: rgba(80,180,255,0.45);
-      background: rgba(0,40,70,0.7);
-    }
-    .sc-preset-card--selected {
-      border-color: #50b4ff;
-      background: rgba(10,50,90,0.8);
-    }
-    .sc-preset-label {
-      display: block;
-      font-size: 12px;
-      font-weight: bold;
-      color: #e8f4ff;
-      letter-spacing: 0.5px;
-      margin-bottom: 4px;
-    }
-    .sc-preset-desc {
-      display: block;
-      font-size: 10px;
-      color: rgba(176,216,240,0.6);
-      line-height: 1.4;
-    }
-
-    /* Model tier buttons */
-    .sc-tier-row {
-      display: flex;
-      gap: 10px;
-    }
-    .sc-tier-btn {
-      flex: 1;
-      background: rgba(0,30,55,0.5);
-      border: 1px solid rgba(80,180,255,0.15);
-      border-radius: 3px;
-      padding: 10px 12px;
-      cursor: pointer;
-      text-align: center;
-      transition: border-color 0.12s, background 0.12s;
-      color: #b0d8f0;
-    }
-    .sc-tier-btn:hover {
-      border-color: rgba(80,180,255,0.45);
-    }
-    .sc-tier-btn--selected {
-      border-color: #4ad6a0;
-      background: rgba(0,50,30,0.6);
-    }
-    .sc-tier-label {
-      display: block;
-      font-size: 12px;
-      font-weight: bold;
-      color: #e8f4ff;
-      letter-spacing: 1px;
-      margin-bottom: 3px;
-    }
-    .sc-tier-desc {
-      display: block;
-      font-size: 10px;
-      color: rgba(176,216,240,0.55);
-    }
-
-    /* Actions row */
-    .sc-actions {
-      display: flex;
-      align-items: center;
-      gap: 20px;
-      margin-top: 8px;
-    }
-    .sc-btn {
-      padding: 10px 24px;
-      border: 1px solid;
-      border-radius: 2px;
-      font-family: 'Courier New', monospace;
-      font-size: 12px;
-      letter-spacing: 2px;
-      cursor: pointer;
-      transition: background 0.12s, color 0.12s;
-    }
-    .sc-btn--primary {
-      background: rgba(80,180,255,0.12);
-      border-color: #50b4ff;
-      color: #50b4ff;
-    }
-    .sc-btn--primary:hover:not(:disabled) {
-      background: rgba(80,180,255,0.25);
-    }
-    .sc-btn--primary:disabled {
-      opacity: 0.45;
-      cursor: not-allowed;
-    }
-    .sc-faction-id {
-      font-size: 11px;
-      color: #4ad6a0;
-    }
-    .sc-faction-id code {
-      font-family: 'Courier New', monospace;
-      color: #4ad6a0;
-    }
-  `],
+  styles: [
+    `
+      .layout {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 320px;
+        gap: var(--sp-5);
+        align-items: start;
+      }
+      .form,
+      .side {
+        display: flex;
+        flex-direction: column;
+        gap: var(--sp-4);
+        min-width: 0;
+      }
+      .block {
+        margin: 0;
+        padding: var(--sp-4);
+        display: flex;
+        flex-direction: column;
+        gap: var(--sp-3);
+      }
+      .block legend {
+        float: left;
+        width: 100%;
+        padding: 0;
+      }
+      .block:disabled {
+        opacity: 0.6;
+      }
+      .presets,
+      .tiers {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+        gap: var(--sp-2);
+        clear: both;
+      }
+      .preset {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 12px;
+        min-height: 44px;
+        text-align: left;
+        cursor: pointer;
+        background: transparent;
+        border: 1px solid var(--sc-border);
+        border-radius: var(--rounded-xs);
+      }
+      .preset:hover:not(:disabled) {
+        border-color: var(--sc-border-bright);
+      }
+      .preset--on {
+        border-color: #fff;
+        background: var(--sc-hover);
+        box-shadow: inset 0 0 0 1px #fff;
+      }
+      .preset-name {
+        font: 600 15px/1.1 var(--din-display);
+        letter-spacing: 0.8px;
+        text-transform: uppercase;
+      }
+      .preset-desc {
+        font-size: var(--fs-label);
+        color: var(--sc-text-dim);
+      }
+      .entries {
+        display: flex;
+        flex-direction: column;
+        gap: var(--sp-2);
+        margin: 0;
+        padding: 0;
+        list-style: none;
+        clear: both;
+      }
+      .entry {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 7ch auto;
+        align-items: center;
+        gap: var(--sp-2);
+      }
+      .count {
+        text-align: right;
+      }
+      .submit {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--sp-2);
+      }
+      .pad {
+        display: flex;
+        flex-direction: column;
+        gap: var(--sp-2);
+        padding: 0 14px 14px;
+      }
+      p.pad {
+        display: block;
+        padding-top: 10px;
+        border-top: 1px solid var(--sc-border);
+      }
+      .picker {
+        gap: var(--sp-3);
+      }
+      .pick {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: var(--sp-3);
+        padding: var(--sp-4);
+      }
+      .pick-name {
+        font: 600 var(--fs-lg) / 1.2 var(--din-display);
+        letter-spacing: 0.8px;
+        text-transform: uppercase;
+      }
+      @media (max-width: 960px) {
+        .layout {
+          grid-template-columns: minmax(0, 1fr);
+        }
+        .side {
+          order: -1;
+        }
+      }
+      @media (max-width: 520px) {
+        .entry {
+          grid-template-columns: minmax(0, 1fr) auto;
+        }
+        .count {
+          display: none;
+        }
+      }
+    `,
+  ],
 })
-export class ConfigComponent {
-  // ---------------------------------------------------------------------------
-  // Public static data (template iterables)
-  // ---------------------------------------------------------------------------
-  readonly presets = PERSONA_PRESETS;
-
-  readonly tiers: { value: ModelTier; label: string; desc: string }[] = [
-    { value: 'SMALL', label: 'SMALL', desc: 'Fast & economical' },
-    { value: 'MEDIUM', label: 'MEDIUM', desc: 'Balanced capability' },
-    { value: 'LARGE', label: 'LARGE', desc: 'Maximum reasoning' },
-  ];
-
-  // ---------------------------------------------------------------------------
-  // Services
-  // ---------------------------------------------------------------------------
+export class ConfigComponent implements OnDestroy {
+  private readonly route = inject(ActivatedRoute);
   private readonly svc = inject(FactionConfigService);
+  private readonly rest = inject(MatchRestClientService);
+  private readonly me = inject(MeRestClientService);
 
-  // ---------------------------------------------------------------------------
-  // Screen state
-  // ---------------------------------------------------------------------------
+  protected readonly presets = PERSONA_PRESETS;
+  protected readonly tiers = TIERS;
+  protected readonly maxPersona = MAX_PERSONA_CHARS;
+  protected readonly maxEntry = MAX_ENTRY_CHARS;
+  protected readonly maxEntries = MAX_LIST_ENTRIES;
+  protected readonly lists = [
+    { key: 'goals', title: 'Goals', single: 'goal', help: 'What it should work toward, in priority order.', placeholder: 'Control the richest mineral systems in reach' },
+    { key: 'constraints', title: 'Hard constraints', single: 'constraint', help: 'Lines it must never cross, whatever the opportunity.', placeholder: 'Never break a signed treaty' },
+  ] as const;
+  protected readonly short = shortId;
+  protected readonly chip = statusChip;
+  protected readonly seatLabel = seatTypeLabel;
 
-  /** Whether we are creating (attach) or editing directives. */
-  readonly mode = signal<ScreenMode>('create');
-
-  /** The factionId returned after a successful attach (create mode). */
-  readonly attachedFactionId = signal<string | null>(null);
-
-  /** Loaded config view when in edit mode. */
-  readonly loadedView = signal<FactionConfigView | null>(null);
-
-  readonly submitting = signal(false);
-  readonly successMsg = signal<string | null>(null);
-  readonly errorMsg = signal<string | null>(null);
-  readonly lockedWhileRunning = signal(false);
-
-  // ---------------------------------------------------------------------------
-  // Form state — signal-based, validated on each submission attempt
-  // ---------------------------------------------------------------------------
-
-  private readonly _formState = signal<ConfigFormState>({
-    gameId: '',
-    personaPresetId: 'expansionist',
-    customPersona: '',
-    goalsRaw: '',
-    hardConstraintsRaw: '',
-    modelTier: 'SMALL',
+  readonly gameId = toSignal(this.route.paramMap.pipe(map((p) => p.get('gameId') ?? '')), {
+    initialValue: this.route.snapshot.paramMap.get('gameId') ?? '',
   });
 
-  readonly formState = this._formState.asReadonly();
+  // ---- match picker (no gameId) ----
+  readonly openGames = signal<readonly GameSummary[] | null>(null);
+  readonly pickerError = signal<string | null>(null);
 
-  private readonly _touched = signal(false);
+  // ---- brief editor ----
+  readonly game = signal<GameSummary | null>(null);
+  readonly roster = signal<readonly FactionRow[]>([]);
+  readonly seatId = signal<string | null>(null);
+  readonly llm = signal<LlmStatus | null>(null);
+  readonly loadError = signal<string | null>(null);
+  readonly brief = signal<Brief>(EMPTY_BRIEF);
+  /** Last brief the server accepted (the rollback point of an optimistic save). */
+  private readonly committed = signal<Brief>(EMPTY_BRIEF);
+  readonly saving = signal(false);
+  readonly saved = signal(false);
+  readonly busy = signal(false);
+  readonly error = signal<string | null>(null);
+  private readonly touched = signal(false);
+  /** The server refused a write with 409 (authoritative lock). */
+  private readonly serverLocked = signal(false);
 
-  readonly errors = computed<FormErrors>(() => {
-    if (!this._touched()) return {};
-    return validate(this._formState());
-  });
-
-  readonly isValid = computed(
-    () => Object.keys(validate(this._formState())).length === 0,
+  readonly errors = computed(() => validateBrief(this.brief()));
+  protected readonly shown = computed<BriefErrors>(() => (this.touched() ? this.errors() : {}));
+  readonly dirty = computed(
+    () => !this.seatId() || JSON.stringify(this.brief()) !== JSON.stringify(this.committed()),
+  );
+  readonly finished = computed(() => ['CONCLUDED', 'ARCHIVED'].includes(this.game()?.status ?? ''));
+  /** Re-configuring an owned seat is refused while RUNNING. */
+  readonly locked = computed(
+    () => this.seatId() !== null && (this.game()?.status === 'RUNNING' || this.serverLocked()),
+  );
+  readonly predicted = computed(() => predictSeat(this.roster()));
+  readonly noSeat = computed(
+    () => !this.seatId() && this.roster().length > 0 && this.predicted() === null && !this.finished(),
+  );
+  readonly readOnly = computed(() => this.locked() || this.finished() || this.noSeat() || !!this.loadError());
+  protected readonly seatName = computed(
+    () => this.roster().find((r) => r.factionId === this.seatId())?.name ?? this.seatId() ?? '',
+  );
+  protected readonly mySeatType = computed(
+    () => this.roster().find((r) => r.factionId === (this.seatId() ?? this.predicted()?.factionId))?.seatType ?? '',
   );
 
-  // ---------------------------------------------------------------------------
-  // Form interactions
-  // ---------------------------------------------------------------------------
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private epoch = 0;
 
-  patchField<K extends keyof ConfigFormState>(
-    field: K,
-    value: ConfigFormState[K],
-  ): void {
-    this._formState.update((s) => ({ ...s, [field]: value }));
-    // Clear outcome banners on user edit
-    this.successMsg.set(null);
-    this.errorMsg.set(null);
-    this.lockedWhileRunning.set(false);
+  constructor() {
+    effect(() => {
+      const id = this.gameId();
+      untracked(() => (id ? void this.load(id) : void this.loadPicker()));
+    });
+    this.timer = setInterval(() => void this.refreshPublic(), 5000);
   }
 
-  selectPreset(id: string): void {
-    this.patchField('personaPresetId', id);
+  ngOnDestroy(): void {
+    if (this.timer !== null) clearInterval(this.timer);
   }
 
-  // ---------------------------------------------------------------------------
-  // Public API for loading an existing config into edit mode
-  // ---------------------------------------------------------------------------
+  protected ownedSeat(gameId: string): string | null {
+    return this.me.myGames()?.find((g) => g.gameId === gameId)?.seatId ?? null;
+  }
 
-  /**
-   * Load an existing faction config into the form (edit mode).
-   * Called programmatically (e.g. by a parent route or an integration test).
-   */
-  loadForEdit(view: FactionConfigView): void {
-    this.mode.set('edit');
-    this.loadedView.set(view);
-    this.attachedFactionId.set(view.factionId);
-    // Only populate editable fields when the requester is the owner; otherwise
-    // the fields are redacted (principle: never render another faction's hidden state).
-    if (view.owner) {
-      const presetId =
-        PERSONA_PRESETS.find((p) => p.id === view.persona) ? view.persona ?? 'custom' : 'custom';
-      const customPersona =
-        PERSONA_PRESETS.find((p) => p.id === presetId) && presetId !== 'custom'
-          ? ''
-          : (view.persona ?? '');
-      this._formState.set({
-        gameId: view.gameId,
-        personaPresetId: presetId,
-        customPersona,
-        goalsRaw: view.goals.join('\n'),
-        hardConstraintsRaw: view.hardConstraints.join('\n'),
-        modelTier: view.modelTier ?? 'SMALL',
-      });
+  async loadPicker(): Promise<void> {
+    this.pickerError.set(null);
+    try {
+      const [list] = await Promise.all([
+        this.rest.fetchGameList(),
+        this.me.fetchMyGames().catch(() => null),
+      ]);
+      this.openGames.set(list.filter((g) => g.status !== 'CONCLUDED' && g.status !== 'ARCHIVED'));
+    } catch (err) {
+      this.pickerError.set(problemMessage(err, 'Cannot reach the game server.'));
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // Submit
-  // ---------------------------------------------------------------------------
-
-  async submit(): Promise<void> {
-    this._touched.set(true);
-    if (!this.isValid()) return;
-
-    this.submitting.set(true);
-    this.successMsg.set(null);
-    this.errorMsg.set(null);
-    this.lockedWhileRunning.set(false);
-
-    const s = this._formState();
-    const goals = parseLines(s.goalsRaw);
-    const hardConstraints = parseLines(s.hardConstraintsRaw);
-
+  /** Load match, roster, the caller's seat and (if owned) the stored brief. */
+  async load(gameId: string): Promise<void> {
+    const epoch = ++this.epoch;
+    this.loadError.set(null);
+    this.saved.set(false);
+    this.error.set(null);
+    this.serverLocked.set(false);
+    this.seatId.set(null);
+    this.brief.set(EMPTY_BRIEF);
+    this.committed.set(EMPTY_BRIEF);
+    void this.rest.fetchLlmStatus().then((s) => epoch === this.epoch && this.llm.set(s)).catch(() => undefined);
     try {
-      if (this.mode() === 'create') {
-        const body = {
-          ...(s.personaPresetId === 'custom'
-            ? { customPersona: s.customPersona.trim() }
-            : { personaPreset: s.personaPresetId }),
-          goals,
-          hardConstraints,
-          modelTier: s.modelTier,
+      const [list, roster, mine] = await Promise.all([
+        this.rest.fetchGameList(),
+        this.rest.fetchFactions(gameId),
+        this.me.fetchMyGames().catch(() => null),
+      ]);
+      if (epoch !== this.epoch) return;
+      const game = list.find((g) => g.gameId === gameId) ?? null;
+      if (!game) {
+        this.loadError.set('This match does not exist (it may have been archived).');
+        return;
+      }
+      this.game.set(game);
+      this.roster.set(roster);
+      const seat = mine?.games.find((g) => g.gameId === gameId)?.seatId ?? null;
+      this.seatId.set(seat);
+      if (seat) {
+        const view = await this.svc.getConfig(`${gameId}:${seat}`);
+        if (epoch !== this.epoch || !view.owner) return;
+        const preset = PERSONA_PRESETS.find((p) => personaMatches(view.persona, p));
+        const brief: Brief = {
+          preset: preset?.id ?? 'custom',
+          customPersona: preset ? '' : (view.persona ?? ''),
+          goals: view.goals.length > 0 ? view.goals : [''],
+          constraints: view.hardConstraints.length > 0 ? view.hardConstraints : [''],
+          tier: view.modelTier ?? 'SMALL',
         };
-        const res: AttachFactionResponse = await this.svc.attach(
-          s.gameId.trim(),
-          body,
-        );
-        this.attachedFactionId.set(res.factionId);
-        this.mode.set('edit');
-        this.successMsg.set(
-          `Sovereign attached — faction ID: ${res.factionId} (seat ${res.seatId})`,
-        );
-      } else {
-        const factionId = this.attachedFactionId();
-        if (!factionId) throw new Error('No faction ID loaded for edit.');
-        const patch = {
-          ...(s.personaPresetId === 'custom'
-            ? { customPersona: s.customPersona.trim() }
-            : {}),
-          goals,
-          hardConstraints,
-          modelTier: s.modelTier,
-        };
-        await this.svc.updateDirectives(factionId, patch);
-        this.successMsg.set('Directives saved.');
+        this.brief.set(brief);
+        this.committed.set(brief);
       }
     } catch (err) {
-      if (err instanceof DirectivesLockedException) {
-        this.lockedWhileRunning.set(true);
+      if (epoch === this.epoch) {
+        this.loadError.set(
+          (err as { status?: number })?.status === 404
+            ? 'This match does not exist (it may have been archived).'
+            : problemMessage(err, 'Cannot reach the game server.'),
+        );
+      }
+    }
+  }
+
+  private async refreshPublic(): Promise<void> {
+    const id = this.gameId();
+    if (!id || this.loadError()) return;
+    const epoch = this.epoch;
+    try {
+      const [list, roster] = await Promise.all([this.rest.fetchGameList(), this.rest.fetchFactions(id)]);
+      if (epoch !== this.epoch) return;
+      const game = list.find((g) => g.gameId === id);
+      if (game) this.game.set(game);
+      this.roster.set(roster);
+      if (game && game.status !== 'RUNNING') this.serverLocked.set(false);
+    } catch {
+      // keep the last known state; the next poll retries
+    }
+  }
+
+  patch(p: Partial<Brief>): void {
+    this.brief.update((b) => ({ ...b, ...p }));
+    this.saved.set(false);
+    this.error.set(null);
+  }
+  setEntry(key: 'goals' | 'constraints', i: number, value: string): void {
+    this.patch({ [key]: this.brief()[key].map((v, j) => (j === i ? value : v)) });
+  }
+  addEntry(key: 'goals' | 'constraints'): void {
+    if (this.brief()[key].length < MAX_LIST_ENTRIES) this.patch({ [key]: [...this.brief()[key], ''] });
+  }
+  removeEntry(key: 'goals' | 'constraints', i: number): void {
+    const next = this.brief()[key].filter((_, j) => j !== i);
+    this.patch({ [key]: next.length > 0 ? next : [''] });
+  }
+  revert(): void {
+    this.brief.set(this.committed());
+    this.error.set(null);
+  }
+
+  async save(e?: Event): Promise<void> {
+    e?.preventDefault();
+    this.touched.set(true);
+    if (this.readOnly() || this.saving() || Object.keys(this.errors()).length > 0) return;
+    const gameId = this.gameId();
+    const next = this.brief();
+    const before = this.committed();
+    const seatBefore = this.seatId();
+    // Optimistic: show the saved state now, roll back if the server refuses.
+    this.committed.set(next);
+    this.saved.set(true);
+    this.saving.set(true);
+    this.error.set(null);
+    try {
+      const res = await this.svc.attach(gameId, toRequest(next));
+      this.seatId.set(res.seatId);
+      void this.me.fetchMyGames().catch(() => undefined);
+      void this.refreshPublic();
+    } catch (err) {
+      this.committed.set(before);
+      this.seatId.set(seatBefore);
+      this.saved.set(false);
+      const status = (err as { status?: number })?.status;
+      if (status === 409) {
+        this.serverLocked.set(true);
+        this.error.set('The match is running, so the brief is locked. Pause the match to change it.');
+      } else if (status === 403) {
+        this.error.set('No seat is free in this match.');
+      } else if (status === 401) {
+        this.error.set('Your session expired. Sign in again to save.');
       } else {
-        const msg =
-          err instanceof Error ? err.message : 'An unexpected error occurred.';
-        this.errorMsg.set(msg);
+        this.error.set(problemMessage(err, 'The brief could not be saved. Check your connection and try again.'));
       }
     } finally {
-      this.submitting.set(false);
+      this.saving.set(false);
+    }
+  }
+
+  /** Owners may pause their match to unlock the brief. */
+  async pause(): Promise<void> {
+    this.busy.set(true);
+    try {
+      this.game.set(await this.rest.pauseGame(this.gameId()));
+      this.serverLocked.set(false);
+      this.error.set(null);
+    } catch (err) {
+      this.error.set(`Could not pause the match: ${problemMessage(err)}`);
+    } finally {
+      this.busy.set(false);
     }
   }
 }
 
+/** The server stores a preset as its expanded persona text; map it back. */
+function personaMatches(persona: string | null, p: PersonaPreset): boolean {
+  if (!persona) return false;
+  const tail = p.description.toLowerCase().replace(/\.$/, '');
+  const text = persona.toLowerCase();
+  return text === p.id || text.includes(tail.slice(0, 40));
+}

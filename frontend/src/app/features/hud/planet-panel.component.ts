@@ -78,7 +78,7 @@ import { SelectionStore } from '../../stores/selection.store';
       border-bottom: 1px solid var(--sc-border);
     }
     .panel-title {
-      font: 400 10px/1 var(--din-body);
+      font: 400 12px/1 var(--din-body);
       text-transform: uppercase;
       letter-spacing: 1.6px;
       color: var(--sc-text-dim);
@@ -103,12 +103,12 @@ import { SelectionStore } from '../../stores/selection.store';
     }
     .planet-biome {
       padding: 0 12px 6px;
-      font: 400 11px/1 var(--din-body);
+      font: 400 12px/1 var(--din-body);
       color: var(--sc-text-faint);
     }
     .section-label {
       padding: 6px 12px 3px;
-      font: 400 10px/1 var(--din-body);
+      font: 400 12px/1 var(--din-body);
       text-transform: uppercase;
       letter-spacing: 1.6px;
       color: var(--sc-text-dim);
@@ -135,7 +135,7 @@ import { SelectionStore } from '../../stores/selection.store';
       border-color: rgba(95, 214, 164, 0.5);
     }
     .slot-label {
-      font: 400 10px/1 var(--din-body);
+      font: 400 12px/1 var(--din-body);
       color: var(--sc-text-faint);
       font-variant-numeric: tabular-nums;
     }
@@ -143,18 +143,18 @@ import { SelectionStore } from '../../stores/selection.store';
       padding: 4px 12px 8px;
     }
     .action-hint {
-      font: 400 11px/1.4 var(--din-body);
+      font: 400 12px/1.4 var(--din-body);
       color: var(--sc-text-dim);
     }
     .action-note {
       margin-top: 3px;
-      font: 400 10px/1.4 var(--din-body);
+      font: 400 12px/1.4 var(--din-body);
       color: var(--sc-text-faint);
       font-style: italic;
     }
     .biome-desc {
       padding: 2px 12px 10px;
-      font: 400 10px/1.5 var(--din-body);
+      font: 400 12px/1.5 var(--din-body);
       color: var(--sc-text-faint);
     }
   `],

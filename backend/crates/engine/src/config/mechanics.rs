@@ -41,6 +41,10 @@ pub struct Shipyard {
     /// Hulls one system's shipyard works on at once (`>= 1`).
     #[serde(default = "Shipyard::default_max_queue")]
     pub max_queue_per_system: i32,
+    /// Fleets one faction may field (`>= 1`). At the cap a finished hull can
+    /// only join a fleet parked at its shipyard; otherwise it waits in dock.
+    #[serde(default = "Shipyard::default_max_fleets")]
+    pub max_fleets_per_faction: i32,
 }
 
 canonical_record!(Shipyard as "Shipyard" {
@@ -49,11 +53,16 @@ canonical_record!(Shipyard as "Shipyard" {
     fallback_cost => "fallbackCost",
     fallback_build_ticks => "fallbackBuildTicks",
     max_queue_per_system => "maxQueuePerSystem",
+    max_fleets_per_faction => "maxFleetsPerFaction",
 });
 
 impl Shipyard {
     const fn default_fallback_cost() -> ResourceBundle {
         ResourceBundle::new(10.0, 50.0, 0.0, 0.0, 0.0)
+    }
+
+    const fn default_max_fleets() -> i32 {
+        12
     }
 
     const fn default_fallback_build_ticks() -> i32 {
@@ -97,6 +106,9 @@ impl Shipyard {
         if self.max_queue_per_system < 1 {
             return Some("shipyard.maxQueuePerSystem must be >= 1".to_owned());
         }
+        if self.max_fleets_per_faction < 1 {
+            return Some("shipyard.maxFleetsPerFaction must be >= 1".to_owned());
+        }
         None
     }
 }
@@ -109,6 +121,7 @@ impl Default for Shipyard {
             fallback_cost: Self::default_fallback_cost(),
             fallback_build_ticks: Self::default_fallback_build_ticks(),
             max_queue_per_system: Self::default_max_queue(),
+            max_fleets_per_faction: Self::default_max_fleets(),
         }
     }
 }
@@ -351,12 +364,31 @@ pub struct Colonisation {
     /// it reaches its cap (`>= 0`; 0 restores the proportional-only growth).
     #[serde(default = "Colonisation::default_min_growth")]
     pub min_growth_per_tick: i64,
+    /// What every owned system yields per tick whatever is built there: the
+    /// settlers' subsistence output (zero when omitted). It is what lets a
+    /// faction with no building yet afford its first one.
+    #[serde(default)]
+    pub system_base_yield: ResourceBundle,
+    /// Energy, Minerals and Food a faction can store per owned system
+    /// (`>= 0`; 0, the default when omitted, means unlimited). Production
+    /// that would lift a stockpile above `storagePerSystem x owned systems`
+    /// is lost; trade, tribute and plunder are never capped.
+    #[serde(default)]
+    pub storage_per_system: f64,
+    /// How much dearer each further colony is: founding one costs
+    /// `cost x (1 + costGrowthPerSystem x (owned systems - 1))` (`>= 0`; 0,
+    /// the default when omitted, keeps the flat cost).
+    #[serde(default)]
+    pub cost_growth_per_system: f64,
 }
 
 canonical_record!(Colonisation as "Colonisation" {
     cost => "cost",
     starter_population => "starterPopulation",
     min_growth_per_tick => "minGrowthPerTick",
+    system_base_yield => "systemBaseYield",
+    storage_per_system => "storagePerSystem",
+    cost_growth_per_system => "costGrowthPerSystem",
 });
 
 impl Colonisation {
@@ -376,6 +408,15 @@ impl Colonisation {
         if !non_negative_bundle(self.cost) {
             return Some("colonisation.cost must be finite amounts >= 0".to_owned());
         }
+        if !non_negative_bundle(self.system_base_yield) {
+            return Some("colonisation.systemBaseYield must be finite amounts >= 0".to_owned());
+        }
+        if !self.storage_per_system.is_finite() || self.storage_per_system < 0.0 {
+            return Some("colonisation.storagePerSystem must be finite and >= 0".to_owned());
+        }
+        if !self.cost_growth_per_system.is_finite() || self.cost_growth_per_system < 0.0 {
+            return Some("colonisation.costGrowthPerSystem must be finite and >= 0".to_owned());
+        }
         if self.starter_population < 0 || self.min_growth_per_tick < 0 {
             return Some(
                 "colonisation.starterPopulation and colonisation.minGrowthPerTick must be >= 0"
@@ -383,6 +424,17 @@ impl Colonisation {
             );
         }
         None
+    }
+}
+
+impl Colonisation {
+    /// What founding a colony costs a faction that already owns
+    /// `owned_systems` systems.
+    #[must_use]
+    pub fn cost_for(&self, owned_systems: usize) -> ResourceBundle {
+        let further = u32::try_from(owned_systems.saturating_sub(1)).unwrap_or(u32::MAX);
+        self.cost
+            .scale(1.0 + self.cost_growth_per_system * f64::from(further))
     }
 }
 
@@ -396,6 +448,9 @@ impl Colonisation {
             cost: ResourceBundle::ZERO,
             starter_population: 0,
             min_growth_per_tick: 0,
+            system_base_yield: ResourceBundle::ZERO,
+            storage_per_system: 0.0,
+            cost_growth_per_system: 0.0,
         }
     }
 }
@@ -406,6 +461,9 @@ impl Default for Colonisation {
             cost: Self::default_cost(),
             starter_population: Self::default_starter_population(),
             min_growth_per_tick: Self::default_min_growth(),
+            system_base_yield: ResourceBundle::ZERO,
+            storage_per_system: 0.0,
+            cost_growth_per_system: 0.0,
         }
     }
 }

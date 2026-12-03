@@ -2,6 +2,7 @@ import { Injectable, inject } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { DemoModeService } from '../../services/demo-mode.service';
 import type { WorldBbox } from '../../stores';
+import { SMALL_SHAPE, shapeForRMax, type GalaxyShape } from './catalog-generator';
 import {
   normalizeBrightness,
   normalizeSize,
@@ -16,8 +17,14 @@ import {
  * their payloads into the renderer decoupled RenderStar / RenderAggregate
  * inputs.
  *
- *   GET /api/galaxy/{seed}/tile/{level}/{x}/{y}
- *     to AggregateTile (levels 0..2)  |  StarListTile (levels 3..MAX_LEVEL)
+ *   GET /api/galaxy/{seed}/tile/{level}/{x}/{y}[?shape=medium|large|colossal]
+ *     to AggregateTile (levels below the shape's first star-list level)
+ *      | StarListTile (from it down to MAX_LEVEL)
+ *
+ * The galaxy SHAPE (size class) decides where that boundary is: level 3 for the
+ * small galaxy, level 14 for the billion-star `colossal` one (GalaxyShape in
+ * catalog-generator.ts). Everything here is bounded by the screen — tiles per
+ * view, cache entries, requests in flight — never by the galaxy's star count.
  *
  * Caching (E8-05): the endpoint sends Cache-Control immutable + ETag, so the
  * browser HTTP cache de-dupes repeat fetches across reloads. On top of that we
@@ -85,6 +92,8 @@ export interface ColorStatsDto {
   readonly avgDensity: number;
   readonly peakDensity: number;
   readonly sampleCount: number;
+  /** Estimated stars in the footprint (schema 3; the footprint is never counted). */
+  readonly estimatedStars?: number;
 }
 
 export interface AggregateTileDto {
@@ -92,8 +101,17 @@ export interface AggregateTileDto {
   readonly level: number;
   readonly x: number;
   readonly y: number;
+  /** Galaxy shape name (schema 3). */
+  readonly shape?: string;
   readonly bbox: TileBbox;
   readonly impostors: readonly ImpostorDto[];
+  /**
+   * Representative stars (schema 3): a bounded sample of REAL catalog stars of
+   * the footprint, brightest first (<= 128). The sample lattice is nested
+   * between levels, so these stars persist as the camera zooms in — the
+   * aggregate → star-list hand-off only ever adds stars.
+   */
+  readonly stars?: readonly StarDto[];
   readonly colorStats: ColorStatsDto;
   readonly schemaVersion: number;
 }
@@ -143,8 +161,8 @@ export function tileSide(level: number, rMax: number): number {
   return (2 * rMax) / tilesPerAxis(level);
 }
 
-export function isStarListLevel(level: number): boolean {
-  return level >= TILE_STAR_LIST_MIN_LEVEL;
+export function isStarListLevel(level: number, shape: GalaxyShape = SMALL_SHAPE): boolean {
+  return level >= shape.starListMinLevel;
 }
 
 /**
@@ -273,25 +291,34 @@ export function tileRangeCount(r: TileRange): number {
 
 /**
  * The level actually fetched for a viewport: the nominal zoom level, coarsened
- * (never below the first star-list level) until the covering tile set fits in
- * MAX_TILES_PER_VIEW.
+ * until the covering tile set fits in MAX_TILES_PER_VIEW.
  *
  * The nominal level is chosen from zoom alone, so on a wide / high-resolution
  * viewport its covering set can be several hundred tiles. Truncating that set
  * at the cap (the old behaviour) silently dropped the bottom rows of the screen.
- * A star-list tile carries every star inside its bbox at any level >= 3, so a
- * coarser level shows the same stars with fewer, larger requests — bounded
- * requests per view without holes. Aggregate levels (< 3) are never substituted
- * for star-list levels, so the aggregate -> star transition is unchanged.
+ *
+ * Two regimes, both bounded by the SCREEN and never by the galaxy:
+ *  - star-list levels: a star-list tile carries every star inside its bbox, so
+ *    a coarser star-list level shows the same stars with fewer, larger requests;
+ *  - aggregate levels (a billion-star galaxy has 14 of them): a coarser
+ *    aggregate level is the same glow + a sparser representative-star sample.
+ * A star-list level is only traded for an aggregate one when even the FIRST
+ * star-list level of the shape would exceed the budget (a very large viewport):
+ * detail then resolves one zoom step later instead of dropping tiles.
  */
-export function effectiveTileLevel(bbox: WorldBbox, level: number, rMax: number): number {
+export function effectiveTileLevel(
+  bbox: WorldBbox,
+  level: number,
+  rMax: number,
+  shape: GalaxyShape = shapeForRMax(rMax),
+): number {
   let lvl = level;
-  while (
-    lvl > TILE_STAR_LIST_MIN_LEVEL &&
-    tileRangeCount(tileRangeForBbox(bbox, lvl, rMax)) > MAX_TILES_PER_VIEW
-  ) {
+  while (lvl > 0 && tileRangeCount(tileRangeForBbox(bbox, lvl, rMax)) > MAX_TILES_PER_VIEW) {
     lvl--;
   }
+  // (For the small galaxy this never leaves the star-list levels: its first
+  // star-list level, 3, has 64 tiles in total — exactly the budget.)
+  void shape;
   return lvl;
 }
 
@@ -315,9 +342,14 @@ export function tilesForBbox(bbox: WorldBbox, level: number, rMax: number): Tile
   return out;
 }
 
-/** Stable cache/quadkey string for a tile address under a seed. */
-export function tileKey(seed: string, a: TileAddress): string {
-  return `${seed}/${a.level}/${a.x}/${a.y}`;
+/**
+ * Stable cache/quadkey string for a tile address under a seed and shape. The
+ * shape is part of the key (the same address in two shapes is two unrelated
+ * tiles); `small` keeps the historical shape-less spelling.
+ */
+export function tileKey(seed: string, a: TileAddress, shape: GalaxyShape = SMALL_SHAPE): string {
+  const prefix = shape === SMALL_SHAPE ? seed : `${seed}@${shape.name}`;
+  return `${prefix}/${a.level}/${a.x}/${a.y}`;
 }
 
 /** Rejection reason for a tile request cancelled because it left the viewport. */
@@ -340,8 +372,13 @@ export function isTilePayload(v: unknown): v is TilePayloadDto {
   );
 }
 
-export function tileUrl(seed: string, addr: TileAddress): string {
-  return `/api/galaxy/${encodeURIComponent(seed)}/tile/${addr.level}/${addr.x}/${addr.y}`;
+/**
+ * The tile URL. The small galaxy keeps the original shape-less URL (one cache
+ * key per tile, unchanged); every other shape is selected with `?shape=`.
+ */
+export function tileUrl(seed: string, addr: TileAddress, shape: GalaxyShape = SMALL_SHAPE): string {
+  const base = `/api/galaxy/${encodeURIComponent(seed)}/tile/${addr.level}/${addr.x}/${addr.y}`;
+  return shape === SMALL_SHAPE ? base : `${base}?shape=${shape.name}`;
 }
 
 // Render-input mapping (pure, exported for tests)
@@ -381,8 +418,8 @@ export class TileService {
   /** Cancel handles for requests still on the wire, keyed like the cache. */
   private readonly inFlight = new Map<string, () => void>();
 
-  private key(seed: string, a: TileAddress): string {
-    return tileKey(seed, a);
+  private key(seed: string, a: TileAddress, shape: GalaxyShape = SMALL_SHAPE): string {
+    return tileKey(seed, a, shape);
   }
 
   /** Mark a key most-recently-used (move to the end of the Map order). */
@@ -404,8 +441,14 @@ export class TileService {
   }
 
   /** Whether an address is currently cached (in-flight or resolved). For tests. */
-  hasCached(seed: string, addr: TileAddress): boolean {
-    return this.cache.has(this.key(seed, addr));
+  hasCached(seed: string, addr: TileAddress, shape: GalaxyShape = SMALL_SHAPE): boolean {
+    return this.cache.has(this.key(seed, addr, shape));
+  }
+
+  private started = 0;
+  /** Tile HTTP requests started since construction (diagnostics). */
+  get requestsStarted(): number {
+    return this.started;
   }
 
   /** Current LRU occupancy — bounded by TILE_CACHE_CAPACITY. For tests/diagnostics. */
@@ -418,24 +461,29 @@ export class TileService {
     return this.inFlight.size;
   }
 
-  fetchTile(seed: string, addr: TileAddress): Promise<TilePayloadDto> {
+  fetchTile(
+    seed: string,
+    addr: TileAddress,
+    shape: GalaxyShape = SMALL_SHAPE,
+  ): Promise<TilePayloadDto> {
     // Offline/demo galaxy: synthesise the tile from the in-process demo world
     // instead of hitting the backend, so the renderer has stars (and active
     // systems) with zero network. No-op when demo mode is inactive.
-    if (this.demo.isActive()) {
+    if (this.demo.isActive() && shape === SMALL_SHAPE) {
       const local = this.demo.localTile(seed, addr);
       if (local) {
         return Promise.resolve(local);
       }
     }
-    const k = this.key(seed, addr);
+    const k = this.key(seed, addr, shape);
     const hit = this.cache.get(k);
     if (hit) {
       // Cache HIT: refresh recency, return the same promise (no HTTP).
       this.touch(k, hit);
       return hit;
     }
-    const url = tileUrl(seed, addr);
+    const url = tileUrl(seed, addr, shape);
+    this.started++;
     const p: Promise<TilePayloadDto> = new Promise<TilePayloadDto>((resolve, reject) => {
       // Bookkeeping is released synchronously (and only if this request still
       // owns the key) so a cancel followed by an immediate re-request of the
@@ -508,8 +556,9 @@ export class TileService {
   async fetchAddresses(
     seed: string,
     addrs: readonly TileAddress[],
+    shape: GalaxyShape = SMALL_SHAPE,
   ): Promise<{ payloads: TilePayloadDto[]; failed: number }> {
-    const settled = await Promise.allSettled(addrs.map((a) => this.fetchTile(seed, a)));
+    const settled = await Promise.allSettled(addrs.map((a) => this.fetchTile(seed, a, shape)));
     const payloads: TilePayloadDto[] = [];
     let failed = 0;
     for (const r of settled) {

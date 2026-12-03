@@ -31,8 +31,9 @@ use stellar_engine::map::LaneNetwork;
 use stellar_engine::resolve::{PublicEvent, Resolver, SubmittedAction, victory};
 use stellar_engine::rng::{DeterministicRng, SaltDomain, rng};
 use stellar_engine::state::{
-    BuildingType, FactionId, FleetId, GameState, GameStatus, MarketOrderId, PhysicalResource,
-    PlanetId, ResourceBundle, RouteId, RouteKind, SystemId, TechId, TreatyId, TreatyType,
+    BuildingType, FactionId, FleetId, GameState, GameStatus, MarketOrderId, MarketSide,
+    PhysicalResource, PlanetId, ResourceBundle, RouteId, RouteKind, SystemId, TechId, TreatyId,
+    TreatyType,
 };
 use stellar_engine::testkit::replay;
 use stellar_engine::validation::validator::validate;
@@ -183,7 +184,13 @@ impl Gen<'_> {
     }
 
     fn offer(&mut self) -> MarketOrderId {
-        let ids: Vec<MarketOrderId> = self.state.market_orders.keys().cloned().collect();
+        let ids: Vec<MarketOrderId> = self
+            .state
+            .market_orders
+            .keys()
+            .chain(self.state.trade_offers.keys())
+            .cloned()
+            .collect();
         self.pick(&ids, MarketOrderId::new("ghost-offer"))
     }
 
@@ -270,7 +277,7 @@ impl Gen<'_> {
     }
 
     fn action(&mut self, actor: &FactionId) -> Action {
-        match self.below(26) {
+        match self.below(28) {
             0 => Action::Explore {
                 target_system: self.system(),
             },
@@ -339,7 +346,28 @@ impl Gen<'_> {
                 resources: (0..self.below(3))
                     .map(|_| PhysicalResource::ALL[self.below(4)])
                     .collect(),
-                volume: self.amount(),
+                // Usually a volume a route may carry, sometimes anything.
+                volume: if self.chance(0.7) {
+                    1.0 + self.rng.next_double() * 8.0
+                } else {
+                    self.amount()
+                },
+            },
+            26 | 27 => Action::PlaceOrder {
+                hub: self.system(),
+                side: if self.chance(0.5) {
+                    MarketSide::Buy
+                } else {
+                    MarketSide::Sell
+                },
+                resource: PhysicalResource::ALL[self.below(4)],
+                quantity: self.amount(),
+                price: if self.chance(0.8) {
+                    self.rng.next_double() * 3.0
+                } else {
+                    self.amount()
+                },
+                expires_in: self.chance(0.5).then(|| self.small_int()),
             },
             12 => Action::SendMessage {
                 to: self.faction(),
@@ -478,10 +506,13 @@ fn physical_sum(b: ResourceBundle) -> f64 {
     b.energy + b.minerals + b.food + b.tech
 }
 
-/// Size limits that hold for any reachable state of `initial`'s world: the
-/// resolver creates no fleet, route or order, and at most one live treaty per
-/// pair and type (plus the ones that ended this tick or last).
+/// Size limits that hold for any reachable state of `initial`'s world: every
+/// collection the resolver can add to is capped per faction or per system by
+/// the profile, and there is at most one live treaty per pair and type (plus
+/// the ones that ended this tick or last).
 struct Bounds {
+    builds: usize,
+    offers: usize,
     fleets: usize,
     routes: usize,
     orders: usize,
@@ -491,13 +522,30 @@ struct Bounds {
 }
 
 impl Bounds {
-    fn of(initial: &GameState) -> Self {
+    fn of(initial: &GameState, profile: &BalanceProfile) -> Self {
         let n = initial.factions.len();
         let pairs = n * n.saturating_sub(1) / 2;
+        let cap = |v: i32| usize::try_from(v).unwrap_or(0);
+        let systems = initial.systems.len();
+        // Every planet slot could hold a market hub.
+        let slots: usize = initial
+            .systems
+            .values()
+            .flat_map(|s| s.planets.iter())
+            .map(|p| usize::try_from(p.slots_total).unwrap_or(0))
+            .sum();
         Self {
-            fleets: initial.fleets.len(),
-            routes: initial.routes.len(),
-            orders: initial.market_orders.len(),
+            builds: systems * cap(profile.shipyard.max_queue_per_system) * n.max(1),
+            offers: n * cap(profile.trade.max_open_offers_per_faction),
+            // A faction over the cap keeps the fleets it started with; a
+            // hull founds a new fleet only below the cap.
+            fleets: initial.fleets.len() + n * cap(profile.shipyard.max_fleets_per_faction),
+            routes: initial.routes.len()
+                + n * cap(profile.routes.base_routes_per_faction)
+                + slots * cap(profile.routes.routes_per_market_hub),
+            // Live orders are capped per faction; closed ones linger one tick.
+            orders: initial.market_orders.len()
+                + 2 * n * cap(profile.trade.max_open_orders_per_faction),
             treaties: initial.treaties.len() + pairs * TreatyType::ALL.len() * 3,
             wars: pairs,
             systems: initial.systems.len(),
@@ -507,6 +555,15 @@ impl Bounds {
     fn check(&self, state: &GameState, ctx: &str) {
         assert!(state.fleets.len() <= self.fleets, "{ctx}: fleets grew");
         assert!(state.routes.len() <= self.routes, "{ctx}: routes grew");
+        assert!(
+            state.ship_builds.len() <= self.builds,
+            "{ctx}: ship builds grew"
+        );
+        assert!(
+            state.trade_offers.len() <= self.offers,
+            "{ctx}: offers grew"
+        );
+        assert!(state.victory_holds.len() <= 2, "{ctx}: victory holds grew");
         assert!(
             state.market_orders.len() <= self.orders,
             "{ctx}: orders grew"
@@ -703,7 +760,7 @@ fn checked_tick(
 #[test]
 fn validated_random_batches_keep_every_invariant_and_replay_identically() {
     for world in worlds() {
-        let bounds = Bounds::of(&world.state);
+        let bounds = Bounds::of(&world.state, &world.profile);
         let mut milestones = Milestones::default();
         let mut state = world.state.clone();
         let mut log: Vec<Vec<SubmittedAction>> = Vec::with_capacity(TICKS);
@@ -759,7 +816,7 @@ fn validated_random_batches_keep_every_invariant_and_replay_identically() {
 #[test]
 fn unvalidated_random_batches_never_panic_or_corrupt_the_state() {
     for world in worlds() {
-        let bounds = Bounds::of(&world.state);
+        let bounds = Bounds::of(&world.state, &world.profile);
         let mut milestones = Milestones::default();
         let mut state = world.state.clone();
         for _ in 0..RAW_TICKS {

@@ -1,6 +1,7 @@
 import { Injectable, inject, signal } from '@angular/core';
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { firstValueFrom } from 'rxjs';
+import type { OverlayResyncDto } from './stomp-client.service';
 
 /**
  * REST client for match-level public endpoints (E6-01, E11-07).
@@ -19,6 +20,13 @@ import { firstValueFrom } from 'rxjs';
 // Types matching the REST API spec (docs/specs/rest-api.md)
 // ---------------------------------------------------------------------------
 
+/**
+ * Half-extent of the default overlay bbox: the radius of the largest galaxy
+ * shape, so the snapshot covers the whole galaxy whatever its size. The overlay
+ * is bounded by the match's active systems, never by the bbox.
+ */
+export const OVERLAY_WHOLE_GALAXY = 2_048_000;
+
 export interface GameSummary {
   readonly gameId: string;
   /** Galaxy seed. A JSON number on the wire (a 64-bit long server-side). */
@@ -28,6 +36,25 @@ export interface GameSummary {
   readonly balanceProfile: string;
   /** Seat ids in faction order, e.g. `["faction-1", "faction-2"]`. */
   readonly factions: readonly string[];
+  /** Neutral-space size (`SMALL` | `MEDIUM` | `LARGE`). */
+  readonly size?: string;
+  /** Galaxy shape name — the `shape` of this match's tile URLs. */
+  readonly galaxyShape?: string;
+  /** The galaxy's geometry (absent from servers that predate galaxy shapes). */
+  readonly galaxy?: GalaxyGeometry;
+}
+
+/** `GameSummary.galaxy`: everything a client needs to navigate the galaxy. */
+export interface GalaxyGeometry {
+  /** `small` | `medium` | `large` | `colossal`. */
+  readonly shape: string;
+  /** Galactic radius in world units; the galaxy square is `[-rMax, rMax]²`. */
+  readonly rMax: number;
+  /** First tile level served as a star list (coarser levels are aggregates). */
+  readonly starListMinLevel: number;
+  readonly maxLevel: number;
+  /** Expected number of stars in the whole galaxy. */
+  readonly expectedStars: number;
 }
 
 export interface LeaderboardEntry {
@@ -62,6 +89,59 @@ export interface EventsPage {
  * `seats` is a per-seat agent-type token list from the closed whitelist
  * SCRIPTED | AGGRESSIVE | LLM; length must equal factionCount when provided.
  */
+/** One seat of a match (`GET /api/games/{id}/factions`). Public by construction. */
+export interface FactionRow {
+  readonly factionId: string;
+  readonly name: string;
+  readonly tint: string;
+  readonly seatType: string;
+  readonly status: string;
+  readonly score: number;
+  readonly rank: number;
+  readonly systems: number;
+  readonly configured: boolean;
+}
+
+/** `GET /api/system/llm` — informational provider reachability. */
+export interface LlmStatus {
+  readonly provider: string;
+  readonly reachable: boolean;
+  readonly defaultTier: string;
+}
+
+/** `GET /api/galaxy/{seed}/system/{starId}` — immutable procedural detail. */
+export interface SystemDetailPlanet {
+  readonly orbitIndex: number;
+  readonly biome: string;
+  readonly size: string;
+  readonly groundSlots: number;
+  readonly orbitalSlots: number;
+  readonly baseYields: Readonly<Record<string, number>>;
+}
+export interface SystemDetail {
+  readonly systemId: string;
+  readonly spectral: string;
+  readonly brightness: number;
+  readonly size: number;
+  readonly planets: readonly SystemDetailPlanet[];
+}
+
+/** RFC 9457 problem detail → a sentence fit for the UI. */
+export function problemMessage(err: unknown, fallback = 'The server could not be reached.'): string {
+  if (err instanceof HttpErrorResponse) {
+    const body = err.error as { detail?: unknown; title?: unknown } | null;
+    if (body && typeof body.detail === 'string' && body.detail.length > 0) {
+      return body.detail.slice(0, 300);
+    }
+    if (body && typeof body.title === 'string' && body.title.length > 0) {
+      return `${body.title} (${err.status})`;
+    }
+    if (err.status === 0) return fallback;
+    return `Request failed (${err.status}).`;
+  }
+  return fallback;
+}
+
 export interface CreateGameRequest {
   readonly seed?: number;
   readonly size?: string;
@@ -178,6 +258,68 @@ export class MatchRestClientService {
   async startGame(gameId: string): Promise<GameSummary> {
     return firstValueFrom(
       this.http.post<GameSummary>(`/api/games/${encodeURIComponent(gameId)}/start`, null),
+    );
+  }
+
+  /** POST /api/games/{id}/pause — creator or seat owner only (401/403 otherwise). */
+  async pauseGame(gameId: string): Promise<GameSummary> {
+    return firstValueFrom(
+      this.http.post<GameSummary>(`/api/games/${encodeURIComponent(gameId)}/pause`, null),
+    );
+  }
+
+  /** POST /api/games/{id}/resume — creator or seat owner only. */
+  async resumeGame(gameId: string): Promise<GameSummary> {
+    return firstValueFrom(
+      this.http.post<GameSummary>(`/api/games/${encodeURIComponent(gameId)}/resume`, null),
+    );
+  }
+
+  /** GET /api/games/{id}/factions — the public seat roster (names, tints, scores). */
+  async fetchFactions(gameId: string): Promise<readonly FactionRow[]> {
+    const rows = await firstValueFrom(
+      this.http.get<FactionRow[]>(`/api/games/${encodeURIComponent(gameId)}/factions`),
+    );
+    return Array.isArray(rows) ? rows : [];
+  }
+
+  /**
+   * GET /api/galaxy/{gameId}/overlay — full public snapshot of the bounded
+   * active-system set over the whole galaxy square (never the catalog).
+   */
+  async fetchOverlay(gameId: string, rMax = OVERLAY_WHOLE_GALAXY): Promise<OverlayResyncDto> {
+    const bbox = encodeURIComponent(`${-rMax},${-rMax},${rMax},${rMax}`);
+    return firstValueFrom(
+      this.http.get<OverlayResyncDto>(
+        `/api/galaxy/${encodeURIComponent(gameId)}/overlay?bbox=${bbox}&sinceTick=0`,
+      ),
+    );
+  }
+
+  /** GET /api/system/llm — is the configured LLM provider reachable? */
+  async fetchLlmStatus(): Promise<LlmStatus> {
+    return firstValueFrom(this.http.get<LlmStatus>('/api/system/llm'));
+  }
+
+  /**
+   * GET /api/games/{id}/state?requester={seatId} — the caller's own fog-filtered
+   * WorldView (401/403 unless the caller owns that seat). Returned raw; the
+   * OwnerViewStore parses it.
+   */
+  async fetchOwnerView(gameId: string, seatId: string): Promise<unknown> {
+    return firstValueFrom(
+      this.http.get<unknown>(
+        `/api/games/${encodeURIComponent(gameId)}/state?requester=${encodeURIComponent(seatId)}`,
+      ),
+    );
+  }
+
+  /** GET /api/galaxy/{seed}/system/{starId} — immutable, cacheable detail. */
+  async fetchSystemDetail(gameSeed: string | number, starId: string): Promise<SystemDetail> {
+    return firstValueFrom(
+      this.http.get<SystemDetail>(
+        `/api/galaxy/${encodeURIComponent(String(gameSeed))}/system/${encodeURIComponent(starId)}`,
+      ),
     );
   }
 

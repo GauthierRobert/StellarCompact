@@ -35,6 +35,7 @@ macro_rules! on_both_stores {
 on_both_stores!(
     create_returns_the_summary_and_is_deterministic_in_the_seed,
     create_without_a_body_uses_the_defaults,
+    games_carry_their_galaxy_shape,
     create_validates_its_input,
     create_requires_login_and_reads_require_none,
     list_is_newest_first_and_filters_by_status,
@@ -116,6 +117,80 @@ async fn create_without_a_body_uses_the_defaults(app: App) {
         other["gameSeed"], created["gameSeed"],
         "seeds come from the OS RNG"
     );
+}
+
+async fn games_carry_their_galaxy_shape(app: App) {
+    // Default: the small galaxy, described in full so a client needs no table of shapes.
+    let small = app
+        .post("alice", "/api/games", &json!({ "seed": 7 }))
+        .await
+        .ok(StatusCode::CREATED);
+    assert_eq!(small["galaxyShape"], "small");
+    assert_eq!(small["size"], "SMALL");
+    assert_eq!(
+        small["galaxy"],
+        json!({ "shape": "small", "rMax": 1000.0, "starListMinLevel": 3, "maxLevel": 20,
+                "expectedStars": 683.2 })
+    );
+
+    let body = json!({ "seed": 7, "factionCount": 4, "galaxyShape": "colossal", "size": "LARGE" });
+    let created = app
+        .post("alice", "/api/games", &body)
+        .await
+        .ok(StatusCode::CREATED);
+    assert_eq!(created["galaxyShape"], "colossal");
+    assert_eq!(created["size"], "LARGE");
+    assert_eq!(created["galaxy"]["rMax"], json!(2_048_000.0));
+    assert_eq!(created["galaxy"]["starListMinLevel"], json!(14));
+    assert!(created["galaxy"]["expectedStars"].as_f64().expect("count") > 1e9);
+    let id = created["gameId"].as_str().expect("id").to_owned();
+
+    // The shape is stored with the match: the head and the listing report it.
+    let head = app
+        .get(&format!("/api/games/{id}"))
+        .await
+        .ok(StatusCode::OK);
+    assert_eq!(head["galaxyShape"], "colossal");
+    assert_eq!(head["galaxy"], created["galaxy"]);
+    let listed = app.get("/api/games").await.ok(StatusCode::OK);
+    let row = listed
+        .as_array()
+        .expect("games")
+        .iter()
+        .find(|g| g["gameId"] == json!(id))
+        .expect("listed");
+    assert_eq!(row["galaxyShape"], "colossal");
+
+    // The match is laid out in a bounded region of the huge galaxy, away from the origin
+    // block the small galaxy uses, with the usual handful of active systems.
+    let overlay = app
+        .get(&format!("/api/galaxy/{id}/overlay?bbox=-1e9,-1e9,1e9,1e9"))
+        .await
+        .ok(StatusCode::OK);
+    let systems = overlay["systems"].as_array().expect("systems");
+    assert_eq!(systems.len(), 4 + 12);
+
+    // Same inputs, same opening; a different shape is a different match.
+    let again = app.create("alice", &body).await;
+    let other = app
+        .get(&format!(
+            "/api/galaxy/{again}/overlay?bbox=-1e9,-1e9,1e9,1e9"
+        ))
+        .await
+        .ok(StatusCode::OK);
+    assert_eq!(overlay["systems"], other["systems"]);
+
+    for (shape, status) in [
+        ("COLOSSAL", StatusCode::CREATED),
+        (" large ", StatusCode::CREATED),
+        ("", StatusCode::CREATED),
+        ("galactic", StatusCode::BAD_REQUEST),
+    ] {
+        let reply = app
+            .post("alice", "/api/games", &json!({ "galaxyShape": shape }))
+            .await;
+        assert_eq!(reply.status, status, "galaxyShape={shape:?}");
+    }
 }
 
 async fn create_validates_its_input(app: App) {

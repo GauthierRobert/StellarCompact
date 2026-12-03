@@ -31,8 +31,8 @@ use stellar_engine::{
     },
 };
 use stellar_galaxy::{
-    Biome, Cell, GameSeed, HomePlacementConfig, LaneGraph, Star, StarId, home, lane, starfield,
-    system,
+    Biome, Cell, GalaxyShape, GameSeed, HomePlacementConfig, LaneGraph, Star, StarId, hash, home,
+    lane, starfield, system,
 };
 use stellar_orchestrator::{PromotionService, SystemAddress, SystemAdjacency};
 
@@ -45,6 +45,12 @@ pub const MAX_FACTIONS: usize = 8;
 const FIRST_CELL_RADIUS: i32 = 2;
 /// …up to this many rings.
 const CELL_RADIUS_CAP: i32 = 12;
+/// Candidate anchor points drawn for a big galaxy; the densest one hosts the match.
+const ANCHOR_CANDIDATES: u64 = 24;
+/// Anchors are drawn within this fraction of the radius, clear of the rim.
+const ANCHOR_EXTENT: f64 = 0.6;
+/// Hash domain of the anchor draw (never shared with catalog placement).
+const ANCHOR_DOMAIN: u64 = 0x414E_4348_4F52_0001;
 /// Travel time given to a bridge between two parts the lane graph does not connect at all.
 const UNREACHABLE_BRIDGE_TICKS: u32 = 32;
 /// The ship every faction starts with.
@@ -157,8 +163,7 @@ pub fn faction_ids(faction_count: usize) -> Vec<FactionId> {
         .collect()
 }
 
-/// Builds the initial state and scene. Pure and deterministic; CPU-bound (run it on the
-/// blocking pool).
+/// Builds the initial state and scene of a match in the small galaxy; see [`build_in`].
 ///
 /// # Errors
 /// [`BootstrapError`] when the region cannot seat `faction_count` factions.
@@ -168,12 +173,32 @@ pub fn build(
     profile: &BalanceProfile,
     size: GalaxySize,
 ) -> Result<Bootstrap, BootstrapError> {
+    build_in(seed, GalaxyShape::SMALL, faction_count, profile, size)
+}
+
+/// Builds the initial state and scene. Pure and deterministic; CPU-bound (run it on the
+/// blocking pool).
+///
+/// The playable region is a bounded block of cells grown from an anchor cell — the galactic
+/// origin in the small galaxy, a seed-chosen dense spot in a bigger one ([`region_anchor`]).
+/// The catalog is never iterated: whatever the galaxy size, at most
+/// `(CELL_RADIUS_CAP + 1)^2` cells are generated and the active systems stay in the dozens.
+///
+/// # Errors
+/// [`BootstrapError`] when the region cannot seat `faction_count` factions.
+pub fn build_in(
+    seed: i64,
+    shape: GalaxyShape,
+    faction_count: usize,
+    profile: &BalanceProfile,
+    size: GalaxySize,
+) -> Result<Bootstrap, BootstrapError> {
     if !(MIN_FACTIONS..=MAX_FACTIONS).contains(&faction_count) {
         return Err(BootstrapError::FactionCount);
     }
     let game_seed = GameSeed::new(seed);
     let neutral_target = faction_count * size.neutrals_per_faction();
-    let stars = region_stars(game_seed, faction_count, neutral_target)?;
+    let stars = region_stars(game_seed, shape, faction_count, neutral_target)?;
     let graph =
         lane::generate(game_seed, &stars).map_err(|e| BootstrapError::Generation(e.to_string()))?;
     let homes = place_homes(game_seed, &graph, faction_count, profile);
@@ -264,21 +289,50 @@ pub fn build(
     })
 }
 
-/// The stars of the smallest square of cells at the origin that holds enough of them,
-/// ordered by (signed) id.
+/// The cell the playable region grows from.
+///
+/// The small galaxy keeps its historical anchor, the origin. A bigger galaxy draws
+/// [`ANCHOR_CANDIDATES`] points from the seed inside the central
+/// [`ANCHOR_EXTENT`] of the disc and takes the densest (first on a tie) — an arm crest or
+/// the bulge, so the region is as populated as the small galaxy's. Bounded work: a
+/// handful of hashes and density evaluations, no star is generated.
+#[must_use]
+pub fn region_anchor(seed: GameSeed, shape: GalaxyShape) -> Cell {
+    if shape == GalaxyShape::SMALL {
+        return Cell::new(0, 0);
+    }
+    let extent = ANCHOR_EXTENT * shape.r_max();
+    let mut best = (f64::NEG_INFINITY, Cell::new(0, 0));
+    for i in 0..ANCHOR_CANDIDATES {
+        let h = hash::combine([seed.to_bits(), ANCHOR_DOMAIN, shape.id(), i]);
+        let x = (hash::to_unit_f64(hash::combine([h, 1])) * 2.0 - 1.0) * extent;
+        let y = (hash::to_unit_f64(hash::combine([h, 2])) * 2.0 - 1.0) * extent;
+        let density = shape.density_at(x, y);
+        if density > best.0 {
+            best = (density, Cell::containing(x, y));
+        }
+    }
+    best.1
+}
+
+/// The stars of the smallest square of cells at the region anchor that holds enough of
+/// them, ordered by (signed) id.
 fn region_stars(
     seed: GameSeed,
+    shape: GalaxyShape,
     faction_count: usize,
     neutral_target: usize,
 ) -> Result<Vec<Star>, BootstrapError> {
     // Homes, their neutrals, and room for the fairness guard to choose from.
     let needed = faction_count * 2 + neutral_target + 4;
+    let anchor = region_anchor(seed, shape);
     let mut stars = Vec::new();
     for radius in FIRST_CELL_RADIUS..=CELL_RADIUS_CAP {
         stars.clear();
         for cx in 0..=radius {
             for cy in 0..=radius {
-                stars.extend(starfield::generate(seed, Cell::new(cx, cy)));
+                let cell = Cell::new(anchor.x + cx, anchor.y + cy);
+                stars.extend(starfield::cell_stars_in(seed, shape, cell));
             }
         }
         if stars.len() >= needed {
@@ -628,5 +682,89 @@ mod tests {
             build(42, 9, &profile, GalaxySize::Small).unwrap_err(),
             BootstrapError::FactionCount
         );
+    }
+
+    /// Golden: the small bootstrap is exactly what it was before shapes existed.
+    #[test]
+    fn small_shape_is_the_historical_bootstrap() {
+        let profile = profile();
+        for (seed, factions, size) in [
+            (42_i64, 4_usize, GalaxySize::Small),
+            (-7, 6, GalaxySize::Medium),
+            (1, 2, GalaxySize::Large),
+        ] {
+            let a = build(seed, factions, &profile, size).expect("builds");
+            let b = build_in(seed, GalaxyShape::SMALL, factions, &profile, size).expect("builds");
+            assert_eq!(sha256_hex(&a.state), sha256_hex(&b.state));
+            assert_eq!(a.scene.points, b.scene.points);
+        }
+        assert_eq!(
+            region_anchor(GameSeed::new(42), GalaxyShape::SMALL),
+            Cell::new(0, 0)
+        );
+        // The region itself is the pre-shape expression: the square of cells at the origin,
+        // generated by the shape-less starfield, grown until it holds enough stars.
+        for (seed, factions, neutrals) in [(42_i64, 4_usize, 4_usize), (-7, 8, 24), (3, 2, 2)] {
+            let seed = GameSeed::new(seed);
+            let needed = factions * 2 + neutrals + 4;
+            let mut want = Vec::new();
+            for radius in FIRST_CELL_RADIUS..=CELL_RADIUS_CAP {
+                want.clear();
+                for cx in 0..=radius {
+                    for cy in 0..=radius {
+                        want.extend(starfield::generate(seed, Cell::new(cx, cy)));
+                    }
+                }
+                if want.len() >= needed {
+                    break;
+                }
+            }
+            want.sort_by_key(|s| s.id);
+            let got = region_stars(seed, GalaxyShape::SMALL, factions, neutrals).expect("stars");
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn big_shapes_bootstrap_deterministically_in_a_bounded_region() {
+        let profile = profile();
+        for shape in [
+            GalaxyShape::MEDIUM,
+            GalaxyShape::LARGE,
+            GalaxyShape::COLOSSAL,
+        ] {
+            let mut anchors = BTreeSet::new();
+            for seed in [1_i64, 42, -7, 9_007_199_254_740_991] {
+                let started = std::time::Instant::now();
+                let a = build_in(seed, shape, 4, &profile, GalaxySize::Large).expect("builds");
+                let took = started.elapsed();
+                let b = build_in(seed, shape, 4, &profile, GalaxySize::Large).expect("builds");
+                assert_eq!(sha256_hex(&a.state), sha256_hex(&b.state), "{shape} {seed}");
+                assert_eq!(a.scene.points, b.scene.points);
+                assert_eq!(a.scene.network, b.scene.network);
+                assert!(a.state.validate().is_ok());
+                assert!(connected(&a.scene, &a.state));
+                // Active systems stay in the dozens however many stars the galaxy has.
+                assert_eq!(a.state.systems.len(), 4 + 12);
+                // The whole region sits in the bounded block grown from the anchor.
+                let anchor = region_anchor(GameSeed::new(seed), shape);
+                let lo = (f64::from(anchor.x) * 50.0, f64::from(anchor.y) * 50.0);
+                let span = f64::from(CELL_RADIUS_CAP + 1) * 50.0;
+                for p in a.scene.points.values() {
+                    assert!((lo.0..lo.0 + span).contains(&p.x), "{shape} {seed}");
+                    assert!((lo.1..lo.1 + span).contains(&p.y), "{shape} {seed}");
+                    assert!(p.x.hypot(p.y) < shape.r_max());
+                }
+                // Not the catalog: a debug build lays a match out in well under a second.
+                assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+                anchors.insert((anchor.x, anchor.y));
+            }
+            assert!(anchors.len() >= 3, "{shape}: the seed chooses the region");
+        }
+        // A different shape is a different match for the same seed.
+        let small = build(42, 4, &profile, GalaxySize::Small).expect("builds");
+        let big =
+            build_in(42, GalaxyShape::COLOSSAL, 4, &profile, GalaxySize::Small).expect("builds");
+        assert_ne!(sha256_hex(&small.state), sha256_hex(&big.state));
     }
 }

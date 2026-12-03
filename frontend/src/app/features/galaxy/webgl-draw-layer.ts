@@ -99,6 +99,21 @@ const OBJECT_KIND_CODE: Record<string, number> = {
 // view, the CPU keeps the N nearest the screen centre (bounded shader work).
 const FOG_MAX_REVEALS = 64;
 
+/**
+ * World period of the background star dusting. Its three layers pan at
+ * parallax 0.05 / 0.09 / 0.13 cells per world unit and hash cell indices modulo
+ * 1024, so a period of 102 400 world units is a whole number of hash blocks in
+ * every layer (5, 9 and 13): wrapping the camera to it is invisible, and the
+ * shader never sees a coordinate large enough to lose float32 precision.
+ */
+export const BG_WORLD_PERIOD = 102_400;
+
+/** `v` wrapped into `[0, period)` (float64; exact for the magnitudes used). */
+export function wrapToPeriod(v: number, period: number): number {
+  const m = v % period;
+  return m < 0 ? m + period : m;
+}
+
 // Bloom is computed at 1/BLOOM_DOWNSAMPLE resolution to bound blur cost.
 const BLOOM_DOWNSAMPLE = 4;
 
@@ -151,7 +166,9 @@ void main() {
 
   // Per-star twinkle (deterministic from instance id is unavailable here, so
   // derive a phase from position; cheap and stable).
-  float phase = (aWorld.x * 0.7 + aWorld.y * 1.3);
+  // Wrapped to one turn BEFORE the time is added: at huge world coordinates
+  // the raw sum would swallow uTime's low bits in float32 and step the twinkle.
+  float phase = mod(aWorld.x * 0.7 + aWorld.y * 1.3, 6.28318530718);
   float twinkle = 0.88 + 0.12 * sin(uTime * 1.6 + phase);
 
   // The drawn quad is the glow radius (~4.2x the core) so additive falloff fits.
@@ -286,6 +303,9 @@ uniform vec2 uCamWorld;   // camera world origin
 uniform float uScalePx;   // device px per world unit
 uniform float uRmax;      // galaxy radius (world units)
 uniform float uTime;
+// Camera world wrapped (in float64, on the CPU) to the background field's
+// period, so the parallax star dusting keeps full precision at any coordinate.
+uniform vec2 uBgCamWorld;
 
 float hash(vec2 p) {
   p = fract(p * vec2(123.34, 345.45));
@@ -324,7 +344,9 @@ float armStrength(vec2 world, float r) {
   const float ARM_LOG_SCALE = 4.0;
   const float ARM_LOG_BIAS = 1.0;
   const float HALF_WIDTH = 0.30;
-  float rr = max(r, 1.0) / max(uRmax, 1.0);
+  // Scale-invariant: the catalog evaluates the spiral in NORMALISED coordinates
+  // (world * 1000 / rMax), so every galaxy size is the same spiral.
+  float rr = max(r * (1000.0 / max(uRmax, 1.0)), 1.0) / 1000.0;
   float phase = WIND * log(rr * ARM_LOG_SCALE + ARM_LOG_BIAS);
   float theta = atan(world.y, world.x);
   float armSpacing = 6.28318530718 / ARMS;
@@ -337,7 +359,7 @@ float armStrength(vec2 world, float r) {
 float armDelta(vec2 world, float r) {
   const float WIND = 2.7;
   const float ARMS = 4.0;
-  float rr = max(r, 1.0) / max(uRmax, 1.0);
+  float rr = max(r * (1000.0 / max(uRmax, 1.0)), 1.0) / 1000.0;
   float phase = WIND * log(rr * 4.0 + 1.0);
   float theta = atan(world.y, world.x);
   float armSpacing = 6.28318530718 / ARMS;
@@ -377,8 +399,11 @@ vec3 backgroundStars(vec2 fragPx) {
   for (int L = 0; L < 3; L++) {
     float cellPx = 30.0 + float(L) * 22.0;        // coarser, dimmer far layers
     float parallax = 0.05 + float(L) * 0.04;      // deeper layers drift slower
-    vec2 uv = fragPx / cellPx + uCamWorld * parallax;
-    vec2 cell = floor(uv);
+    vec2 uv = fragPx / cellPx + uBgCamWorld * parallax;
+    // Hash a cell index wrapped to BG_CELL_PERIOD: uBgCamWorld wraps at a world
+    // period that is a whole number of such blocks in every layer, so the
+    // dusting is seamless across the wrap and never hashes a huge float.
+    vec2 cell = mod(floor(uv), 1024.0);
     vec2 f = fract(uv);
     vec2 rnd = vec2(hash(cell), hash(cell + 19.7));
     float d = length(f - rnd);
@@ -417,7 +442,10 @@ void main() {
 
   // Exponential stellar disc (catalog DISC_SCALE_LENGTH = 420) + faint halo
   // extending to ~2x the visible radius (no hard rim — fades to black).
-  float disc = exp(-r / 420.0);
+  // Catalog lengths (DISC_SCALE_LENGTH = 420, bulge radii) are in normalised
+  // units: rN is the radius a small (rMax = 1000) galaxy would have here.
+  float rN = r * (1000.0 / max(uRmax, 1.0));
+  float disc = exp(-rN / 420.0);
   float halo = exp(-rr * rr * 1.1);
 
   // fbm cloud break-up so arms are knotty, not smooth ribbons.
@@ -439,8 +467,8 @@ void main() {
   // de Vaucouleurs-style bulge: a bright, *concentrated* nucleus plus a modest
   // surrounding glow. Slightly softened/dimmed so the nucleus does not clip flat
   // to white after bloom (telescope-photo read: bright, but not a blown disc).
-  float bCore = exp(-pow(r / 66.0, 1.5));
-  float bHalo = exp(-(r * r) / (2.0 * 160.0 * 160.0));
+  float bCore = exp(-pow(rN / 66.0, 1.5));
+  float bHalo = exp(-(rN * rN) / (2.0 * 160.0 * 160.0));
 
   // Radial colour gradient (blackbody ramp): warm yellow-orange old-star core →
   // near-white inner disc → blue young-star arms/outskirts.
@@ -1820,6 +1848,11 @@ export class WebglDrawLayer implements GalaxyDrawLayer {
     gl.useProgram(this.nebulaProg);
     gl.uniform2f(loc(gl, this.nebulaProg, 'uViewportPx'), view.widthPx, view.heightPx);
     gl.uniform2f(loc(gl, this.nebulaProg, 'uCamWorld'), camX, camY);
+    gl.uniform2f(
+      loc(gl, this.nebulaProg, 'uBgCamWorld'),
+      wrapToPeriod(camX, BG_WORLD_PERIOD),
+      wrapToPeriod(camY, BG_WORLD_PERIOD),
+    );
     gl.uniform1f(loc(gl, this.nebulaProg, 'uScalePx'), scalePx);
     gl.uniform1f(loc(gl, this.nebulaProg, 'uRmax'), rMax);
     gl.uniform1f(loc(gl, this.nebulaProg, 'uTime'), timeSeconds);
@@ -2728,21 +2761,26 @@ const UNIFORM_CACHE = new WeakMap<WebGLProgram, Map<string, WebGLUniformLocation
  * Recover the camera world origin from the contract w2s transform.
  * w2s(wx,wy) = (w - cam) * scalePx + viewport/2  (device px), so
  *   cam = w - (w2s(w) - viewport/2) / scalePx.
- * Evaluated at world (0,0) for stability.
+ * Evaluated at the floating origin (world (0,0) until the first re-base).
  */
 export function recoverCamWorld(
   view: ViewTransform,
   scalePx: number,
 ): { camX: number; camY: number } {
-  const origin = view.w2s(0, 0);
+  // Probe at the floating origin (always near the camera at deep zoom) rather
+  // than at world (0,0): at the rim of a huge galaxy w2s(0,0) is ~1e10 px away,
+  // and dividing that back out would spend float64 bits we want for sub-pixels.
+  const ox = view.originX ?? 0;
+  const oy = view.originY ?? 0;
+  const probe = view.w2s(ox, oy);
   const hw = view.widthPx / 2;
   const hh = view.heightPx / 2;
   if (scalePx === 0) {
     return { camX: 0, camY: 0 };
   }
   return {
-    camX: -(origin.x - hw) / scalePx,
-    camY: -(origin.y - hh) / scalePx,
+    camX: ox - (probe.x - hw) / scalePx,
+    camY: oy - (probe.y - hh) / scalePx,
   };
 }
 

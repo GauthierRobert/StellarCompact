@@ -88,7 +88,7 @@ describe('MyGamesComponent', () => {
     fixture.detectChanges();
     await fixture.whenStable();
     fixture.detectChanges();
-    expect(fixture.nativeElement.textContent).toContain("don't own a Sovereign");
+    expect(fixture.nativeElement.textContent).toContain('No Sovereigns yet');
   });
 
   it('renders a row for each game', async () => {

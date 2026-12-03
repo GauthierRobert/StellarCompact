@@ -11,7 +11,7 @@
 //! current forever, so a request matches when it names *any* of them.
 
 use http::{HeaderMap, HeaderValue, header};
-use stellar_galaxy::{GameSeed, StarId, TileAddress};
+use stellar_galaxy::{GalaxyShape, GameSeed, StarId, TileAddress};
 
 use super::encoding::Encoding;
 
@@ -19,6 +19,9 @@ const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// Domain separator so a system-detail tag can never equal a tile tag.
 const SYSTEM_DOMAIN: u64 = 0x5359_5354_454D_0001;
+
+/// Domain separator mixed (with the shape id) into the tag of a non-default-shape tile.
+const SHAPE_DOMAIN: u64 = 0x5348_4150_4500_0000;
 
 /// One SplitMix64-finaliser absorption step (order-sensitive).
 const fn step(acc: u64, value: u64) -> u64 {
@@ -44,6 +47,24 @@ impl ResourceTag {
         h = step(h, address.y());
         h = step(h, schema_version as u64);
         Self(h)
+    }
+
+    /// The tag of the tile at `(seed, shape, address)` under `schema_version`. The default
+    /// shape (`small`) keeps the shape-less mix of [`Self::tile`]; every other shape absorbs
+    /// its id, so the same `(seed, level, x, y)` never validates across shapes.
+    #[must_use]
+    pub const fn tile_in(
+        seed: GameSeed,
+        shape: GalaxyShape,
+        address: TileAddress,
+        schema_version: u32,
+    ) -> Self {
+        let base = Self::tile(seed, address, schema_version);
+        if shape.id() == 0 {
+            base
+        } else {
+            Self(step(base.0, SHAPE_DOMAIN | shape.id()))
+        }
     }
 
     /// The tag of the procedural system detail of `(seed, star)` under `schema_version`.

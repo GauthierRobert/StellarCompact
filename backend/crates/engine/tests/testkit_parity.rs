@@ -1,6 +1,11 @@
-//! The shared fixtures are byte-for-byte the fixtures of the original JVM
-//! engine's test suite: their canonical hashes were recorded there (see
-//! `tests/fixtures/java_reference.txt`, lines `FIX_*`).
+//! The shared fixtures started as, byte for byte, the fixtures of the original
+//! JVM engine's test suite; their canonical hashes were recorded there (see
+//! `tests/fixtures/java_reference.txt`, lines `FIX_*`). The *state* fixtures
+//! still hash to those JVM values. The *profile* fixtures do not: a balance
+//! profile's canonical record has since grown the groups and knobs of the
+//! mechanics the Java engine never had (`shipyard`, `trade`, `routes`,
+//! `colonisation`, capture strength, militia, hold timers, ...), so their
+//! pins below are Rust-golden — they change only when a profile field does.
 
 use std::collections::BTreeMap;
 
@@ -59,7 +64,7 @@ fn validation_fixtures_match_the_reference() {
     );
     assert_eq!(
         sha256_hex(&validation::profile()),
-        "780537da884a59008e402a2d8d4ed602643d13b74712edd470ec3b9ac1f78dab"
+        "e32b652d18dfc6cf10906ba123a2f32657d9c70053cf938325d911af80ccb995"
     );
 }
 
@@ -71,15 +76,15 @@ fn resolve_fixtures_match_the_reference() {
     );
     assert_eq!(
         sha256_hex(&resolve::profile()),
-        "faa0cf8256327d5cf68a3c9d0777b42c936c493cc65134df1df7148a571edeb6"
+        "6b4d799f4d1086ca82fe6d13f1e411d79485a6648b5e68d0a3d6115749797f4a"
     );
     assert_eq!(
         sha256_hex(&resolve::combat_profile()),
-        "7348a7a4f230dd7e8afe459b6b03ffafda14c61947e7ee9b225b350a3c307af4"
+        "c11d12ad9b65cc08ab62dfdbc99ed93c846189cb37ae7ce64768f13d85c1ed5b"
     );
     assert_eq!(
         sha256_hex(&resolve::diplomacy_profile()),
-        "ad4acac64bd7b31f76e77a0e469378aba6c86dc1a675f5d26490f4cdea712ed1"
+        "36208c33ba66ba107345da132ef372c7c1f51a34dd41bbc7962e060677f28a7e"
     );
 }
 

@@ -33,7 +33,7 @@ use futures_util::{
     FutureExt,
     future::{BoxFuture, Shared},
 };
-use stellar_galaxy::{GameSeed, TileAddress};
+use stellar_galaxy::{GalaxyShape, GameSeed, TileAddress};
 use tokio::sync::Semaphore;
 
 use super::{
@@ -108,12 +108,18 @@ impl fmt::Debug for TileBody {
 }
 
 /// Produces the encoded tile for an address. Must be a pure function of its arguments.
-pub type TileSource =
-    dyn Fn(GameSeed, TileAddress) -> Result<TileBody, TileCacheError> + Send + Sync + 'static;
+pub type TileSource = dyn Fn(GameSeed, GalaxyShape, TileAddress) -> Result<TileBody, TileCacheError>
+    + Send
+    + Sync
+    + 'static;
 
 /// The production source: generate from the galaxy crate, serialise, compress.
-fn procedural(seed: GameSeed, address: TileAddress) -> Result<TileBody, TileCacheError> {
-    let json = generator::generate_json(seed, address)
+fn procedural(
+    seed: GameSeed,
+    shape: GalaxyShape,
+    address: TileAddress,
+) -> Result<TileBody, TileCacheError> {
+    let json = generator::generate_json_in(seed, shape, address)
         .map_err(|e| TileCacheError::Generation(e.to_string().into()))?;
     TileBody::from_json(json)
 }
@@ -121,14 +127,16 @@ fn procedural(seed: GameSeed, address: TileAddress) -> Result<TileBody, TileCach
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct TileKey {
     seed: GameSeed,
+    shape: GalaxyShape,
     level: u32,
     hilbert: u64,
 }
 
 impl TileKey {
-    fn new(seed: GameSeed, address: TileAddress) -> Self {
+    fn new(seed: GameSeed, shape: GalaxyShape, address: TileAddress) -> Self {
         Self {
             seed,
+            shape,
             level: address.level(),
             hilbert: address.hilbert_index(),
         }
@@ -303,7 +311,7 @@ impl TileCache {
     #[must_use]
     pub fn with_source(
         capacity: usize,
-        source: impl Fn(GameSeed, TileAddress) -> Result<TileBody, TileCacheError>
+        source: impl Fn(GameSeed, GalaxyShape, TileAddress) -> Result<TileBody, TileCacheError>
         + Send
         + Sync
         + 'static,
@@ -330,10 +338,7 @@ impl TileCache {
         }
     }
 
-    /// The encoded tile at `(seed, address)`: from the cache, or generated once (however many
-    /// callers are waiting for it) and retained.
-    ///
-    /// Must be called within a tokio runtime.
+    /// The encoded small-galaxy tile at `(seed, address)`; see [`Self::get_in`].
     ///
     /// # Errors
     /// [`TileCacheError`] if generation failed; nothing is cached and a later call retries.
@@ -342,7 +347,24 @@ impl TileCache {
         seed: GameSeed,
         address: TileAddress,
     ) -> Result<Arc<TileBody>, TileCacheError> {
-        let key = TileKey::new(seed, address);
+        self.get_in(seed, GalaxyShape::SMALL, address).await
+    }
+
+    /// The encoded tile at `(seed, shape, address)`: from the cache, or generated once
+    /// (however many callers are waiting for it) and retained. The shape is part of the key:
+    /// the same address in two shapes is two unrelated tiles.
+    ///
+    /// Must be called within a tokio runtime.
+    ///
+    /// # Errors
+    /// [`TileCacheError`] if generation failed; nothing is cached and a later call retries.
+    pub async fn get_in(
+        &self,
+        seed: GameSeed,
+        shape: GalaxyShape,
+        address: TileAddress,
+    ) -> Result<Arc<TileBody>, TileCacheError> {
+        let key = TileKey::new(seed, shape, address);
         if let Some(hit) = self.inner.lookup(&key) {
             metrics::counter!("tile_cache_hits_total").increment(1);
             return Ok(hit);
@@ -359,7 +381,7 @@ impl TileCache {
             } else {
                 // Spawned and registered under the lock, so the task cannot land (and try to
                 // unregister) before it is registered.
-                let flight = self.take_off(key, seed, address);
+                let flight = self.take_off(key, seed, shape, address);
                 flights.insert(key, flight.clone());
                 flight
             }
@@ -368,7 +390,13 @@ impl TileCache {
         flight.await
     }
 
-    fn take_off(&self, key: TileKey, seed: GameSeed, address: TileAddress) -> Flight {
+    fn take_off(
+        &self,
+        key: TileKey,
+        seed: GameSeed,
+        shape: GalaxyShape,
+        address: TileAddress,
+    ) -> Flight {
         let inner = self.inner.clone();
         let task = tokio::spawn(async move {
             let landing = Landing {
@@ -386,7 +414,7 @@ impl TileCache {
                 let _landing = landing;
                 let _permit = permit;
                 let started = Instant::now();
-                let body = Arc::new((inner.source)(seed, address)?);
+                let body = Arc::new((inner.source)(seed, shape, address)?);
                 metrics::histogram!("tile_generation_duration_seconds")
                     .record(started.elapsed().as_secs_f64());
                 inner.insert(key, body.clone());
@@ -403,7 +431,13 @@ impl TileCache {
     /// Whether the tile is cached right now. Does not count as a use.
     #[must_use]
     pub fn contains(&self, seed: GameSeed, address: TileAddress) -> bool {
-        self.inner.contains(&TileKey::new(seed, address))
+        self.contains_in(seed, GalaxyShape::SMALL, address)
+    }
+
+    /// Whether the tile of the given shape is cached right now. Does not count as a use.
+    #[must_use]
+    pub fn contains_in(&self, seed: GameSeed, shape: GalaxyShape, address: TileAddress) -> bool {
+        self.inner.contains(&TileKey::new(seed, shape, address))
     }
 
     /// Number of cached tiles (never more than [`Self::capacity`]).
@@ -447,10 +481,10 @@ mod tests {
     fn counting(capacity: usize, delay: Duration) -> (TileCache, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = calls.clone();
-        let cache = TileCache::with_source(capacity, move |seed, address| {
+        let cache = TileCache::with_source(capacity, move |seed, shape, address| {
             counter.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(delay);
-            procedural(seed, address)
+            procedural(seed, shape, address)
         });
         (cache, calls)
     }
@@ -473,7 +507,7 @@ mod tests {
     #[tokio::test]
     async fn a_hit_is_byte_identical_to_cold_generation() {
         let cache = TileCache::new(16);
-        let cold = procedural(seed(777), address(4, 8, 8)).expect("tile");
+        let cold = procedural(seed(777), GalaxyShape::SMALL, address(4, 8, 8)).expect("tile");
         let miss = cache.get(seed(777), address(4, 8, 8)).await.expect("tile");
         let hit = cache.get(seed(777), address(4, 8, 8)).await.expect("tile");
         let other_cache = TileCache::new(16)
@@ -559,7 +593,10 @@ mod tests {
     fn hilbert_keys_of_distinct_tiles_do_not_collide() {
         let level = 4;
         let keys: HashSet<TileKey> = (0..16)
-            .flat_map(|y| (0..16).map(move |x| TileKey::new(seed(1), address(level, x, y))))
+            .flat_map(|y| {
+                (0..16)
+                    .map(move |x| TileKey::new(seed(1), GalaxyShape::SMALL, address(level, x, y)))
+            })
             .collect();
         assert_eq!(keys.len(), 256);
     }
@@ -604,11 +641,11 @@ mod tests {
     async fn failures_are_shared_not_cached_and_retried() {
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = calls.clone();
-        let cache = TileCache::with_source(8, move |seed, address| {
+        let cache = TileCache::with_source(8, move |seed, shape, address| {
             if counter.fetch_add(1, Ordering::SeqCst) == 0 {
                 Err(TileCacheError::Generation("boom".into()))
             } else {
-                procedural(seed, address)
+                procedural(seed, shape, address)
             }
         });
         assert_eq!(
@@ -625,12 +662,12 @@ mod tests {
     async fn a_panicking_source_does_not_strand_the_flight() {
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = calls.clone();
-        let cache = TileCache::with_source(8, move |seed, address| {
+        let cache = TileCache::with_source(8, move |seed, shape, address| {
             assert!(
                 counter.fetch_add(1, Ordering::SeqCst) > 0,
                 "first call panics"
             );
-            procedural(seed, address)
+            procedural(seed, shape, address)
         });
         assert_eq!(
             cache.get(seed(1), address(3, 0, 0)).await,
@@ -638,5 +675,28 @@ mod tests {
         );
         assert!(lock(&cache.inner.flights).is_empty());
         cache.get(seed(1), address(3, 0, 0)).await.expect("retried");
+    }
+
+    #[tokio::test]
+    async fn shapes_are_separate_cache_entries() {
+        let (cache, calls) = counting(16, Duration::ZERO);
+        let addr = address(2, 1, 1);
+        let small = cache.get(seed(5), addr).await.expect("tile");
+        assert!(cache.contains(seed(5), addr));
+        assert!(!cache.contains_in(seed(5), GalaxyShape::COLOSSAL, addr));
+        let big = cache
+            .get_in(seed(5), GalaxyShape::COLOSSAL, addr)
+            .await
+            .expect("tile");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "one generation per shape");
+        assert_ne!(small.json(), big.json());
+        assert!(cache.contains_in(seed(5), GalaxyShape::COLOSSAL, addr));
+        // `get` is `get_in` for the default shape: a hit, not a third generation.
+        cache
+            .get_in(seed(5), GalaxyShape::SMALL, addr)
+            .await
+            .expect("tile");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.len(), 2);
     }
 }

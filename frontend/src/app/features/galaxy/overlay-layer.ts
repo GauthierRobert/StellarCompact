@@ -106,6 +106,32 @@ export function indexStarsBySystemId(
   return byId;
 }
 
+/** A world-space position (galaxy units). A {@link RenderStar} is one. */
+export interface WorldPoint {
+  readonly x: number;
+  readonly y: number;
+}
+
+/**
+ * Where each active system is, by system id. The tile star is authoritative
+ * when it is loaded; otherwise the overlay's own `x`,`y` (sent by the server
+ * with every system) places the mark. That second source is what lets
+ * ownership, territory, fleets and routes draw at GALAXY zoom, where the view
+ * is made of aggregate tiles and no individual star is loaded at all.
+ */
+export function positionIndex(
+  systems: readonly SystemOverlay[],
+  starsById: ReadonlyMap<string, WorldPoint>,
+): Map<string, WorldPoint> {
+  const out = new Map<string, WorldPoint>(starsById);
+  for (const sys of systems) {
+    if (!out.has(sys.systemId) && sys.x !== undefined && sys.y !== undefined) {
+      out.set(sys.systemId, { x: sys.x, y: sys.y });
+    }
+  }
+  return out;
+}
+
 /**
  * Resolve a faction colour hex string (e.g. "#4ad6a0") to a 0..1 RGB triplet.
  * Returns null for an unknown/blank colour so callers can fall back gracefully.
@@ -148,7 +174,7 @@ export type FactionColourLookup = (factionId: string) => string | undefined;
  */
 export function buildOverlayMarks(
   systems: readonly SystemOverlay[],
-  starsById: ReadonlyMap<string, RenderStar>,
+  starsById: ReadonlyMap<string, WorldPoint>,
   colourOf: FactionColourLookup,
 ): RenderOverlayMark[] {
   if (systems.length === 0 || starsById.size === 0) {
@@ -186,7 +212,7 @@ export function buildOverlayMarks(
  */
 export function buildOverlayRoutes(
   routes: readonly RouteOverlay[],
-  starsById: ReadonlyMap<string, RenderStar>,
+  starsById: ReadonlyMap<string, WorldPoint>,
 ): RenderRoute[] {
   if (routes.length === 0 || starsById.size === 0) {
     return [];
@@ -223,7 +249,7 @@ export const DEFAULT_VISION_RADIUS = 95;
  */
 export function buildTerritories(
   systems: readonly SystemOverlay[],
-  starsById: ReadonlyMap<string, RenderStar>,
+  starsById: ReadonlyMap<string, WorldPoint>,
   colourOf: FactionColourLookup,
 ): RenderTerritory[] {
   if (systems.length === 0 || starsById.size === 0) {
@@ -266,7 +292,7 @@ export function buildTerritories(
  */
 export function buildFogReveals(
   systems: readonly SystemOverlay[],
-  starsById: ReadonlyMap<string, RenderStar>,
+  starsById: ReadonlyMap<string, WorldPoint>,
   camWorld: { x: number; y: number },
   camRevealRadius: number,
   visionRadius = DEFAULT_VISION_RADIUS,

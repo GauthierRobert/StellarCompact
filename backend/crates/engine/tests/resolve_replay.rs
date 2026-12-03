@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use stellar_engine::state::{GameStatus, OrderStatus, RouteStatus};
+use stellar_engine::state::{GameStatus, OrderStatus};
 use stellar_engine::testkit::replay::{self, Run};
 
 /// Everything rebuilt from scratch: independent state, action log and lanes.
@@ -128,10 +128,17 @@ fn the_scenario_exercises_every_subsystem_via_its_events_and_final_state() {
         end.factions[&replay::alpha()].reputation < 0.0,
         "alpha paid reputation for the unprovoked war + broken NAP"
     );
-    assert_eq!(
-        end.routes[&replay::beta_route()].status,
-        RouteStatus::Blockaded,
+    assert!(
+        kinds.contains("RouteBlockaded"),
         "the beta route was blockaded"
+    );
+    assert!(
+        !end.routes.contains_key(&replay::beta_route()),
+        "a route is dropped once its owner holds neither endpoint"
+    );
+    assert!(
+        end.routes.values().any(|r| r.owner == replay::alpha()),
+        "alpha's own route was founded"
     );
     assert!(
         end.market_orders

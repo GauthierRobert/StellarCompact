@@ -98,7 +98,8 @@
     "terrainDefenseMod": 1.25,
     "lossFractionWinner": 0.25,
     "lossFractionLoser": 0.75,
-    "captureMinAttackPower": 3.0
+    "captureMinAttackPower": 3.0,
+    "militiaDefensePerPop": 0.35
   },
   "movement": {
     "energyCostPerLaneTick": 0.5,
@@ -197,12 +198,12 @@
     "active": "DOMINATION",
     "conditionEnabled": true,
     "eliminationEnabled": true,
-    "domination": { "systemPct": 0.6, "holdTicks": 15 },
+    "domination": { "systemPct": 0.55, "holdTicks": 20},
     "economic": { "influenceTarget": 700.0, "orTopForTicks": 40, "orTopMinShare": 0.5 },
     "diplomatic": { "allianceMajorityPct": 0.6, "holdTicks": 15 },
     "survival": { "tickLimit": 300 },
     "wonder": { "stages": 3, "holdTicks": 30 },
-    "hardTickLimit": 500,
+    "hardTickLimit": 400,
     "scoreWeights": { "systems": 3.0, "influence": 2.0, "economy": 1.5, "tech": 1.0, "reputation": 1.0, "military": 1.5, "centrality": 1.0 }
   },
   "tick": {
@@ -276,7 +277,8 @@
     "buildTimes": { "scout": 2, "freighter": 3, "corvette": 3, "cruiser": 6, "capital": 12 },
     "fallbackCost": { "energy": 10.0, "minerals": 50.0, "food": 0.0, "tech": 0.0, "influence": 0.0 },
     "fallbackBuildTicks": 4,
-    "maxQueuePerSystem": 2
+    "maxQueuePerSystem": 2,
+    "maxFleetsPerFaction": 8
   },
   "trade": {
     "offerDefaultTicks": 10,
@@ -298,8 +300,11 @@
     "partnerShare": 0.5
   },
   "colonisation": {
-    "cost": { "energy": 20.0, "minerals": 40.0, "food": 20.0, "tech": 0.0, "influence": 0.0 },
+    "cost": { "energy": 30.0, "minerals": 60.0, "food": 30.0, "tech": 0.0, "influence": 0.0 },
     "starterPopulation": 2,
-    "minGrowthPerTick": 1
+    "minGrowthPerTick": 1,
+    "systemBaseYield": { "energy": 2.0, "minerals": 2.0, "food": 2.0, "tech": 0.5, "influence": 0.0 },
+    "storagePerSystem": 600.0,
+    "costGrowthPerSystem": 0.75
   }
 }

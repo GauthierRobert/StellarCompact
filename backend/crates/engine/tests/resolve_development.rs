@@ -24,7 +24,7 @@ fn p1() -> PlanetId {
     PlanetId::new("p-1")
 }
 fn small() -> BalanceProfile {
-    BalanceProfile::small_default()
+    stellar_engine::testkit::without_subsistence(BalanceProfile::small_default())
 }
 
 fn state_with(
@@ -249,19 +249,23 @@ fn terraformer(slot: i32) -> Building {
 #[test]
 fn terraform_advances_biome_one_step_after_configured_step_time() {
     let toxic = Planet::new(p1(), Biome::Toxic, 4, 0, vec![terraformer(0)]);
-    let before = state_with(stock(1000.0, 0.0, 0.0, 0.0), toxic, BTreeMap::new());
+    let before = state_with(stock(1000.0, 100.0, 0.0, 100.0), toxic, BTreeMap::new());
 
     let t1 = resolve(before, &[terraform(0)]);
     assert_eq!(planet_of(&t1).biome, Biome::Toxic);
-    assert_eq!(building_of(&t1).progress, 1);
+    assert_eq!(
+        building_of(&t1).progress,
+        2,
+        "the order marks the step started (1) and its tick counts (2)"
+    );
 
     let t5 = resolve_n(t1, 4, &[]);
     assert_eq!(
         planet_of(&t5).biome,
         Biome::Toxic,
-        "still TOXIC at progress 5"
+        "still TOXIC after 5 of 6 ticks"
     );
-    assert_eq!(building_of(&t5).progress, 5);
+    assert_eq!(building_of(&t5).progress, 6);
 
     let t6 = resolve(t5, &[]);
     assert_eq!(

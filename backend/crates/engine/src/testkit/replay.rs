@@ -109,10 +109,14 @@ ids! {
     diplomatic_corps: TechId = "diplomaticCorps";
 }
 
-/// The shipped `small-default` balance profile.
+/// The shipped `small-default` balance profile, with the Domination hold
+/// timer off: the scripted match is only [`TICKS`] ticks long, shorter than
+/// the shipped hold, and must still run to its conclusion.
 #[must_use]
 pub fn profile() -> BalanceProfile {
-    BalanceProfile::small_default()
+    let mut profile = BalanceProfile::small_default();
+    profile.victory.domination.hold_ticks = 0;
+    profile
 }
 
 /// The scenario's lane graph.
@@ -461,6 +465,27 @@ pub fn action_log() -> BTreeMap<i64, Vec<SubmittedAction>> {
                     },
                     0,
                 ),
+                // The JVM script raided and blockaded on tick 3; by then the
+                // front has fallen and beta's route is suspended, so the
+                // interdiction now lands a tick earlier.
+                sa(
+                    gamma(),
+                    Action::Raid {
+                        fleet: gamma_raider(),
+                        route_id: beta_route(),
+                    },
+                    0,
+                ),
+                sa(
+                    gamma(),
+                    Action::Blockade {
+                        fleet: gamma_raider(),
+                        target: BlockadeTarget::Route {
+                            route: beta_route(),
+                        },
+                    },
+                    1,
+                ),
             ],
         ),
         (
@@ -484,35 +509,19 @@ pub fn action_log() -> BTreeMap<i64, Vec<SubmittedAction>> {
                     },
                     1,
                 ),
-                sa(
-                    gamma(),
-                    Action::Raid {
-                        fleet: gamma_raider(),
-                        route_id: beta_route(),
-                    },
-                    0,
-                ),
-                sa(
-                    gamma(),
-                    Action::Blockade {
-                        fleet: gamma_raider(),
-                        target: BlockadeTarget::Route {
-                            route: beta_route(),
-                        },
-                    },
-                    1,
-                ),
                 sa(gamma(), espionage(beta(), EspionageOperation::Scout), 2),
+                // The JVM script had delta open a route to the unowned
+                // frontier; a route now needs both ends in friendly hands.
                 sa(
-                    delta(),
+                    alpha(),
                     Action::EstablishRoute {
-                        system_a: delta_home(),
-                        system_b: frontier(),
+                        system_a: alpha_home(),
+                        system_b: alpha_fwd(),
                         kind: RouteKind::Commercial,
                         resources: vec![PhysicalResource::Minerals],
-                        volume: 30.0,
+                        volume: 10.0,
                     },
-                    0,
+                    2,
                 ),
             ],
         ),

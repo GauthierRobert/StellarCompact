@@ -1,7 +1,15 @@
 # Rust-golden results of the recorded inputs of duel_aggressive.jsonl.gz (see README.md).
 # Re-bless with: BLESS=1 cargo test -p stellar-orchestrator --test jvm_parity
-# vs JVM: 0 of 2 JVM ticks reproduced exactly; first divergence: tick 0 in [batch, events, state hash]; JVM ran 2 ticks to VICTORY, Rust runs 2 ticks to VICTORY
+# vs JVM: 0 of 2 JVM ticks reproduced exactly; first divergence: tick 0 in [batch, events, state hash]; JVM ran 2 ticks to VICTORY, Rust runs 10 ticks to VICTORY
 # tick <n> <state sha256> <batch digest> <events digest>
-tick 0 ab7efe359dcc624d48cb3b24be4e23e5fc36be8b0fbee33e804f4889b2c82ca9 965ef7f4e9e07439 71156aacca11a9d1
-tick 1 d463b40a593da8f9d82769a7e9d41e9cf2c18da85b36e7d74f8d3c7382319825 5fdec1f7e7166e92 6495dd1534ff7d77
-end VICTORY d463b40a593da8f9d82769a7e9d41e9cf2c18da85b36e7d74f8d3c7382319825
+tick 0 5986e3181e5871e939892679a53e98d32602f441724afe16be76b76d96bf87cf 77bd28e52fcf5f83 7072c41f23fd726a
+tick 1 d20d4424414fa082e2c11515d9117544af1230288ba9f925c41f6af02b7e2196 b8fb67dd675f886a 92e74e5420b10b4f
+tick 2 7efb912ceef08bf630891607b276a5e28b387eb76412a38338a93c2b3309d44b c087141d926c6c9d 92e74e5420b10b4f
+tick 3 964686e0cba5fd8e263d67c7224d59bce446ba878b07de8dcebd6d35b534f5d3 1a89ab180801266e 92e74e5420b10b4f
+tick 4 046ed894480789ac848a2c7ca29afb23671632dd07cd51c27d4052cf32c80055 1a89ab180801266e 349b5f4e847e5220
+tick 5 22d31250255767a8f6220b1e1507d997da3c57e49060fcbaf800085679bd5b41 7e32e925575b0abc 92e74e5420b10b4f
+tick 6 7121d23e1f851cb800351f521f243344a3c13190f7e56e96f26fc7c57fdd151f d911bee4805af283 92e74e5420b10b4f
+tick 7 537ba29886173ddf551476019ff51cc771cb001c08ee036988fc88417a4f0672 1a89ab180801266e 92e74e5420b10b4f
+tick 8 2e6bcba57679de706adf0e29c606609c111b70d3d2659728802a4ac846a592ab d911bee4805af283 92e74e5420b10b4f
+tick 9 1ac3148e65fe682d7f93c4c1c385eaba196b58bc19d53d9e0586fc0ef4953d53 214db54c87401f32 5b5be9175be2e8e8
+end VICTORY 1ac3148e65fe682d7f93c4c1c385eaba196b58bc19d53d9e0586fc0ef4953d53

@@ -129,8 +129,8 @@ fn route_volume_must_be_finite_and_non_negative() {
         resources,
         volume,
     };
-    assert_valid(&as_alpha(&route(0.0, vec![PhysicalResource::Minerals])));
-    for bad in [-1.0, f64::NAN, f64::INFINITY] {
+    // An empty or oversized route is as malformed as an impossible one.
+    for bad in [-1.0, 0.0, 1.0e9, f64::NAN, f64::INFINITY] {
         assert_rejected(
             &as_alpha(&route(bad, vec![PhysicalResource::Minerals])),
             RejectionReason::Malformed,
@@ -141,6 +141,10 @@ fn route_volume_must_be_finite_and_non_negative() {
             1.0,
             vec![PhysicalResource::Minerals, PhysicalResource::Minerals],
         )),
+        RejectionReason::Malformed,
+    );
+    assert_rejected(
+        &as_alpha(&route(1.0, Vec::new())),
         RejectionReason::Malformed,
     );
 }

@@ -11,7 +11,8 @@ use common::{bits, double, fixture, int, list, long, seed, text};
 use serde_json::Value;
 use stellar_galaxy::hash::{self, Salt};
 use stellar_galaxy::{
-    CatalogStar, Cell, SpectralClass, StarId, TileAddress, catalog, constants, density,
+    CatalogStar, Cell, GalaxyShape, SpectralClass, StarId, TileAddress, aggregate, catalog,
+    constants, density,
 };
 
 fn vectors() -> Value {
@@ -323,4 +324,172 @@ fn shared_spec_fixture_matches() {
             assert_eq!(g.size.to_bits(), num("size"));
         }
     }
+}
+
+// --- galaxy shapes ----------------------------------------------------------
+
+fn shape(v: &Value) -> GalaxyShape {
+    GalaxyShape::from_name(text(v)).unwrap_or_else(|| panic!("unknown shape {v}"))
+}
+
+#[test]
+fn shape_table_matches_the_client() {
+    let v = vectors();
+    let rows = list(&v["shapes"]);
+    assert_eq!(rows.len(), GalaxyShape::ALL.len());
+    for (row, want) in rows.iter().zip(GalaxyShape::ALL) {
+        let s = shape(&row["name"]);
+        assert_eq!(s, want);
+        assert_eq!(int(&row["scaleExp"]), i64::from(s.scale_exp()));
+        assert_eq!(bits(&row["rMax"]), s.r_max().to_bits());
+        assert_eq!(
+            int(&row["starListMinLevel"]),
+            i64::from(s.star_list_min_level())
+        );
+        assert_eq!(int(&row["maxLevel"]), i64::from(s.max_level()));
+        assert_eq!(
+            bits(&row["expectedStars"]),
+            s.expected_star_count().to_bits()
+        );
+    }
+}
+
+/// The scaled density field at coordinates up to 2e6, rim and beyond.
+#[test]
+fn shape_density_is_bit_identical() {
+    let v = vectors();
+    let points = list(&v["shapeDensity"]);
+    assert!(points.len() > 1000);
+    let mut inside = 0;
+    for p in points {
+        let p = list(p);
+        let s = shape(&p[0]);
+        let (x, y) = (double(&p[1]), double(&p[2]));
+        let got = s.density_at(x, y);
+        assert_eq!(got.to_bits(), bits(&p[3]), "{s} densityAt({x:?}, {y:?})");
+        inside += usize::from(got > 0.0);
+    }
+    assert!(inside > 700);
+}
+
+/// Cells of the big shapes, including the rim (cell indices up to +-40960).
+#[test]
+fn shape_cells_match_star_for_star() {
+    let v = vectors();
+    let cells = list(&v["shapeCells"]);
+    let (mut total, mut far) = (0, 0);
+    for cell in cells {
+        let (sh, s) = (shape(&cell["shape"]), seed(&cell["seed"]));
+        let (cx, cy) = (int(&cell["x"]) as i32, int(&cell["y"]) as i32);
+        let got: Vec<_> = catalog::cell_stars_in(s, sh, Cell::new(cx, cy)).collect();
+        assert_same_stars(
+            &got,
+            list(&cell["stars"]),
+            &format!("{sh} seed {s} cell ({cx},{cy})"),
+        );
+        total += got.len();
+        far += usize::from(!got.is_empty() && cx.abs().max(cy.abs()) > 10_000);
+    }
+    assert!(
+        cells.len() >= 150 && total >= 300 && far >= 5,
+        "{} cells, {total} stars, {far} far cells",
+        cells.len()
+    );
+}
+
+#[test]
+fn shape_tiles_match_star_for_star() {
+    let v = vectors();
+    let tiles = list(&v["shapeTiles"]);
+    let mut non_empty = 0;
+    for tile in tiles {
+        let (sh, s) = (shape(&tile["shape"]), seed(&tile["seed"]));
+        let level = int(&tile["level"]) as u32;
+        let addr = TileAddress::new(level, int(&tile["x"]) as u64, int(&tile["y"]) as u64)
+            .expect("fixture tiles are valid addresses");
+        assert!(sh.is_star_list_level(level));
+        let what = format!("{sh} seed {s} tile {level}/{}/{}", addr.x(), addr.y());
+        let b = sh.tile_bounds(addr);
+        let want_bounds: Vec<u64> = list(&tile["bounds"]).iter().map(bits).collect();
+        assert_eq!(
+            [b.min_x, b.min_y, b.max_x, b.max_y]
+                .map(f64::to_bits)
+                .as_slice(),
+            want_bounds.as_slice(),
+            "bounds of {what}"
+        );
+        let got = catalog::tile_stars_in(s, sh, &b);
+        assert_same_stars(&got, list(&tile["stars"]), &what);
+        non_empty += usize::from(!got.is_empty());
+    }
+    assert!(
+        tiles.len() >= 150 && non_empty >= 40,
+        "{non_empty} non-empty"
+    );
+}
+
+/// The aggregate summary (impostors, stats, representative stars) at every
+/// aggregate level of every shape — the client computes the same thing for
+/// its offline demo tiles.
+#[test]
+fn aggregates_match_the_client() {
+    let v = vectors();
+    let rows = list(&v["aggregates"]);
+    let mut representatives = 0;
+    for row in rows {
+        let (sh, s) = (shape(&row["shape"]), seed(&row["seed"]));
+        let level = int(&row["level"]) as u32;
+        let addr = TileAddress::new(level, int(&row["x"]) as u64, int(&row["y"]) as u64)
+            .expect("fixture tiles are valid addresses");
+        assert!(!sh.is_star_list_level(level));
+        let what = format!("{sh} seed {s} aggregate {level}/{}/{}", addr.x(), addr.y());
+        let b = sh.tile_bounds(addr);
+        let want_bounds: Vec<u64> = list(&row["bounds"]).iter().map(bits).collect();
+        assert_eq!(
+            [b.min_x, b.min_y, b.max_x, b.max_y]
+                .map(f64::to_bits)
+                .as_slice(),
+            want_bounds.as_slice(),
+            "bounds of {what}"
+        );
+        let got = aggregate::summarise(s, sh, &b);
+        let want = list(&row["impostors"]);
+        assert_eq!(got.impostors.len(), want.len(), "impostors of {what}");
+        for (g, w) in got.impostors.iter().zip(want) {
+            let w = list(w);
+            assert_eq!(
+                [g.x, g.y, g.weight].map(f64::to_bits),
+                [bits(&w[0]), bits(&w[1]), bits(&w[2])],
+                "impostor of {what}"
+            );
+        }
+        assert_eq!(
+            got.avg_density.to_bits(),
+            bits(&row["avgDensity"]),
+            "{what}"
+        );
+        assert_eq!(
+            got.peak_density.to_bits(),
+            bits(&row["peakDensity"]),
+            "{what}"
+        );
+        assert_eq!(i64::from(got.sample_count), int(&row["sampleCount"]));
+        assert_eq!(
+            i64::from(got.sampled_cells),
+            int(&row["sampledCells"]),
+            "{what}"
+        );
+        assert_eq!(
+            got.estimated_stars.to_bits(),
+            bits(&row["estimatedStars"]),
+            "{what}"
+        );
+        assert_same_stars(&got.representatives, list(&row["representatives"]), &what);
+        representatives += got.representatives.len();
+    }
+    assert!(
+        rows.len() >= 50 && representatives >= 2000,
+        "{} aggregates, {representatives} representatives",
+        rows.len()
+    );
 }

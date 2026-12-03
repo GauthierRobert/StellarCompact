@@ -199,6 +199,13 @@ fn last_standing(state: &GameState, cfg: &Victory) -> Vec<FactionId> {
     }
 }
 
+/// The hold, in ticks, the profile's active victory condition must be kept
+/// for before it wins (0: it wins on the tick it is met).
+#[must_use]
+pub fn required_hold_ticks(profile: &BalanceProfile) -> i64 {
+    required_hold(profile, &profile.victory)
+}
+
 /// The hold, in ticks, the active condition must be kept for.
 fn required_hold(profile: &BalanceProfile, cfg: &Victory) -> i64 {
     let ticks = match cfg.active {

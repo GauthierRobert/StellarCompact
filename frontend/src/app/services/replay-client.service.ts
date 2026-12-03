@@ -109,6 +109,10 @@ export class ReplayClientService {
    */
   readonly error = signal<string | null>(null);
 
+  /** Playback speed multiplier (1 = one tick per {@link PLAYBACK_INTERVAL_MS}). */
+  readonly speed = signal<number>(1);
+
+
   private gameId = '';
   private playTimer: ReturnType<typeof setInterval> | null = null;
   /** Monotonic seek id: only the most recent seek may apply its frame. */
@@ -211,7 +215,7 @@ export class ReplayClientService {
       void this.stepForward().finally(() => {
         this.stepInFlight = false;
       });
-    }, PLAYBACK_INTERVAL_MS);
+    }, PLAYBACK_INTERVAL_MS / this.speed());
   }
 
   /** Pause auto-play. */
@@ -220,6 +224,17 @@ export class ReplayClientService {
     if (this.playTimer !== null) {
       clearInterval(this.playTimer);
       this.playTimer = null;
+    }
+  }
+
+  /** Change the playback speed; an in-progress playback continues at the new rate. */
+  setSpeed(multiplier: number): void {
+    const next = Math.min(8, Math.max(0.25, multiplier));
+    if (next === this.speed()) return;
+    this.speed.set(next);
+    if (this.playing()) {
+      this.pause();
+      this.play();
     }
   }
 

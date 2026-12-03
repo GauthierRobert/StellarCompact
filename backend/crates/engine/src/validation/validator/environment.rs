@@ -11,7 +11,7 @@ use super::tech::{locked_behind, missing_prerequisites, prerequisites_met};
 use super::{Ctx, describe, reject};
 use crate::resolve::development::terraform_ready;
 use crate::resolve::routes::{capacity, endpoints_serviceable, owned_count, route_id, setup_cost};
-use crate::resolve::shipyard::queued_at;
+use crate::resolve::shipyard::{fleets_of, has_parked_fleet, queued_at};
 use crate::validation::{RejectionReason, ValidationResult};
 
 /// The planet `id` and the system that contains it.
@@ -138,7 +138,7 @@ pub(super) fn colonize(ctx: &Ctx<'_>, planet: &PlanetId, via_fleet: &FleetId) ->
             ),
         );
     }
-    let cost = ctx.profile.colonisation.cost;
+    let cost = crate::resolve::colony_cost(ctx.state, ctx.actor, ctx.profile);
     if !ctx.faction.stockpiles.can_afford(cost) {
         return reject(
             RejectionReason::InsufficientResources,
@@ -361,6 +361,18 @@ pub(super) fn build_fleet(ctx: &Ctx<'_>, system: &SystemId, ship_spec: &str) -> 
             format!(
                 "The shipyard at {system} is already building {berths} hull(s); wait for one \
                  to launch."
+            ),
+        );
+    }
+    let max_fleets = usize::try_from(ctx.profile.shipyard.max_fleets_per_faction).unwrap_or(0);
+    if fleets_of(ctx.state, ctx.actor) >= max_fleets
+        && !has_parked_fleet(ctx.state, ctx.actor, system)
+    {
+        return reject(
+            RejectionReason::NoFreeSlot,
+            format!(
+                "You already field {max_fleets} fleets, the most allowed; park a fleet at \
+                 {system} for the new hull to join."
             ),
         );
     }

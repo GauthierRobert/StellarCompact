@@ -10,7 +10,7 @@ use common::test_settings;
 use http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use stellar_galaxy::{GameSeed, StarId, TileAddress};
+use stellar_galaxy::{GalaxyShape, GameSeed, StarId, TileAddress};
 use stellar_server::{
     AppState, Settings,
     http::{build_router, build_router_with},
@@ -172,7 +172,10 @@ async fn coarse_level_returns_an_aggregate_tile() {
     assert!(!tile["impostors"].as_array().expect("impostors").is_empty());
     assert_eq!(tile["colorStats"]["sampleCount"], json!(64));
     assert_eq!(tile["schemaVersion"], json!(SCHEMA_VERSION));
-    assert!(tile.get("stars").is_none());
+    assert_eq!(tile["shape"], "small");
+    // Representative stars: a bounded sample of real stars, never the whole footprint.
+    let stars = tile["stars"].as_array().expect("representative stars");
+    assert!(!stars.is_empty() && stars.len() <= 128);
 }
 
 #[tokio::test]
@@ -186,7 +189,8 @@ async fn fine_level_returns_a_star_list_tile_with_string_ids() {
     let tile = reply.json();
     assert_eq!(tile["kind"], "starlist");
     assert_eq!(tile["level"], json!(3));
-    assert_eq!(tile["schemaVersion"], json!(2));
+    assert_eq!(tile["schemaVersion"], json!(3));
+    assert_eq!(tile["shape"], "small");
     let stars = tile["stars"].as_array().expect("stars");
     assert!(!stars.is_empty());
     for star in stars {
@@ -783,5 +787,123 @@ async fn tile_metrics_are_exported() {
         "tile_bytes_served_total{encoding=\"br\"}",
     ] {
         assert!(metrics.contains(series), "missing {series} in:\n{metrics}");
+    }
+}
+
+// --- galaxy shapes ----------------------------------------------------------
+
+#[tokio::test]
+async fn shape_selects_the_galaxy_and_separates_etags_and_cache_entries() {
+    let app = app();
+    let small = app.get("/api/galaxy/42/tile/5/16/16").await;
+    let explicit = app.get("/api/galaxy/42/tile/5/16/16?shape=small").await;
+    let big = app.get("/api/galaxy/42/tile/5/16/16?shape=colossal").await;
+    let large = app.get("/api/galaxy/42/tile/5/16/16?shape=large").await;
+    for reply in [&small, &explicit, &big, &large] {
+        assert_eq!(reply.status, StatusCode::OK);
+        reply.assert_immutable();
+    }
+
+    // The unqualified URL is the small galaxy, byte for byte and tag for tag.
+    assert_eq!(small.body, explicit.body);
+    assert_eq!(small.etag(), explicit.etag());
+    assert_eq!(small.json()["kind"], "starlist");
+    assert_eq!(small.json()["shape"], "small");
+
+    // The same address in a bigger shape is another resource entirely.
+    let tile = big.json();
+    assert_eq!(
+        tile["kind"], "aggregate",
+        "level 5 is far above colossal's star lists"
+    );
+    assert_eq!(tile["shape"], "colossal");
+    assert_eq!(tile["bbox"]["maxX"], json!(128_000.0));
+    assert!(tile["stars"].as_array().expect("stars").len() <= 128);
+    assert!(
+        tile["colorStats"]["estimatedStars"]
+            .as_f64()
+            .expect("estimate")
+            > 1e6
+    );
+    let etags = [small.etag(), big.etag(), large.etag()];
+    assert_ne!(etags[0], etags[1]);
+    assert_ne!(etags[0], etags[2]);
+    assert_ne!(etags[1], etags[2]);
+    assert_eq!(
+        big.etag(),
+        ResourceTag::tile_in(
+            GameSeed::new(42),
+            GalaxyShape::COLOSSAL,
+            address(5, 16, 16),
+            SCHEMA_VERSION
+        )
+        .entity_tag(Encoding::Identity)
+    );
+    assert_eq!(app.state.tiles.len(), 3, "one cache entry per shape");
+
+    // A validator of one shape never revalidates another.
+    let cross = app
+        .get_with(
+            "/api/galaxy/42/tile/5/16/16?shape=colossal",
+            &[("if-none-match", &small.etag())],
+        )
+        .await;
+    assert_eq!(cross.status, StatusCode::OK);
+    let same = app
+        .get_with(
+            "/api/galaxy/42/tile/5/16/16?shape=colossal",
+            &[("if-none-match", &big.etag())],
+        )
+        .await;
+    assert_eq!(same.status, StatusCode::NOT_MODIFIED);
+}
+
+#[tokio::test]
+async fn colossal_serves_star_lists_at_its_own_boundary_out_to_the_rim() {
+    let app = app();
+    let shape = GalaxyShape::COLOSSAL;
+    let first = shape.star_list_min_level();
+    assert_eq!(first, 14);
+    let mid = 1u64 << (first - 1);
+    let above = app
+        .get(&format!(
+            "/api/galaxy/42/tile/{}/{}/{}?shape=colossal",
+            first - 1,
+            mid / 2,
+            mid / 2
+        ))
+        .await;
+    assert_eq!(above.json()["kind"], "aggregate");
+    let core = app
+        .get(&format!(
+            "/api/galaxy/42/tile/{first}/{mid}/{mid}?shape=colossal"
+        ))
+        .await;
+    let tile = core.json();
+    assert_eq!(tile["kind"], "starlist");
+    assert_eq!(tile["bbox"]["minX"], json!(0.0));
+    assert_eq!(tile["bbox"]["maxX"], json!(250.0));
+    let stars = tile["stars"].as_array().expect("stars");
+    assert!(stars.len() > 50 && stars.len() <= 432, "{}", stars.len());
+
+    // The deepest level at the far corner of the grid is a legal (empty) tile.
+    let last = (1u64 << 20) - 1;
+    let rim = app
+        .get(&format!(
+            "/api/galaxy/42/tile/20/{last}/{last}?shape=colossal"
+        ))
+        .await;
+    assert_eq!(rim.status, StatusCode::OK);
+    assert_eq!(rim.json()["bbox"]["maxX"], json!(2_048_000.0));
+}
+
+#[tokio::test]
+async fn unknown_or_non_canonical_shapes_are_rejected() {
+    let app = app();
+    for shape in ["huge", "Colossal", "LARGE", "", "small%20"] {
+        let reply = app
+            .get(&format!("/api/galaxy/42/tile/0/0/0?shape={shape}"))
+            .await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "shape={shape:?}");
     }
 }

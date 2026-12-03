@@ -361,3 +361,66 @@ Marketing photography uses `srcset` for desktop / tablet / mobile with art-direc
 5. Default body to `{typography.body-md}`; reserve `{typography.body-lg}` for marketing leads.
 6. The black-and-white-only rule is load-bearing — adding a brand accent color breaks the system.
 7. Ghost pill is the only marketing CTA; filled buttons live exclusively on the shop site.
+
+---
+
+## Stellar Compact — the implemented system
+
+Everything above is the source language. This section records how the app
+actually implements it. The single source of truth for values is
+`src/styles.css` (tokens + primitives); component styles only compose it and
+stay under the 6 kB `anyComponentStyle` budget.
+
+### Decisions and deliberate departures
+
+| Topic | Decision |
+|---|---|
+| Typeface | D-DIN is not redistributable. **Barlow** (body, 400/500/600) and **Barlow Semi Condensed** (display caps, 600/700) are the open-licence DIN-family stand-ins, self-hosted as latin `woff2` in `public/fonts/` (SIL OFL, `OFL.txt` alongside), `font-display: swap`, the two above-the-fold weights preloaded from `index.html`. No font CDN. |
+| Mono | There is no monospace face. Numbers align with `font-variant-numeric: tabular-nums` (`.sc-num`), so ticking values never shift layout. |
+| Colour | Chrome is black, white and hairlines only. Hue is reserved for **game data**: faction tints (always the server's `tint`, carried as `FactionSnapshot.colour`), the five resources, and status semantics (good / warn / bad / info). A coloured pixel always means something in the match. |
+| Type floor | 12 px (`--fs-micro`) is the smallest text anywhere, including the HUD and the scripted demo panels. |
+| Filled button | The white filled pill (`.sc-btn--primary`) is used once per view for the primary action; everything else is the ghost pill. |
+| Text contrast | `--sc-text` 21:1, `--sc-text-dim` 9.9:1, `--sc-text-faint` 6.0:1 on black — all WCAG AA for body text. |
+
+### Tokens
+
+- **Type scale** `--fs-micro 12 · --fs-label 13 · --fs-sm 14 · --fs-md 16 · --fs-lg 20 · --fs-xl 24 · --fs-2xl 32 · --fs-3xl 48`
+- **Spacing** `--sp-1 … --sp-7` (4 → 48 px); **tap target** `--tap: 44px`; **shell bar** `--shell-bar-h: 56px`
+- **Surfaces** `--sc-bg`, `--sc-panel` (translucent, floats over the galaxy), `--sc-panel-solid`, `--sc-panel-2` (inset tiles), `--sc-raise` (dialogs, menus), `--sc-border`, `--sc-border-bright`, `--sc-hover`
+- **Data colours** `--sc-good/warn/bad/info`, `--sc-energy/minerals/food/tech/influence`
+- **Radii, elevation, motion, focus** — see the token block; focus is a 2 px white ring with a 2 px offset on every interactive element (`:focus-visible`), and `prefers-reduced-motion` removes transitions and animations globally.
+
+### Primitives (global classes)
+
+| Primitive | Classes |
+|---|---|
+| Panel | `sc-panel`, `sc-panel--solid`, `sc-head` (eyebrow + rule + count) |
+| Buttons | `sc-btn`, `--primary`, `--quiet`, `--danger`, `--sm`, `--icon`, `--active`; segmented group `sc-seg` |
+| Chip / badge | `sc-chip`, `--good/warn/bad/info/solid`; `sc-tag`; `sc-swatch` (faction colour); `sc-live-dot` |
+| Stat tile | `sc-stats` grid of `sc-stat` (`sc-stat-value`, `sc-stat-label`) |
+| Progress / meter | `sc-meter` (+ inner bar) |
+| Tabs | `sc-tabs`, `sc-tab`, `sc-tab--active` |
+| Lists / tables | `sc-list` + `sc-row` (`sc-row-main`, `sc-row-sub`), `sc-table`, `sc-kv` |
+| Form field | `sc-field`, `sc-label`, `sc-input`, `sc-select`, `sc-textarea`, `sc-hint`, `sc-error` |
+| Notice / toast | `sc-notice`, `--warn/error/good` |
+| Skeleton | `sc-skel`, `sc-skel--row` |
+| Empty state | `sc-empty`, `sc-empty--compact`, `sc-empty-title` |
+| Dialog / menu | native `<dialog class="sc-dialog">` with `sc-dialog-head/body/foot`; `sc-menu`, `sc-menu-item` |
+| Page | `sc-page`, `sc-page--narrow`, `sc-page-head`, `sc-crumbs` |
+| Type | `sc-display`, `sc-h1/h2/h3`, `sc-eyebrow`, `sc-lead`, `sc-caption`, `sc-num`, `sc-truncate`, `sc-sr-only` |
+
+### Layout
+
+- **App shell** (`app.ts`): 56 px top bar — brand mark, primary nav (Matches · Spectate · My Sovereign · Empire when you own a seat · Demo), connection status, user menu. Collapses to a menu button at ≤ 900 px. `<main id="main">` is the only scroll container; a skip link targets it.
+- **HUD** (`features/hud/hud-shell.component.ts`): the galaxy fills the viewport; panels float over it in named slots (`hudTop`, `hudLeft`, `hudRight`, `hudBanner`, `hudBottom`).
+  - ≥ 1280 px: three columns (left rail · galaxy · right rail).
+  - 768–1279 px: rails become drawers opened from edge buttons (Escape closes).
+  - < 768 px: single column; rails and the event log live in one bottom sheet with a three-tab bar; the galaxy takes touch pan and pinch-zoom; controls are ≥ 44 px.
+- **Pages** (lobby, config, my sovereigns, empire): `sc-page` column, max 1200 px, 16 px gutters on phones.
+
+### Accessibility rules
+
+- Landmarks: one `<header>`, one `<nav>` per navigation, one `<main>`; rails are labelled `<aside>`s.
+- The visual event feed is **not** a live region. One visually-hidden `aria-live="polite"` region announces at most one summary every few seconds; the tick counter is not announced.
+- Nothing is truncated without a `title` carrying the full value; ids stay available in tooltips while the UI shows readable names (`util/system-names.ts`).
+- Loading shows skeletons sized like the content they replace (no layout shift); every list has an empty state that says what to do next; every failure has a retry.

@@ -98,7 +98,8 @@
     "terrainDefenseMod": 1.3,
     "lossFractionWinner": 0.3,
     "lossFractionLoser": 0.8,
-    "captureMinAttackPower": 3.0
+    "captureMinAttackPower": 3.0,
+    "militiaDefensePerPop": 0.35
   },
   "movement": {
     "energyCostPerLaneTick": 0.75,
@@ -276,7 +277,8 @@
     "buildTimes": { "scout": 5, "freighter": 8, "corvette": 8, "cruiser": 15, "capital": 30 },
     "fallbackCost": { "energy": 15.0, "minerals": 75.0, "food": 0.0, "tech": 0.0, "influence": 0.0 },
     "fallbackBuildTicks": 10,
-    "maxQueuePerSystem": 2
+    "maxQueuePerSystem": 2,
+    "maxFleetsPerFaction": 8
   },
   "trade": {
     "offerDefaultTicks": 25,
@@ -300,6 +302,9 @@
   "colonisation": {
     "cost": { "energy": 30.0, "minerals": 60.0, "food": 30.0, "tech": 0.0, "influence": 0.0 },
     "starterPopulation": 2,
-    "minGrowthPerTick": 1
+    "minGrowthPerTick": 1,
+    "systemBaseYield": { "energy": 2.0, "minerals": 2.0, "food": 2.0, "tech": 0.5, "influence": 0.0 },
+    "storagePerSystem": 1500.0,
+    "costGrowthPerSystem": 0.25
   }
 }

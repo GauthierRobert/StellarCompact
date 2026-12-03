@@ -235,6 +235,134 @@ const tiles = tileRequests.map(([seed, level, tx, ty]) => {
   };
 });
 
+// --- galaxy shapes: large coordinates, rim cells, aggregate sampling --------
+// Everything above is the `small` galaxy. The sections below pin the shape
+// parameter: the scale-invariant density at huge coordinates, cells at the rim
+// and the core of `large`/`colossal` (cell indices up to +-40960), star-list
+// tiles at each shape's first star-list level and deeper, and the aggregate
+// summary (impostors + representative stars) the server emits for coarse tiles.
+
+const shapeTable = Object.values(gen.GALAXY_SHAPES).map((s) => ({
+  name: s.name,
+  scaleExp: s.scaleExp,
+  rMax: hex(s.rMax),
+  starListMinLevel: s.starListMinLevel,
+  maxLevel: s.maxLevel,
+  expectedStars: hex(s.expectedStars),
+}));
+
+const BIG_SHAPES = [gen.GALAXY_SHAPES.medium, gen.GALAXY_SHAPES.large, gen.GALAXY_SHAPES.colossal];
+const shapeSeeds = [0xc0ffeen, -1n, BigInt.asIntN(64, 0xdeadbeefcafebaben)];
+
+const shapeDensity = [];
+for (const shape of BIG_SHAPES) {
+  const R = shape.rMax;
+  const pts = [[0, 0], [R, 0], [0, -R], [R * 0.999999, 0], [R * 1.0000001, 0], [-0.6 * R, 0.8 * R], [1, 1], [R / 2, R / 2]];
+  for (let i = 0; i < 400; i++) {
+    const h = gen.combine(0x5a9en, BigInt(shape.scaleExp), BigInt(i));
+    pts.push([(gen.unit(h, 1) * 2 - 1) * R * 1.02, (gen.unit(h, 2) * 2 - 1) * R * 1.02]);
+  }
+  for (const [x, y] of pts) {
+    shapeDensity.push([shape.name, hex(x), hex(y), hex(gen.densityAtShape(shape, x, y))]);
+  }
+}
+
+const shapeCells = [];
+for (const shape of BIG_SHAPES) {
+  const half = (shape.rMax / CELL_SIZE) | 0; // cells per half axis
+  const picks = [
+    [0, 0], [-1, -1], [half - 1, 0], [-half, 0], [0, half - 1], [0, -half],
+    [Math.floor(half * 0.7071) - 1, Math.floor(half * 0.7071) - 1], [-(half >> 1), half >> 2],
+    [half >> 3, -(half >> 4)], [3, -2],
+  ];
+  for (let i = 0; i < 12; i++) {
+    const h = gen.combine(0xce11n, BigInt(shape.scaleExp), BigInt(i));
+    // Bias toward the bulge + inner arms, where cells are populated.
+    const r = gen.unit(h, 1) * 0.5 * half;
+    const t = gen.unit(h, 2) * 2 * Math.PI;
+    picks.push([Math.floor(r * Math.cos(t)), Math.floor(r * Math.sin(t))]);
+  }
+  for (const seed of shapeSeeds) {
+    for (const [x, y] of picks) {
+      shapeCells.push({
+        shape: shape.name, seed: signed(seed), x, y,
+        stars: gen.generateCell(seed, { x, y }, shape).map(starRow),
+      });
+    }
+  }
+}
+
+const boundsOf = (shape, level, tx, ty) => {
+  const side = (2 * shape.rMax) / 2 ** level;
+  const minX = -shape.rMax + tx * side;
+  const minY = -shape.rMax + ty * side;
+  return { minX, minY, maxX: minX + side, maxY: minY + side };
+};
+const starsInBounds = (seed, shape, b) => {
+  const stars = [];
+  for (let cy = Math.floor(b.minY / CELL_SIZE); cy <= Math.floor((b.maxY - 1e-9) / CELL_SIZE); cy++) {
+    for (let cx = Math.floor(b.minX / CELL_SIZE); cx <= Math.floor((b.maxX - 1e-9) / CELL_SIZE); cx++) {
+      for (const s of gen.generateCell(seed, { x: cx, y: cy }, shape)) {
+        if (s.x >= b.minX && s.x < b.maxX && s.y >= b.minY && s.y < b.maxY) stars.push(s);
+      }
+    }
+  }
+  stars.sort((a, b2) => (BigInt(a.id) < BigInt(b2.id) ? -1 : 1));
+  return stars;
+};
+/** Tile index at `level` of the normalised position (u, v) in [-1, 1]. */
+const tileAt = (level, u, v) => {
+  const n = 2 ** level;
+  const idx = (w) => Math.min(n - 1, Math.max(0, Math.floor(((w + 1) / 2) * n)));
+  return [idx(u), idx(v)];
+};
+const SPOTS = [[0.001, 0.001], [-0.001, -0.001], [0.31, 0.12], [-0.45, 0.4], [0.98, 0.02], [0.0, -0.995], [0.7, 0.7], [-0.2, -0.05]];
+
+const shapeTiles = [];
+for (const shape of BIG_SHAPES) {
+  const first = shape.starListMinLevel;
+  for (const seed of shapeSeeds.slice(0, 2)) {
+    for (const level of [first, first + 1, first + 3, shape.maxLevel]) {
+      if (level > shape.maxLevel) continue;
+      for (const [u, v] of SPOTS) {
+        const [tx, ty] = tileAt(level, u, v);
+        const b = boundsOf(shape, level, tx, ty);
+        shapeTiles.push({
+          shape: shape.name, seed: signed(seed), level, x: tx, y: ty,
+          bounds: [hex(b.minX), hex(b.minY), hex(b.maxX), hex(b.maxY)],
+          stars: starsInBounds(seed, shape, b).map(starRow),
+        });
+      }
+    }
+  }
+}
+
+const aggregates = [];
+for (const shape of Object.values(gen.GALAXY_SHAPES)) {
+  for (const seed of shapeSeeds.slice(0, 1)) {
+    for (let level = 0; level < shape.starListMinLevel; level++) {
+      // Two footprints per level: the core, and one that walks the spot list.
+      const spots = level === 0 ? [SPOTS[0]] : [SPOTS[0], SPOTS[1 + (level % (SPOTS.length - 1))]];
+      for (const [u, v] of spots) {
+        const [tx, ty] = tileAt(level, u, v);
+        const b = boundsOf(shape, level, tx, ty);
+        const a = gen.summariseAggregate(seed, shape, b);
+        aggregates.push({
+          shape: shape.name, seed: signed(seed), level, x: tx, y: ty,
+          bounds: [hex(b.minX), hex(b.minY), hex(b.maxX), hex(b.maxY)],
+          impostors: a.impostors.map((i) => [hex(i.x), hex(i.y), hex(i.weight)]),
+          avgDensity: hex(a.avgDensity),
+          peakDensity: hex(a.peakDensity),
+          sampleCount: a.sampleCount,
+          sampledCells: a.sampledCells,
+          estimatedStars: hex(a.estimatedStars),
+          representatives: a.representatives.map(starRow),
+        });
+      }
+    }
+  }
+}
+
 // --- write ------------------------------------------------------------------
 
 const fixture = {
@@ -257,6 +385,11 @@ const fixture = {
   cells,
   patches,
   tiles,
+  shapes: shapeTable,
+  shapeDensity,
+  shapeCells,
+  shapeTiles,
+  aggregates,
 };
 
 // One compact row per array element keeps the file diffable without bloating it.
@@ -278,5 +411,6 @@ const outPath = join(here, 'ts_catalog_vectors.json');
 writeFileSync(outPath, lines.join('\n') + '\n');
 console.log(
   `wrote ${outPath}: ${cells.length} cells, ${tiles.length} tiles, ${density.length} density points, ` +
-    `${patches.length} patches (node ${process.version})`,
+    `${patches.length} patches, ${shapeCells.length} shape cells, ${shapeTiles.length} shape tiles, ` +
+    `${aggregates.length} aggregates (node ${process.version})`,
 );

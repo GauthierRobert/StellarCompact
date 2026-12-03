@@ -28,6 +28,11 @@ export interface SystemOverlay {
    */
   readonly starId?: string;
   /** Faction that currently controls this system, or null if unclaimed. */
+  /** World position of the system's star (galaxy units), when the server sent it. */
+  readonly x?: number;
+  readonly y?: number;
+  /** Ids of the factions with a fleet present (presence only, never strength). */
+  readonly fleets?: readonly string[];
   readonly ownerFactionId: string | null;
   /**
    * System activity level: 0 = no activity, 1 = light, 2 = heavy.

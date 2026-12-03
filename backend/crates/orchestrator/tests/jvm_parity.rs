@@ -36,8 +36,12 @@ fn without_appended_fields(mut view: Value) -> Value {
         me.remove("techResearching");
     }
     for (list, fields) in [
-        ("ownSystems", &["laneNeighbours", "hasActiveShipyard"][..]),
+        (
+            "ownSystems",
+            &["laneNeighbours", "hasActiveShipyard", "buildings"][..],
+        ),
         ("ownFleets", &["laneNeighbours"][..]),
+        ("neighbours", &["surveyed"][..]),
     ] {
         for entry in root
             .get_mut(list)
@@ -49,6 +53,24 @@ fn without_appended_fields(mut view: Value) -> Value {
                 for field in fields {
                     entry.remove(*field);
                 }
+            }
+        }
+    }
+    for system in root
+        .get_mut("ownSystems")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        for planet in system
+            .get_mut("ownedPlanets")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(planet) = planet.as_object_mut() {
+                planet.remove("biome");
+                planet.remove("hasTerraformer");
             }
         }
     }

@@ -383,6 +383,9 @@ fn an_empty_record_replays_to_an_empty_timeline() {
 // ------------------------------------------------------- AggressiveMatchTest
 
 const DUEL_SEED: i64 = 0x000C_0FFE_EBA7_71E5;
+/// Room for the aggressor to research its doctrine, raise a fleet that
+/// outguns the victim's militia, and take its systems.
+const DUEL_TICKS: usize = 200;
 
 fn duel_bots() -> Vec<Box<dyn Sovereign>> {
     vec![
@@ -401,7 +404,7 @@ fn event_counts(record: &MatchRecord) -> BTreeMap<&'static str, usize> {
 
 #[test]
 fn aggressor_drives_war_battle_capture_and_a_victory_outcome() {
-    let record = run(&scenarios::duel(DUEL_SEED), duel_bots(), 30);
+    let record = run(&scenarios::duel(DUEL_SEED), duel_bots(), DUEL_TICKS);
     let events = event_counts(&record);
     for kind in [
         "WarDeclared",
@@ -417,7 +420,10 @@ fn aggressor_drives_war_battle_capture_and_a_victory_outcome() {
     }
     assert_eq!(record.outcome, Outcome::Victory);
     assert_eq!(record.final_state.status, GameStatus::Concluded);
-    assert!(record.tick_count() < 30, "a victory ends the match early");
+    assert!(
+        record.tick_count() < DUEL_TICKS,
+        "a victory ends the match early"
+    );
     assert_eq!(
         record.final_state.tick,
         record.ticks.last().unwrap().tick,
@@ -442,9 +448,9 @@ fn aggressor_drives_war_battle_capture_and_a_victory_outcome() {
 #[test]
 fn the_combat_match_is_fully_deterministic_via_replay() {
     let scenario = scenarios::duel(DUEL_SEED);
-    let record = run(&scenario, duel_bots(), 30);
+    let record = run(&scenario, duel_bots(), DUEL_TICKS);
     assert_eq!(replay_hashes(&record, &scenario), hashes(&record));
-    assert_eq!(run(&scenario, duel_bots(), 30), record);
+    assert_eq!(run(&scenario, duel_bots(), DUEL_TICKS), record);
 }
 
 // --------------------------------------------------- ThreeAgentHourMatchTest

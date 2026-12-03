@@ -33,16 +33,20 @@
 //! The projection is pure and every list is sorted by id, so the same state
 //! always yields the same view.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use stellar_engine::action::EspionageOperation;
+use stellar_engine::config::BalanceProfile;
+use stellar_engine::resolve::{combat, development, market, routes, shipyard, trade, victory};
 use stellar_engine::state::{
-    ActiveSystem, BuildingStatus, BuildingType, Faction, FactionId, Fleet, FleetId, GameState,
-    Planet, SystemId, TechId, TechStatus, TreatyStatus, TreatyType,
+    ActiveSystem, Biome, BuildingStatus, BuildingType, Faction, FactionId, Fleet, FleetId,
+    GameState, Planet, SystemId, TechId, TechStatus, TreatyStatus, TreatyType,
 };
 
 use super::{
-    FleetView, InboxMessage, NeighbourView, OfferView, PlanetView, RepEntry, SelfView,
-    SystemAdjacency, SystemView, TreatyView, WorldView,
+    FleetView, InboxMessage, NeighbourView, OfferView, OrderView, PlanetView, RepEntry, RouteView,
+    RulesView, SelfView, ShipBuildView, ShipRuleView, SightedRouteView, SystemAdjacency,
+    SystemView, TradeOfferView, TreatyView, VictoryHoldView, WorldView,
 };
 
 /// A view could not be built.
@@ -69,6 +73,33 @@ impl WorldViewBuilder {
         observer: &FactionId,
         inbox: &[InboxMessage],
     ) -> Result<WorldView, ViewError> {
+        Self::project(state, adjacency, observer, inbox, None)
+    }
+
+    /// [`build`](Self::build) plus everything that needs the match's balance
+    /// profile: the `rules` price list, `terraformReady` / `terraformsTo` on own
+    /// planets and `canCapture` on own fleets. The profile is public
+    /// configuration; nothing about another faction is derived from it.
+    ///
+    /// # Errors
+    /// [`ViewError::UnknownFaction`] if `observer` is not in `state`.
+    pub fn build_with_profile(
+        state: &GameState,
+        adjacency: &SystemAdjacency,
+        observer: &FactionId,
+        inbox: &[InboxMessage],
+        profile: &BalanceProfile,
+    ) -> Result<WorldView, ViewError> {
+        Self::project(state, adjacency, observer, inbox, Some(profile))
+    }
+
+    fn project(
+        state: &GameState,
+        adjacency: &SystemAdjacency,
+        observer: &FactionId,
+        inbox: &[InboxMessage],
+        profile: Option<&BalanceProfile>,
+    ) -> Result<WorldView, ViewError> {
         let me = state
             .factions
             .get(observer)
@@ -81,7 +112,7 @@ impl WorldViewBuilder {
         let mut neighbours = Vec::new();
         for system in state.systems.values() {
             if system.is_owned_by(observer) {
-                own_systems.push(own_system_view(system, adjacency));
+                own_systems.push(own_system_view(system, adjacency, profile));
                 continue;
             }
             // Foreign or neutral: included only if a visibility rule reveals it.
@@ -109,6 +140,7 @@ impl WorldViewBuilder {
                 rough_strength: rough_strength(system),
                 last_seen_tick: state.tick,
                 explored: true,
+                surveyed: me.has_explored(&system.id),
                 colonisable_planets,
                 reachable_via_fleet: colony_fleet,
             });
@@ -118,7 +150,7 @@ impl WorldViewBuilder {
             .fleets
             .values()
             .filter(|f| f.owner == *observer)
-            .map(|f| fleet_view(f, adjacency))
+            .map(|f| fleet_view(f, adjacency, profile))
             .collect();
 
         let treaties = state
@@ -142,7 +174,9 @@ impl WorldViewBuilder {
             })
             .collect();
 
-        let pending_offers = state
+        // Legacy directed market orders and directed trade offers share the
+        // offer id space; both are listed, by ascending id.
+        let mut pending_offers: Vec<OfferView> = state
             .market_orders
             .values()
             .filter(|o| o.addressee.as_ref() == Some(observer))
@@ -151,6 +185,30 @@ impl WorldViewBuilder {
                 from: o.faction.clone(),
                 expires_tick: o.expires_tick,
             })
+            .chain(
+                state
+                    .trade_offers
+                    .values()
+                    .filter(|o| o.to == *observer)
+                    .map(|o| OfferView {
+                        id: o.id.clone(),
+                        from: o.from.clone(),
+                        expires_tick: o.expires_tick,
+                    }),
+            )
+            .collect();
+        pending_offers.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let revealed: BTreeSet<&SystemId> = neighbours
+            .iter()
+            .map(|n: &NeighbourView| &n.system_id)
+            .collect();
+        let trade_hubs = state
+            .systems
+            .values()
+            .filter(|s| s.is_owned_by(observer) || revealed.contains(&s.id))
+            .filter(|s| trade::can_trade_at(state, observer, s))
+            .map(|s| s.id.clone())
             .collect();
 
         Ok(WorldView {
@@ -172,6 +230,68 @@ impl WorldViewBuilder {
             events: Vec::new(),
             inbox: inbox.to_vec(),
             at_war_with: at_war_with(state, observer),
+            ship_builds: state
+                .ship_builds
+                .values()
+                .filter(|b| b.owner == *observer)
+                .map(|b| ShipBuildView {
+                    id: b.id.clone(),
+                    system: b.system.clone(),
+                    ship_spec: b.spec.clone(),
+                    remaining_ticks: b.remaining_ticks,
+                })
+                .collect(),
+            routes: state
+                .routes
+                .values()
+                .filter(|r| r.owner == *observer)
+                .map(|r| RouteView {
+                    id: r.id.clone(),
+                    system_a: r.system_a.clone(),
+                    system_b: r.system_b.clone(),
+                    status: r.status,
+                    volume: r.volume,
+                })
+                .collect(),
+            sighted_routes: sighted_routes(state, adjacency, observer),
+            trade_offers: state
+                .trade_offers
+                .values()
+                .filter(|o| o.from == *observer || o.to == *observer)
+                .map(|o| TradeOfferView {
+                    id: o.id.clone(),
+                    from: o.from.clone(),
+                    to: o.to.clone(),
+                    give: o.give,
+                    receive: o.receive,
+                    expires_tick: o.expires_tick,
+                })
+                .collect(),
+            orders: state
+                .market_orders
+                .values()
+                .filter(|o| o.faction == *observer && !o.is_directed() && o.is_live())
+                .map(|o| OrderView {
+                    id: o.id.clone(),
+                    hub: o.hub_system.clone(),
+                    side: o.side,
+                    resource: o.resource,
+                    quantity: o.quantity,
+                    price: o.price,
+                    expires_tick: o.expires_tick,
+                })
+                .collect(),
+            trade_hubs,
+            victory_holds: state
+                .victory_holds
+                .iter()
+                .map(|(kind, hold)| VictoryHoldView {
+                    kind: kind.clone(),
+                    holders: hold.holders.clone(),
+                    since_tick: hold.since_tick,
+                })
+                .collect(),
+            rules: profile.map(|profile| rules_view(state, me, profile)),
         })
     }
 
@@ -285,13 +405,192 @@ fn techs_with(me: &Faction, status: TechStatus) -> Vec<TechId> {
     known
 }
 
-fn own_system_view(system: &ActiveSystem, adjacency: &SystemAdjacency) -> SystemView {
+/// Enemy routes an own fleet could strike now: the observer is at war with
+/// the route's owner and has a fleet parked at one of its endpoints or one
+/// lane hop from it (a fleet watches the traffic around it). Ascending by id.
+fn sighted_routes(
+    state: &GameState,
+    adjacency: &SystemAdjacency,
+    observer: &FactionId,
+) -> Vec<SightedRouteView> {
+    let enemies = at_war_with(state, observer);
+    if enemies.is_empty() {
+        return Vec::new();
+    }
+    let in_range = |fleet: &Fleet, system: &SystemId| {
+        fleet.owner == *observer
+            && !en_route(fleet)
+            && fleet
+                .location
+                .as_ref()
+                .is_some_and(|at| at == system || adjacency.neighbours(at).contains(system))
+    };
+    state
+        .routes
+        .values()
+        .filter(|route| enemies.contains(&route.owner))
+        .filter_map(|route| {
+            [&route.system_a, &route.system_b]
+                .into_iter()
+                .find_map(|end| {
+                    // `fleets` iterates by ascending id: the lowest id in range.
+                    state
+                        .fleets
+                        .values()
+                        .find(|fleet| in_range(fleet, end))
+                        .map(|fleet| (end, fleet))
+                })
+                .map(|(end, fleet)| SightedRouteView {
+                    id: route.id.clone(),
+                    owner: route.owner.clone(),
+                    at: end.clone(),
+                    status: route.status,
+                    via_fleet: fleet.id.clone(),
+                })
+        })
+        .collect()
+}
+
+/// Remaining slots under a cap, never negative.
+fn slots_free(cap: usize, used: usize) -> i32 {
+    i32::try_from(cap.saturating_sub(used)).unwrap_or(i32::MAX)
+}
+
+/// The price list for `me`: profile costs filtered to what `me` has unlocked.
+fn rules_view(state: &GameState, me: &Faction, profile: &BalanceProfile) -> RulesView {
+    let ships = profile
+        .shipyard
+        .costs
+        .keys()
+        .filter(|spec| development::capability_unlocked(me, spec, profile))
+        .map(|spec| {
+            (
+                spec.clone(),
+                ShipRuleView {
+                    cost: profile.shipyard.cost_of(spec),
+                    build_ticks: profile.shipyard.build_ticks_of(spec),
+                },
+            )
+        })
+        .collect();
+    let buildings = BuildingType::ALL
+        .iter()
+        .filter(|b| development::capability_unlocked(me, b.config_key(), profile))
+        .filter_map(|b| {
+            profile
+                .construction
+                .costs
+                .get(b.config_key())
+                .map(|cost| (b.name().to_owned(), *cost))
+        })
+        .collect();
+    let research = profile
+        .tech
+        .costs
+        .iter()
+        .filter_map(|(tech, cost)| TechId::try_new(tech.as_str()).ok().map(|id| (id, *cost)))
+        .filter(|(id, _)| {
+            !me.tech_progress.contains_key(id) && development::prerequisites_met(me, id, profile)
+        })
+        .collect();
+    let espionage = EspionageOperation::ALL
+        .iter()
+        .filter_map(|op| {
+            profile
+                .espionage
+                .cost
+                .get(op.config_key())
+                .map(|cost| (op.name().to_owned(), *cost))
+        })
+        .collect();
+    let cap = |n: i32| usize::try_from(n).unwrap_or(0);
+    let biome_yields = state
+        .systems
+        .values()
+        .filter(|s| s.is_owned_by(&me.id))
+        .flat_map(|s| s.planets.iter())
+        .filter_map(|p| {
+            profile
+                .resources
+                .biome_yields
+                .get(p.biome.config_key())
+                .map(|yields| (p.biome.name().to_owned(), *yields))
+        })
+        .collect();
+    RulesView {
+        colony_cost: stellar_engine::resolve::colony_cost(state, &me.id, profile),
+        system_base_yield: profile.colonisation.system_base_yield,
+        storage_cap: profile.colonisation.storage_per_system
+            * f64::from(
+                u32::try_from(
+                    state
+                        .systems
+                        .values()
+                        .filter(|s| s.is_owned_by(&me.id))
+                        .count()
+                        .max(1),
+                )
+                .unwrap_or(u32::MAX),
+            ),
+        system_defense_per_pop: combat::militia_defense(1, profile),
+        biome_yields,
+        terraform_step_cost: profile.construction.terraform_step_cost,
+        ships,
+        buildings,
+        research,
+        espionage,
+        ship_queue_per_system: profile.shipyard.max_queue_per_system,
+        fleet_slots_free: slots_free(
+            cap(profile.shipyard.max_fleets_per_faction),
+            shipyard::fleets_of(state, &me.id),
+        ),
+        route_setup_cost_per_volume: profile.routes.setup_cost_per_volume,
+        route_max_volume: profile.routes.max_volume,
+        route_slots_free: slots_free(
+            routes::capacity(state, &me.id, profile),
+            routes::owned_count(state, &me.id),
+        ),
+        offer_slots_free: slots_free(
+            cap(profile.trade.max_open_offers_per_faction),
+            trade::open_offers_of(state, &me.id),
+        ),
+        order_slots_free: slots_free(
+            cap(profile.trade.max_open_orders_per_faction),
+            trade::open_orders_of(state, &me.id),
+        ),
+        market_currency: market::currency_of(profile),
+        victory_condition: profile.victory.active.name().to_owned(),
+        victory_hold_ticks: victory::required_hold_ticks(profile),
+    }
+}
+
+/// The next rung of the terraform ladder above `biome`, if any.
+fn terraforms_to(biome: Biome, profile: &BalanceProfile) -> Option<Biome> {
+    let next = profile
+        .construction
+        .terraform_chain
+        .get(biome.config_key())?;
+    Biome::ALL
+        .iter()
+        .copied()
+        .find(|candidate| candidate.config_key() == next)
+}
+
+fn own_system_view(
+    system: &ActiveSystem,
+    adjacency: &SystemAdjacency,
+    profile: Option<&BalanceProfile>,
+) -> SystemView {
     let has_shipyard = system
         .planets
         .iter()
         .flat_map(|p| p.buildings.iter())
         .any(|b| b.building_type == BuildingType::Shipyard);
-    let mut owned_planets: Vec<PlanetView> = system.planets.iter().map(planet_view).collect();
+    let mut owned_planets: Vec<PlanetView> = system
+        .planets
+        .iter()
+        .map(|planet| planet_view(planet, profile))
+        .collect();
     // Stable sort: planets sharing an id keep roster order.
     owned_planets.sort_by(|a, b| a.id.cmp(&b.id));
     SystemView {
@@ -308,10 +607,18 @@ fn own_system_view(system: &ActiveSystem, adjacency: &SystemAdjacency) -> System
             .any(|b| {
                 b.building_type == BuildingType::Shipyard && b.status == BuildingStatus::Active
             }),
+        buildings: system.planets.iter().flat_map(|p| p.buildings.iter()).fold(
+            BTreeMap::new(),
+            |mut counts, b| {
+                let count: &mut i32 = counts.entry(b.building_type.name().to_owned()).or_default();
+                *count = count.saturating_add(1);
+                counts
+            },
+        ),
     }
 }
 
-fn planet_view(planet: &Planet) -> PlanetView {
+fn planet_view(planet: &Planet, profile: Option<&BalanceProfile>) -> PlanetView {
     let slots = usize::try_from(planet.slots_total).unwrap_or(0);
     let mut occupied = vec![false; slots];
     for building in &planet.buildings {
@@ -332,10 +639,21 @@ fn planet_view(planet: &Planet) -> PlanetView {
         first_free_slot: first_free_slot
             .and_then(|index| i32::try_from(index).ok())
             .unwrap_or(-1),
+        biome: Some(planet.biome),
+        has_terraformer: planet
+            .buildings
+            .iter()
+            .any(|b| b.building_type == BuildingType::Terraformer),
+        terraform_ready: profile.is_some_and(|p| development::terraform_ready(planet, p)),
+        terraforms_to: profile.and_then(|p| terraforms_to(planet.biome, p)),
     }
 }
 
-fn fleet_view(fleet: &Fleet, adjacency: &SystemAdjacency) -> FleetView {
+fn fleet_view(
+    fleet: &Fleet,
+    adjacency: &SystemAdjacency,
+    profile: Option<&BalanceProfile>,
+) -> FleetView {
     FleetView {
         lane_neighbours: fleet
             .location
@@ -349,6 +667,14 @@ fn fleet_view(fleet: &Fleet, adjacency: &SystemAdjacency) -> FleetView {
             .ships
             .iter()
             .fold(0i32, |sum, ship| sum.wrapping_add(ship.count)),
+        can_capture: profile.is_some_and(|p| combat::can_capture(fleet, p)),
+        strength: profile.map_or(0, |p| {
+            // Saturating float-to-int: a fleet's power is far inside `i32`.
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                combat::attack_power(fleet, p).floor() as i32
+            }
+        }),
     }
 }
 

@@ -1,30 +1,50 @@
-//! Generates a tile from `(gameSeed, address)` by calling the pure galaxy crate.
+//! Generates a tile from `(gameSeed, shape, address)` by calling the pure galaxy crate.
 //!
 //! Nothing here is stored and nothing here reads mutable state: the same inputs give a
 //! byte-identical payload on every call and every machine, so the HTTP layer may cache the
 //! encoded body forever.
+//!
+//! # Bounded work, at every level of every shape
+//!
+//! * A **star-list** tile enumerates the placement cells its footprint overlaps — at most
+//!   5 x 5 at the first star-list level of any shape (that is how the level is derived, see
+//!   [`GalaxyShape::star_list_min_level`]), fewer below.
+//! * An **aggregate** tile never enumerates its footprint, which can hold billions of stars:
+//!   it takes 64 density samples and generates at most 256 sampled cells for its
+//!   representative stars ([`stellar_galaxy::aggregate`]).
+//!
+//! So no tile costs more than a few thousand star candidates, whatever the galaxy size.
 
-use stellar_galaxy::{GameSeed, TileAddress, TileBounds, catalog, density};
+use stellar_galaxy::{GalaxyShape, GameSeed, TileAddress, TileBounds, aggregate, catalog};
 
 use super::payload::{
     AggregateTile, ColorStats, Impostor, SCHEMA_VERSION, StarDto, StarListTile, TilePayload,
 };
 
-/// Density samples per axis when summarising a coarse tile region.
-const AGG_SAMPLES_PER_AXIS: u32 = 8;
-
-/// Cap on impostors emitted per aggregate tile (bounded payload).
-const MAX_IMPOSTORS: usize = 64;
-
-/// The tile at `address`: an aggregate below the star-list boundary, a star list from it down.
+/// The tile at `address` of the small galaxy.
 #[must_use]
 pub fn generate(seed: GameSeed, address: TileAddress) -> TilePayload {
-    let bbox = address.bounds();
-    if address.is_star_list() {
-        TilePayload::StarList(star_list(seed, address, bbox))
+    generate_in(seed, GalaxyShape::SMALL, address)
+}
+
+/// The tile at `address` of a galaxy of the given shape: an aggregate below the shape's
+/// star-list boundary, a star list from it down.
+#[must_use]
+pub fn generate_in(seed: GameSeed, shape: GalaxyShape, address: TileAddress) -> TilePayload {
+    let bbox = shape.tile_bounds(address);
+    if shape.is_star_list_level(address.level()) {
+        TilePayload::StarList(star_list(seed, shape, address, bbox))
     } else {
-        TilePayload::Aggregate(aggregate(address, bbox))
+        TilePayload::Aggregate(aggregate_tile(seed, shape, address, bbox))
     }
+}
+
+/// Generates and serialises the small-galaxy tile.
+///
+/// # Errors
+/// See [`generate_json_in`].
+pub fn generate_json(seed: GameSeed, address: TileAddress) -> Result<Vec<u8>, serde_json::Error> {
+    generate_json_in(seed, GalaxyShape::SMALL, address)
 }
 
 /// Generates and serialises the tile: the exact identity bytes the endpoint serves.
@@ -32,55 +52,48 @@ pub fn generate(seed: GameSeed, address: TileAddress) -> TilePayload {
 /// # Errors
 /// Only if JSON serialisation fails, which the payload types rule out (no maps with
 /// non-string keys, no fallible `Serialize` impls); surfaced rather than unwrapped.
-pub fn generate_json(seed: GameSeed, address: TileAddress) -> Result<Vec<u8>, serde_json::Error> {
-    serde_json::to_vec(&generate(seed, address))
+pub fn generate_json_in(
+    seed: GameSeed,
+    shape: GalaxyShape,
+    address: TileAddress,
+) -> Result<Vec<u8>, serde_json::Error> {
+    serde_json::to_vec(&generate_in(seed, shape, address))
 }
 
-/// Samples the density field on a grid over the region for the stats and keeps the densest
-/// sample points as impostors. Independent of the seed: the field is the galaxy's fixed shape.
-fn aggregate(address: TileAddress, bbox: TileBounds) -> AggregateTile {
-    let step_x = (bbox.max_x - bbox.min_x) / f64::from(AGG_SAMPLES_PER_AXIS);
-    let step_y = (bbox.max_y - bbox.min_y) / f64::from(AGG_SAMPLES_PER_AXIS);
-
-    let mut impostors = Vec::with_capacity((AGG_SAMPLES_PER_AXIS * AGG_SAMPLES_PER_AXIS) as usize);
-    let mut sum = 0.0_f64;
-    let mut peak = 0.0_f64;
-    let mut samples = 0_u32;
-    for iy in 0..AGG_SAMPLES_PER_AXIS {
-        for ix in 0..AGG_SAMPLES_PER_AXIS {
-            let x = bbox.min_x + (f64::from(ix) + 0.5) * step_x;
-            let y = bbox.min_y + (f64::from(iy) + 0.5) * step_y;
-            let weight = density::density_at(x, y);
-            sum += weight;
-            samples += 1;
-            if weight > peak {
-                peak = weight;
-            }
-            if weight > 0.0 {
-                impostors.push(Impostor { x, y, weight });
-            }
-        }
-    }
-
-    // Brightest first. The sort is stable over a deterministic sample order, so ties keep
-    // their row-major position.
-    impostors.sort_by(|a, b| b.weight.total_cmp(&a.weight));
-    impostors.truncate(MAX_IMPOSTORS);
-
+/// The bounded summary of a coarse tile: density impostors (the seed-independent glow of
+/// the galaxy's fixed shape at this tile's resolution) and a capped sample of real stars.
+fn aggregate_tile(
+    seed: GameSeed,
+    shape: GalaxyShape,
+    address: TileAddress,
+    bbox: TileBounds,
+) -> AggregateTile {
+    let summary = aggregate::summarise(seed, shape, &bbox);
     AggregateTile {
         level: address.level(),
         x: address.x(),
         y: address.y(),
+        shape: shape.name(),
         bbox,
-        impostors,
+        impostors: summary
+            .impostors
+            .iter()
+            .map(|s| Impostor {
+                x: s.x,
+                y: s.y,
+                weight: s.weight,
+            })
+            .collect(),
+        stars: summary
+            .representatives
+            .into_iter()
+            .map(StarDto::from)
+            .collect(),
         color_stats: ColorStats {
-            avg_density: if samples == 0 {
-                0.0
-            } else {
-                sum / f64::from(samples)
-            },
-            peak_density: peak,
-            sample_count: samples,
+            avg_density: summary.avg_density,
+            peak_density: summary.peak_density,
+            sample_count: summary.sample_count,
+            estimated_stars: summary.estimated_stars,
         },
         schema_version: SCHEMA_VERSION,
     }
@@ -88,13 +101,19 @@ fn aggregate(address: TileAddress, bbox: TileBounds) -> AggregateTile {
 
 /// Every catalog star inside the footprint, in unsigned-id order. Work is bounded by the
 /// cells the footprint overlaps (at most 5x5 at the first star-list level), never the catalog.
-fn star_list(seed: GameSeed, address: TileAddress, bbox: TileBounds) -> StarListTile {
+fn star_list(
+    seed: GameSeed,
+    shape: GalaxyShape,
+    address: TileAddress,
+    bbox: TileBounds,
+) -> StarListTile {
     StarListTile {
         level: address.level(),
         x: address.x(),
         y: address.y(),
+        shape: shape.name(),
         bbox,
-        stars: catalog::tile_stars(seed, &bbox)
+        stars: catalog::tile_stars_in(seed, shape, &bbox)
             .into_iter()
             .map(StarDto::from)
             .collect(),
@@ -107,6 +126,7 @@ mod tests {
     use serde_json::{Value, json};
     use stellar_galaxy::{
         Cell, StarId,
+        aggregate::{MAX_IMPOSTORS, MAX_REPRESENTATIVES},
         catalog::{CellRange, generate_cell},
         tile::STAR_LIST_MIN_LEVEL,
     };
@@ -159,11 +179,135 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_is_independent_of_the_seed() {
-        assert_eq!(
+    fn aggregate_glow_is_independent_of_the_seed_but_its_stars_are_not() {
+        let (TilePayload::Aggregate(a), TilePayload::Aggregate(b)) = (
             generate(GameSeed::new(1), address(2, 1, 2)),
-            generate(GameSeed::new(-99), address(2, 1, 2))
+            generate(GameSeed::new(-99), address(2, 1, 2)),
+        ) else {
+            panic!("level 2 is an aggregate");
+        };
+        // The impostors and stats are the galaxy's fixed shape …
+        assert_eq!(a.impostors, b.impostors);
+        assert_eq!(a.color_stats, b.color_stats);
+        // … the representative stars are that seed's real stars.
+        assert_ne!(a.stars, b.stars);
+        assert!(!a.stars.is_empty() && a.stars.len() <= MAX_REPRESENTATIVES);
+        assert!(a.stars.iter().all(|s| a.bbox.contains(s.x, s.y)));
+        assert!(
+            a.stars
+                .windows(2)
+                .all(|w| w[0].brightness >= w[1].brightness)
         );
+    }
+
+    /// Every representative star of an aggregate tile is a star of the star-list tiles
+    /// below it: zooming in only adds stars.
+    #[test]
+    fn aggregate_stars_reappear_in_the_star_lists_below() {
+        for shape in [GalaxyShape::SMALL, GalaxyShape::COLOSSAL] {
+            let first = shape.star_list_min_level();
+            let mid = (1u64 << (first - 1)) / 2;
+            let parent = address(first - 1, mid, mid);
+            let TilePayload::Aggregate(agg) = generate_in(GameSeed::new(42), shape, parent) else {
+                panic!("aggregate level");
+            };
+            let children: Vec<StarDto> = parent
+                .children()
+                .expect("not the deepest level")
+                .into_iter()
+                .flat_map(|child| match generate_in(GameSeed::new(42), shape, child) {
+                    TilePayload::StarList(t) => t.stars,
+                    TilePayload::Aggregate(_) => panic!("star-list level"),
+                })
+                .collect();
+            assert!(!agg.stars.is_empty());
+            for star in &agg.stars {
+                assert!(children.contains(star), "{shape}: {star:?} missing below");
+            }
+        }
+    }
+
+    /// The scale guarantee: random tiles at EVERY level of EVERY shape — including the
+    /// billion-star class — are generated from a bounded number of cells, into a bounded
+    /// payload, in bounded time. Nothing here depends on how many stars the tile covers.
+    #[test]
+    fn generation_is_bounded_at_every_level_of_every_shape() {
+        use std::time::{Duration, Instant};
+        use stellar_galaxy::aggregate::REP_GRID;
+
+        const TILES_PER_LEVEL: u64 = 24;
+        /// Generous for an unoptimised build on a loaded machine; release is ~100x faster.
+        const PER_TILE: Duration = Duration::from_millis(250);
+
+        let seed = GameSeed::new(0xC0_FFEE);
+        let mut worst = Duration::ZERO;
+        let mut generated = 0u32;
+        for shape in GalaxyShape::ALL {
+            for level in 0..=shape.max_level() {
+                let n = 1u64 << level;
+                for i in 0..TILES_PER_LEVEL.min(n * n) {
+                    // A deterministic scatter that always includes the dense core tile.
+                    let (x, y) = if i == 0 {
+                        (n / 2, n / 2)
+                    } else {
+                        (
+                            i.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17) % n,
+                            i.wrapping_mul(0xBF58_476D_1CE4_E5B9).rotate_left(29) % n,
+                        )
+                    };
+                    let addr = address(level, x, y);
+                    let bbox = shape.tile_bounds(addr);
+                    let cells = CellRange::covering(&bbox).cell_count();
+                    let started = Instant::now();
+                    let payload = generate_in(seed, shape, addr);
+                    let took = started.elapsed();
+                    worst = worst.max(took);
+                    generated += 1;
+                    assert!(took < PER_TILE, "{shape} {level}/{x}/{y} took {took:?}");
+                    match payload {
+                        TilePayload::StarList(t) => {
+                            assert!(shape.is_star_list_level(level));
+                            // At most 5 x 5 cells (6 x 6 when the footprint straddles cells).
+                            assert!(cells <= 36, "{shape} L{level}: {cells} cells");
+                            assert!(t.stars.len() <= 36 * 12);
+                            assert!(t.stars.iter().all(|s| bbox.contains(s.x, s.y)));
+                        }
+                        TilePayload::Aggregate(t) => {
+                            assert!(!shape.is_star_list_level(level));
+                            // The footprint may hold billions of cells; the work never does.
+                            assert!(cells >= 100);
+                            assert!(t.stars.len() <= MAX_REPRESENTATIVES);
+                            assert!(t.impostors.len() <= MAX_IMPOSTORS);
+                            let sampled = stellar_galaxy::aggregate::summarise(seed, shape, &bbox)
+                                .sampled_cells;
+                            assert!(sampled <= REP_GRID * REP_GRID);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(generated > 1500, "{generated} tiles");
+        // The whole-galaxy tile of the billion-star class covers ~1.7e9 cells.
+        let root = GalaxyShape::COLOSSAL.tile_bounds(address(0, 0, 0));
+        assert!(CellRange::covering(&root).cell_count() > 1_000_000_000);
+        eprintln!("bounded generation: {generated} tiles, worst {worst:?}");
+    }
+
+    #[test]
+    fn the_same_address_is_a_different_tile_in_each_shape() {
+        let seed = GameSeed::new(7);
+        let addr = address(5, 16, 16);
+        let TilePayload::StarList(small) = generate_in(seed, GalaxyShape::SMALL, addr) else {
+            panic!("level 5 lists stars in the small galaxy");
+        };
+        let TilePayload::Aggregate(big) = generate_in(seed, GalaxyShape::COLOSSAL, addr) else {
+            panic!("level 5 is an aggregate in the colossal galaxy");
+        };
+        assert_eq!((small.shape, big.shape), ("small", "colossal"));
+        assert_eq!(big.bbox.min_x, 0.0);
+        assert_eq!(big.bbox.max_x, 128_000.0);
+        assert!(big.color_stats.estimated_stars > 1e6);
+        assert_eq!(generate(seed, addr), TilePayload::StarList(small));
     }
 
     #[test]
@@ -235,9 +379,20 @@ mod tests {
                 "kind",
                 "level",
                 "schemaVersion",
+                "shape",
+                "stars",
                 "x",
                 "y"
             ]
+        );
+        assert_eq!(tile["shape"], "small");
+        assert!(tile["colorStats"]["estimatedStars"].is_f64());
+        let star = tile["stars"][0].as_object().expect("representative star");
+        let mut star_keys: Vec<_> = star.keys().map(String::as_str).collect();
+        star_keys.sort_unstable();
+        assert_eq!(
+            star_keys,
+            ["brightness", "localId", "size", "spectral", "x", "y"]
         );
         assert_eq!(tile["kind"], "aggregate");
         assert_eq!(tile["level"], json!(1));
@@ -265,10 +420,19 @@ mod tests {
         keys.sort_unstable();
         assert_eq!(
             keys,
-            ["bbox", "kind", "level", "schemaVersion", "stars", "x", "y"]
+            [
+                "bbox",
+                "kind",
+                "level",
+                "schemaVersion",
+                "shape",
+                "stars",
+                "x",
+                "y"
+            ]
         );
         assert_eq!(tile["kind"], "starlist");
-        assert_eq!(tile["schemaVersion"], json!(2));
+        assert_eq!(tile["schemaVersion"], json!(3));
         assert_eq!(
             tile["bbox"],
             json!({"minX": 0.0, "minY": 0.0, "maxX": 250.0, "maxY": 250.0})

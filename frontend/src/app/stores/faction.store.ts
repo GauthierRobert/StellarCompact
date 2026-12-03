@@ -35,6 +35,14 @@ export interface FactionSnapshot {
   readonly systemCount: number;
   /** Whether this faction has been eliminated. */
   readonly eliminated: boolean;
+  /** Config-weighted leaderboard score (live matches; absent in the demo). */
+  readonly score?: number;
+  /** Leaderboard rank, 1 = leader (live matches). */
+  readonly rank?: number;
+  /** Who plays the seat: SCRIPTED | AGGRESSIVE | LLM (live matches). */
+  readonly seatType?: string;
+  /** The seat has a human owner attached (public flag; never who). */
+  readonly configured?: boolean;
 }
 
 /** A tick payload that updates faction snapshots. */
@@ -64,6 +72,20 @@ export class FactionStore {
   /** All factions as an immutable array, sorted by systemCount descending (leaderboard order). */
   readonly factions = computed<readonly FactionSnapshot[]>(() =>
     [...this._factions().values()].sort((a, b) => b.systemCount - a.systemCount),
+  );
+
+  /**
+   * Standings order: by leaderboard rank when the server supplied one, else by
+   * system count. Ties fall back to the faction id so the order is stable
+   * tick-to-tick (no row jitter).
+   */
+  readonly ranked = computed<readonly FactionSnapshot[]>(() =>
+    [...this._factions().values()].sort(
+      (a, b) =>
+        (a.rank ?? 1e9) - (b.rank ?? 1e9) ||
+        b.systemCount - a.systemCount ||
+        a.factionId.localeCompare(b.factionId),
+    ),
   );
 
   /** Active (non-eliminated) factions. */

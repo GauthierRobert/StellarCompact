@@ -38,6 +38,8 @@
 //! | [`pathfinder`] | shortest path by lane ticks |
 //! | [`home`] | balanced, separated home-system placement |
 //! | [`tile`] | quadtree addressing, tile bounds, Hilbert curve |
+//! | [`shape`] | [`GalaxyShape`]: size classes, scale-invariant density, shape-derived LOD |
+//! | [`aggregate`] | bounded-cost summaries of coarse tiles (impostors + representative stars) |
 //!
 //! # Example
 //!
@@ -72,6 +74,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod aggregate;
 pub mod catalog;
 pub mod constants;
 pub mod density;
@@ -79,6 +82,7 @@ pub mod hash;
 pub mod home;
 pub mod lane;
 pub mod pathfinder;
+pub mod shape;
 pub mod star;
 pub mod starfield;
 pub mod system;
@@ -90,6 +94,7 @@ pub use hash::Salt;
 pub use home::{HomeConfigError, HomePlacement, HomePlacementConfig, HomePlacementError};
 pub use lane::{Lane, LaneError, LaneGraph, LaneGraphError};
 pub use pathfinder::Path;
+pub use shape::GalaxyShape;
 pub use star::{CatalogStar, Cell, GameSeed, SpectralClass, Star, StarCoords, StarId};
 pub use system::{
     Biome, InvalidPlanet, Planet, PlanetSize, Resource, ResourceYield, StarAttributes, StarSystem,

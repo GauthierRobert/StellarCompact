@@ -187,11 +187,12 @@ impl Seat for ScriptedSeat {
         _call: PhaseCall,
     ) -> Result<SeatDecision, SeatError> {
         let actor = self.sovereign.faction_id().clone();
-        let view = WorldViewBuilder::build(
+        let view = WorldViewBuilder::build_with_profile(
             &ctx.state,
             &ctx.adjacency,
             &actor,
             ctx.inbox.for_recipient(&actor),
+            &ctx.profile,
         )?;
         let response = self.sovereign.decide(&view);
         let valid_actions = response

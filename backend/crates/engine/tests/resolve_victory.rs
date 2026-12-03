@@ -111,7 +111,8 @@ fn profile(k: &Knobs) -> BalanceProfile {
         },
         wonder: Wonder {
             stages: k.wonder_stages,
-            hold_ticks: 30,
+            // The hold timers have their own tests (resolve_mechanics).
+            hold_ticks: 0,
         },
         score_weights: weights(),
         hard_tick_limit: k.hard_tick_limit,

@@ -117,8 +117,8 @@ fn embeds_rules_summary_schema_and_one_worked_example() {
     let catalog = ActionSchemaCatalog::new();
     assert_eq!(
         catalog.action_types().len(),
-        25,
-        "the closed set has exactly 25 variants (the Unknown sentinel excluded)"
+        26,
+        "the closed set has exactly 26 variants (the Unknown sentinel excluded)"
     );
     for action_type in catalog.action_types() {
         assert!(
@@ -378,6 +378,6 @@ fn catalog_examples_cover_every_action_type() {
             .as_array()
             .unwrap()
             .len(),
-        25
+        26
     );
 }

@@ -21,7 +21,7 @@ const SEEDS: [i64; 3] = [20_260_517, 7, 99];
 const MIXED: [&str; 4] = ["scripted", "aggressive", "scripted", "aggressive"];
 const PEACEFUL: [&str; 4] = ["scripted"; 4];
 /// Past `victory.hardTickLimit` of `small-default`, so every match concludes.
-const TICKS: usize = 520;
+const TICKS: usize = 420;
 
 fn seats(n: usize) -> Vec<FactionId> {
     (0..n).map(|i| FactionId::new(format!("f{i}"))).collect()
@@ -127,13 +127,24 @@ fn assert_milestones_are_unique(label: &str, record: &MatchRecord) {
                 };
                 format!("war {a} {b}")
             }
-            PublicEvent::TreatySigned { signatories, .. } => {
-                let parties: BTreeSet<_> = signatories.iter().collect();
-                format!("treaty {parties:?}")
-            }
             _ => continue,
         };
         assert!(seen.insert(milestone.clone()), "{label}: {milestone} twice");
+    }
+    // A pair signs at most one treaty of each kind the bots use (Non-Aggression,
+    // Trade Pact) plus the occasional Ceasefire that ends a war between them.
+    let mut signed: BTreeMap<BTreeSet<&FactionId>, usize> = BTreeMap::new();
+    for event in record.event_log() {
+        if let PublicEvent::TreatySigned { signatories, .. } = event {
+            *signed.entry(signatories.iter().collect()).or_default() += 1;
+        }
+    }
+    let wars = record
+        .event_log()
+        .filter(|e| matches!(e, PublicEvent::WarDeclared { .. }))
+        .count();
+    for (parties, n) in signed {
+        assert!(n <= 2 + wars, "{label}: {parties:?} signed {n} treaties");
     }
 }
 
@@ -197,9 +208,21 @@ fn four_bot_matches_play_a_whole_game_and_end() {
             }
             // No event floods the log (the JVM engine repeated milestones every
             // tick: ~2 ColonyFounded per tick and ~1 FactionEliminated per tick).
+            // An event answers one action (a battle per assault, a raid per
+            // raid order), so those may come about once a tick; a milestone
+            // must not repeat.
             for (event, n) in &events {
+                let per_action = matches!(
+                    event.as_str(),
+                    "BattleResolved" | "SystemCaptured" | "RouteRaided" | "TradeCompleted"
+                );
+                let cap = if per_action {
+                    record.tick_count() * 2
+                } else {
+                    record.tick_count() / 4 + 20
+                };
                 assert!(
-                    *n <= record.tick_count() / 4 + 20,
+                    *n <= cap,
                     "{label}: {n} {event} in {} ticks",
                     record.tick_count()
                 );
@@ -232,8 +255,14 @@ fn the_bots_do_not_nag_the_validator() {
             let mut batch = Vec::new();
             for bot in &mut bots {
                 let actor = bot.faction_id().clone();
-                let view = WorldViewBuilder::build(&state, &scenario.adjacency, &actor, &[])
-                    .expect("seated faction");
+                let view = WorldViewBuilder::build_with_profile(
+                    &state,
+                    &scenario.adjacency,
+                    &actor,
+                    &[],
+                    &profile,
+                )
+                .expect("seated faction");
                 let response = bot.decide(&view);
                 // Asked again on the same view (a negotiation round, then the
                 // action phase): the same answer.

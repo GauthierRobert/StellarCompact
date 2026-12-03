@@ -30,9 +30,9 @@ import type { ScaleTier } from '../../stores/selection.store';
   styles: [`
     :host { display: block; }
     .scale-badge {
-      padding: 4px 10px;
+      padding: 6px 10px;
       border-radius: var(--rounded-pill);
-      font: 700 10px/1 var(--din-body);
+      font: 600 12px/1 var(--din-body);
       letter-spacing: 1.17px;
       text-transform: uppercase;
       border: 1px solid var(--sc-border);

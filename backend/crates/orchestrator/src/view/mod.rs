@@ -21,21 +21,35 @@
 //! avoid proposing actions the validator can only reject: a second declaration
 //! of an existing war, a tech already in the lab, a fleet path that is not a
 //! lane.
+//!
+//! Appended with the shipyard, trade, route, terraform and hold-timer mechanics,
+//! and written only when non-empty / true / present: `shipBuilds`, `routes`,
+//! `sightedRoutes`, `tradeOffers`, `orders`, `tradeHubs`, `victoryHolds` and
+//! `rules` on the view; `buildings` on own systems; `biome`, `hasTerraformer`,
+//! `terraformReady`, `terraformsTo` on own planets; `canCapture` and `strength`
+//! on own fleets.
 
 mod adjacency;
 mod builder;
+mod extras;
 mod inbox;
+
+use std::collections::BTreeMap;
 
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 
 use stellar_engine::state::{
-    FactionId, FleetId, FleetStance, MarketOrderId, PlanetId, ResourceBundle, SystemId, TechId,
-    TreatyId, TreatyStatus, TreatyType,
+    Biome, FactionId, FleetId, FleetStance, MarketOrderId, PlanetId, ResourceBundle, SystemId,
+    TechId, TreatyId, TreatyStatus, TreatyType,
 };
 
 pub use adjacency::SystemAdjacency;
 pub use builder::{ViewError, WorldViewBuilder};
+pub use extras::{
+    OrderView, RouteView, RulesView, ShipBuildView, ShipRuleView, SightedRouteView, TradeOfferView,
+    VictoryHoldView,
+};
 pub use inbox::{Inbox, InboxLimits};
 
 /// One faction's entire perception for one tick.
@@ -67,6 +81,33 @@ pub struct WorldView {
     /// knows its own wars; wars between third parties are never listed.
     #[serde(default)]
     pub at_war_with: Vec<FactionId>,
+    /// Hulls in the observer's shipyard queues, by ascending id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ship_builds: Vec<ShipBuildView>,
+    /// The observer's own routes, by ascending id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<RouteView>,
+    /// Enemy routes an own fleet can strike right now, by ascending id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sighted_routes: Vec<SightedRouteView>,
+    /// Directed trade offers the observer made or received, with both legs, by
+    /// ascending id (`pending_offers` keeps listing the received ones).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trade_offers: Vec<TradeOfferView>,
+    /// The observer's own live market orders, by ascending id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orders: Vec<OrderView>,
+    /// Systems whose market hub the observer may trade at: its own, and those
+    /// of trade partners on systems the view already reveals. Ascending.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trade_hubs: Vec<SystemId>,
+    /// Running victory holds (public), by kind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub victory_holds: Vec<VictoryHoldView>,
+    /// The price list and limits that apply to the observer; absent when the
+    /// view was built without a balance profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<RulesView>,
 }
 
 /// The observer's own faction record.
@@ -111,6 +152,23 @@ pub struct SystemView {
     /// build ships (`has_shipyard` is already true while one is queued).
     #[serde(default)]
     pub has_active_shipyard: bool,
+    /// How many buildings of each type the system carries (in any build
+    /// status), by `BuildingType` name. Types it has none of are absent.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub buildings: BTreeMap<String, i32>,
+}
+
+impl SystemView {
+    /// Buildings of `kind` here, in any build status.
+    #[must_use]
+    pub fn count_of(&self, kind: stellar_engine::state::BuildingType) -> i32 {
+        self.buildings.get(kind.name()).copied().unwrap_or(0)
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "serde's skip signature")]
+const fn is_false(flag: &bool) -> bool {
+    !*flag
 }
 
 /// A planet on an owned system: capacity, free slots and the lowest free slot.
@@ -125,6 +183,20 @@ pub struct PlanetView {
     pub free_slots: i32,
     /// Lowest free slot index, `-1` when full.
     pub first_free_slot: i32,
+    /// The planet's biome (what a building here yields is the biome's yield).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biome: Option<Biome>,
+    /// True iff the planet carries a Terraformer (in any build status).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_terraformer: bool,
+    /// True iff a `Terraform` order is legal now (cost aside): a finished, idle
+    /// Terraformer and a rung left on the biome ladder. Needs a profile.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub terraform_ready: bool,
+    /// The biome the next terraform step yields, if the ladder has one. Needs
+    /// a profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terraforms_to: Option<Biome>,
 }
 
 impl PlanetView {
@@ -154,6 +226,15 @@ pub struct FleetView {
     /// graph.
     #[serde(default)]
     pub lane_neighbours: Vec<SystemId>,
+    /// True iff the fleet has the striking power to capture a system
+    /// (`combat.captureMinAttackPower`). Needs a profile; `false` without one.
+    #[serde(default)]
+    pub can_capture: bool,
+    /// The fleet's attack power, rounded down (compare it with a target's
+    /// `roughStrength` x the price list's `systemDefensePerPop`). Needs a
+    /// profile; 0 without one.
+    #[serde(default)]
+    pub strength: i32,
 }
 
 impl FleetView {
@@ -166,7 +247,8 @@ impl FleetView {
 
 impl Serialize for FleetView {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut s = serializer.serialize_struct("FleetView", 7)?;
+        let fields = 7 + usize::from(self.can_capture) + usize::from(self.strength != 0);
+        let mut s = serializer.serialize_struct("FleetView", fields)?;
         s.serialize_field("id", &self.id)?;
         s.serialize_field("location", &self.location)?;
         s.serialize_field("enRoute", &self.en_route)?;
@@ -174,6 +256,12 @@ impl Serialize for FleetView {
         s.serialize_field("totalShips", &self.total_ships)?;
         s.serialize_field("idle", &self.is_idle())?;
         s.serialize_field("laneNeighbours", &self.lane_neighbours)?;
+        if self.can_capture {
+            s.serialize_field("canCapture", &true)?;
+        }
+        if self.strength != 0 {
+            s.serialize_field("strength", &self.strength)?;
+        }
         s.end()
     }
 }
@@ -198,6 +286,11 @@ pub struct NeighbourView {
     pub last_seen_tick: i64,
     /// True iff the system is already revealed (re-exploring it is a no-op).
     pub explored: bool,
+    /// True iff the observer has surveyed the system itself (`Explore`d or
+    /// once settled it): an `Explore` of it would be rejected. The observer's
+    /// own record; written to the wire only when true.
+    #[serde(default)]
+    pub surveyed: bool,
     /// Planet ids of a reached neutral, by ascending id; empty otherwise.
     pub colonisable_planets: Vec<PlanetId>,
     /// The observer's idle fleet parked at a reached neutral.
@@ -219,6 +312,7 @@ impl NeighbourView {
             rough_strength,
             last_seen_tick,
             explored: true,
+            surveyed: false,
             colonisable_planets: Vec::new(),
             reachable_via_fleet: None,
         }
@@ -248,6 +342,9 @@ impl Serialize for NeighbourView {
         s.serialize_field("roughStrength", &self.rough_strength)?;
         s.serialize_field("lastSeenTick", &self.last_seen_tick)?;
         s.serialize_field("explored", &self.explored)?;
+        if self.surveyed {
+            s.serialize_field("surveyed", &true)?;
+        }
         s.serialize_field("colonisablePlanets", &self.colonisable_planets)?;
         s.serialize_field("reachableViaFleet", &self.reachable_via_fleet)?;
         s.serialize_field("neutral", &self.is_neutral())?;

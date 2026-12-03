@@ -148,7 +148,8 @@ impl HeadlessMatchRunner {
         let mut batch = Vec::new();
         for sovereign in ordered.iter_mut() {
             let actor = sovereign.faction_id().clone();
-            let view = WorldViewBuilder::build(state, adjacency, &actor, &[])?;
+            let view =
+                WorldViewBuilder::build_with_profile(state, adjacency, &actor, &[], profile)?;
             let response = sovereign.decide(&view);
             let valid = response
                 .actions

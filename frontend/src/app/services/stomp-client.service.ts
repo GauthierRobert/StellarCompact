@@ -92,7 +92,7 @@ export interface StompConnectionConfig {
 // REST overlay response shape (E6-03 endpoint). On the wire `systemId` /
 // `toSystemId` are JSON numbers and `bbox` is an object; ids are normalised to
 // strings when mapped into the store. All fields are treated as untrusted.
-interface OverlayResyncDto {
+export interface OverlayResyncDto {
   readonly gameId?: string;
   readonly asOfTick: number;
   readonly sinceTick?: number;
@@ -101,10 +101,12 @@ interface OverlayResyncDto {
   readonly blockades?: readonly { systemId: string | number }[];
 }
 
-interface OverlayResyncSystem {
+export interface OverlayResyncSystem {
   readonly systemId: string | number;
   /** Catalog star id (unsigned decimal string) — the join key to the star tiles. */
   readonly starId?: string | number;
+  readonly x?: number;
+  readonly y?: number;
   readonly owner?: string | null;
   readonly tint?: string | null;
   readonly contested?: boolean;
@@ -647,6 +649,15 @@ export function mapResyncDtoToOverlayDelta(dto: OverlayResyncDto): OverlayDelta 
     changedSystems.push({
       systemId,
       ...(starId !== undefined ? { starId } : {}),
+      ...(typeof s.x === 'number' &&
+      typeof s.y === 'number' &&
+      Number.isFinite(s.x) &&
+      Number.isFinite(s.y)
+        ? { x: s.x, y: s.y }
+        : {}),
+      fleets: fleets
+        .map((f) => (typeof f === 'string' ? f : (f?.factionId ?? '')))
+        .filter((f) => f.length > 0 && f.length <= 64),
       ownerFactionId: owner,
       activityLevel: hasFleet ? 1 : 0,
       blockaded: blockadedIds.has(systemId),

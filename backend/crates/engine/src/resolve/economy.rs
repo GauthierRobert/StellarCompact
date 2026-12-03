@@ -94,6 +94,8 @@ pub fn resolve_seeded(
                 production = production.plus(planet_production(planet, tech, profile));
                 upkeep = upkeep.plus(planet_upkeep(planet, profile));
             }
+            // Subsistence: every owned system yields a little, built up or not.
+            production = production.plus(profile.colonisation.system_base_yield);
         }
         upkeep = upkeep.plus(fleet_upkeep(state, fid, profile));
 
@@ -103,6 +105,17 @@ pub fn resolve_seeded(
         let energy_deficit = energy_available < energy_owed;
         if energy_deficit && prod_cfg.energy_brownout_factor < 1.0 {
             production = production.scale(prod_cfg.energy_brownout_factor);
+        }
+
+        // Full warehouses: production above the storage cap is lost.
+        let storage =
+            profile.colonisation.storage_per_system * jmath::len_to_f64(system_order.len().max(1));
+        if storage > 0.0 {
+            let held = stockpiles.plus(ledger.credited_to(fid));
+            let room = |have: f64, made: f64| jmath::min(made, jmath::max(0.0, storage - have));
+            production.energy = room(held.energy, production.energy);
+            production.minerals = room(held.minerals, production.minerals);
+            production.food = room(held.food, production.food);
         }
 
         if !jmath::is_zero_bundle(production) {

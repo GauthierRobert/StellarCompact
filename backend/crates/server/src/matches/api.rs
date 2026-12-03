@@ -141,6 +141,7 @@ fn writer(state: &AppState, principal: Option<Principal>) -> Result<Option<Strin
 struct CreateBody {
     seed: Option<Value>,
     size: Option<String>,
+    galaxy_shape: Option<String>,
     faction_count: Option<i64>,
     tick_interval_ms: Option<i64>,
     victory_condition: Option<String>,
@@ -178,6 +179,7 @@ async fn create(
             faction_count: body.faction_count,
             balance_profile: body.balance_profile,
             size: body.size,
+            galaxy_shape: body.galaxy_shape,
             tick_interval_ms: body.tick_interval_ms,
             victory_condition: body.victory_condition,
             seats: body.seats.unwrap_or_default(),

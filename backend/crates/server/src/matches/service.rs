@@ -25,6 +25,7 @@ use stellar_engine::{
     config::BalanceProfile,
     state::{GameState, GameStatus},
 };
+use stellar_galaxy::GalaxyShape;
 use stellar_orchestrator::{Inbox, SeatHandle};
 use tokio::sync::{mpsc, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -33,7 +34,7 @@ use uuid::Uuid;
 use super::{
     actor::{Actor, ActorInit, Command, Exit, STOP_TIMEOUT, advance},
     bootstrap::{self, GalaxySize, MAX_FACTIONS, MIN_FACTIONS},
-    model::{GameSummaryDto, Head, MatchMeta, MatchParams, PublishedMatch, public_tick},
+    model::{GalaxyDto, GameSummaryDto, Head, MatchMeta, MatchParams, PublishedMatch, public_tick},
     replay::ReplayCache,
     seats::{AgentRuntime, build_seat, parse_seats},
     store::{
@@ -199,6 +200,8 @@ pub struct CreateMatch {
     pub balance_profile: Option<String>,
     /// Neutral-space size name.
     pub size: Option<String>,
+    /// Galaxy shape name (`small` | `medium` | `large` | `colossal`); `None` is `small`.
+    pub galaxy_shape: Option<String>,
     /// Tick cadence in milliseconds (clamped to the configured bounds).
     pub tick_interval_ms: Option<i64>,
     /// Informational.
@@ -530,13 +533,20 @@ impl MatchService {
             .map_err(|e| corrupt(format!("game {}: {e}", head.id)))?;
         let size = GalaxySize::from_name(&params.size)
             .ok_or_else(|| corrupt(format!("game {}: unknown size {}", head.id, params.size)))?;
+        let shape = GalaxyShape::from_name(&params.galaxy_shape).ok_or_else(|| {
+            corrupt(format!(
+                "game {}: unknown galaxy shape {}",
+                head.id, params.galaxy_shape
+            ))
+        })?;
         let (id, seed) = (head.id, head.seed);
         let faction_count = params.faction_count;
         let profile = Arc::new(profile);
         let build_profile = Arc::clone(&profile);
-        let boot = blocking(move || bootstrap::build(seed, faction_count, &build_profile, size))
-            .await?
-            .map_err(|e| corrupt(format!("game {id}: {e}")))?;
+        let boot =
+            blocking(move || bootstrap::build_in(seed, shape, faction_count, &build_profile, size))
+                .await?
+                .map_err(|e| corrupt(format!("game {id}: {e}")))?;
         Ok(MatchMeta::new(
             id,
             seed,
@@ -782,6 +792,19 @@ impl MatchService {
             })?,
             None => GalaxySize::of_profile(&profile),
         };
+        let shape = match request
+            .galaxy_shape
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(name) => GalaxyShape::from_name(name).ok_or_else(|| {
+                ApiError::bad_request(
+                    "unknown galaxyShape (allowed: [small, medium, large, colossal])",
+                )
+            })?,
+            None => GalaxyShape::SMALL,
+        };
         let bounds = &cfg.matches;
         let (min_ms, max_ms) = (
             u64::try_from(bounds.min_tick_interval.as_millis())
@@ -799,6 +822,7 @@ impl MatchService {
             faction_count,
             seats: seat_types.iter().map(|s| s.name().to_owned()).collect(),
             size: size.name().to_owned(),
+            galaxy_shape: shape.name().to_owned(),
             tick_interval_ms,
             created_by: request.created_by,
             demo: request.demo,
@@ -809,7 +833,7 @@ impl MatchService {
         let profile = Arc::new(profile);
         let build_profile = Arc::clone(&profile);
         let (boot, snapshot) = blocking(move || {
-            let boot = bootstrap::build(seed, faction_count, &build_profile, size)?;
+            let boot = bootstrap::build_in(seed, shape, faction_count, &build_profile, size)?;
             let snapshot = StateSnapshot::encode(&boot.state)
                 .map_err(|e| bootstrap::BootstrapError::Generation(e.to_string()))?;
             Ok::<_, bootstrap::BootstrapError>((boot, snapshot))
@@ -1187,6 +1211,10 @@ impl MatchService {
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(0)
             .min(MAX_FACTIONS);
+        let text = |key: &str| head.params.get(key).and_then(Value::as_str);
+        let shape = text("galaxyShape")
+            .and_then(GalaxyShape::from_name)
+            .unwrap_or_default();
         GameSummaryDto {
             game_id: head.id.to_string(),
             game_seed: head.seed,
@@ -1197,6 +1225,9 @@ impl MatchService {
                 .into_iter()
                 .map(stellar_engine::state::FactionId::into_string)
                 .collect(),
+            size: text("size").unwrap_or(GalaxySize::Small.name()).to_owned(),
+            galaxy_shape: shape.name(),
+            galaxy: GalaxyDto::of(shape),
         }
     }
 
@@ -1317,6 +1348,7 @@ impl MatchService {
                 faction_count: Some(i64::from(demo.faction_count)),
                 balance_profile: Some(profile),
                 size: None,
+                galaxy_shape: None,
                 tick_interval_ms: demo
                     .tick_interval
                     .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),

@@ -25,3 +25,15 @@ pub fn table<V, const N: usize>(entries: [(&str, V); N]) -> BTreeMap<String, V> 
         .map(|(k, v)| (k.to_owned(), v))
         .collect()
 }
+
+/// `profile` without the settlers' subsistence yield and without a storage
+/// cap, so a scenario's stockpiles move only by what the scenario builds,
+/// orders and fights. For tests that pin the arithmetic of one rule.
+#[must_use]
+pub fn without_subsistence(
+    mut profile: crate::config::BalanceProfile,
+) -> crate::config::BalanceProfile {
+    profile.colonisation.system_base_yield = crate::state::ResourceBundle::ZERO;
+    profile.colonisation.storage_per_system = 0.0;
+    profile
+}

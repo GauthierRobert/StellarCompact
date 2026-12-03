@@ -275,6 +275,20 @@ pub fn actions() -> Vec<Action> {
     ]
 }
 
+/// A `PlaceOrder`, the one action added after the reference vectors were
+/// recorded (so it is kept out of [`actions`], whose hash is pinned to them).
+#[must_use]
+pub fn place_order() -> Action {
+    Action::PlaceOrder {
+        hub: SystemId::new("sys-hub"),
+        side: crate::state::MarketSide::Sell,
+        resource: crate::state::PhysicalResource::Minerals,
+        quantity: 20.0,
+        price: 1.5,
+        expires_in: Some(12),
+    }
+}
+
 /// [`actions`] wrapped in a current-schema response with two messages.
 #[must_use]
 pub fn agent_response() -> AgentResponse {

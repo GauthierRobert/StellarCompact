@@ -189,7 +189,10 @@ fn last_standing(state: &GameState, cfg: &Victory) -> Vec<FactionId> {
     if !cfg.elimination_enabled || state.factions.len() < 2 {
         return Vec::new();
     }
-    let mut alive = state.factions.keys().filter(|fid| !is_eliminated(state, fid));
+    let mut alive = state
+        .factions
+        .keys()
+        .filter(|fid| !is_eliminated(state, fid));
     match (alive.next(), alive.next()) {
         (Some(only), None) => vec![only.clone()],
         _ => Vec::new(),
@@ -303,115 +306,7 @@ fn influence_lead(state: &mut GameState, cfg: &Victory) -> Vec<FactionId> {
 /// disbanded in the same tick, so "lost every world" implies this.)
 #[must_use]
 pub fn is_eliminated(state: &GameState, fid: &FactionId) -> bool {
-    !is_vassal(state, fid)
-        && scoring::systems_controlled(state, fid) == 0
-        && !has_fleet(state, fid)
-}
-
-    /// See [`is_vassal`].
-    #[must_use]
-    pub fn is_vassal(state: &GameState, fid: &FactionId) -> bool {
-        is_vassal(state, fid)
-    }
-
-    /// See [`alliance_groups`].
-    #[must_use]
-    pub fn alliance_groups(state: &GameState) -> Vec<Vec<FactionId>> {
-        alliance_groups(state)
-    }
-}
-
-/// The final pass of a tick, over the fully resolved snapshot, for a caller
-/// that does not know who was already eliminated: emits
-/// [`PublicEvent::FactionEliminated`] for *every* eliminated faction.
-///
-/// The resolver does not use this form — it would repeat the event on every
-/// tick a faction stays eliminated. It calls [`evaluate_since`] with the set
-/// eliminated when the tick began, so the event marks the tick of elimination
-/// and nothing else. Victory evaluation is identical in both.
-pub fn evaluate(state: &mut GameState, profile: &BalanceProfile, events: &mut Vec<PublicEvent>) {
-    evaluate_since(state, profile, events, &BTreeSet::new());
-}
-
-/// The factions [`is_eliminated`] holds for, in id order (empty when
-/// `victory.eliminationEnabled` is off). The resolver takes this at the start
-/// of a tick and hands it to [`evaluate_since`] at the end.
-#[must_use]
-pub fn eliminated(state: &GameState, profile: &BalanceProfile) -> BTreeSet<FactionId> {
-    if !profile.victory.elimination_enabled {
-        return BTreeSet::new();
-    }
-    state
-        .factions
-        .keys()
-        .filter(|fid| is_eliminated(state, fid))
-        .cloned()
-        .collect()
-}
-
-/// The final pass of a tick, over the fully resolved snapshot.
-///
-/// * With `victory.eliminationEnabled`, emits
-///   [`PublicEvent::FactionEliminated`] for every faction (id order) that holds
-///   no system, is not a protected vassal, and is not in
-///   `already_eliminated` — i.e. exactly once, on the tick it is eliminated.
-///   Its fleets are disbanded on that tick: with no system and no fleet it can
-///   never hold a system again, so elimination is terminal and the event is
-///   emitted once per faction per match. (A faction that begins a match with
-///   fleets but no system is in `already_eliminated` from the first tick and is
-///   left alone: only the transition disbands.)
-/// * With `victory.conditionEnabled` and a `RUNNING` match, evaluates the
-///   active victory condition, then the hard tick limit (leader by score). If
-///   there are winners, emits one [`PublicEvent::VictoryAchieved`] each and
-///   moves the match to `CONCLUDED` — so the event, too, is emitted once: a
-///   concluded match is never evaluated again.
-///
-/// An eliminated faction cannot win on points: the economic target and the
-/// hard-limit leader are taken among the factions still in the game (when
-/// elimination is enabled and at least one survives).
-pub fn evaluate_since(
-    state: &mut GameState,
-    profile: &BalanceProfile,
-    events: &mut Vec<PublicEvent>,
-    already_eliminated: &BTreeSet<FactionId>,
-) {
-    let cfg = &profile.victory;
-    let tick = state.tick;
-
-    if cfg.elimination_enabled {
-        let newly_out: Vec<FactionId> = state
-            .factions
-            .keys()
-            .filter(|fid| is_eliminated(state, fid) && !already_eliminated.contains(*fid))
-            .cloned()
-            .collect();
-        for faction in newly_out {
-            // Elimination is terminal: the faction's fleets go with it, so it
-            // has nothing left to colonise or conquer its way back in with.
-            state.fleets.retain(|_, fleet| fleet.owner != faction);
-            events.push(PublicEvent::FactionEliminated { faction, tick });
-        }
-    }
-
-    if cfg.condition_enabled && state.status == GameStatus::Running {
-        let mut winners = evaluate_winners(state, profile, cfg);
-        if winners.is_empty() {
-            winners = hard_timeout(state, profile, cfg);
-        }
-        if !winners.is_empty() {
-            for winner in winners {
-                events.push(PublicEvent::VictoryAchieved { winner, tick });
-            }
-            state.status = GameStatus::Concluded;
-        }
-    }
-}
-
-/// True iff `fid` holds no system and is not the protected (non-first) party of
-/// an active vassalage.
-#[must_use]
-pub fn is_eliminated(state: &GameState, fid: &FactionId) -> bool {
-    !is_vassal(state, fid) && scoring::systems_controlled(state, fid) == 0
+    !is_vassal(state, fid) && scoring::systems_controlled(state, fid) == 0 && !has_fleet(state, fid)
 }
 
 /// True iff `fid` is a vassal: any party but the first (the overlord) of an

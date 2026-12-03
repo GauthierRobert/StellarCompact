@@ -40,7 +40,8 @@ fn a_response_with_every_variant_round_trips() {
 
 #[test]
 fn every_known_type_name_appears_in_the_sample() {
-    let sample = samples::actions();
+    let mut sample = samples::actions();
+    sample.push(samples::place_order());
     let names: Vec<&str> = sample.iter().map(Action::type_name).collect();
     for known in Action::KNOWN_TYPES {
         assert!(names.contains(&known), "{known} missing from the sample");
@@ -302,10 +303,13 @@ fn every_action_has_its_resolution_category() {
         ("Blockade", C::Interdiction),
         ("Raid", C::Interdiction),
         ("Espionage", C::Espionage),
+        ("PlaceOrder", C::Trade),
         ("Hold", C::None),
     ];
     assert_eq!(expected.len(), Action::KNOWN_TYPES.len());
-    for sample in samples::actions() {
+    let mut all = samples::actions();
+    all.push(samples::place_order());
+    for sample in all {
         let (_, category) = expected
             .iter()
             .find(|(name, _)| *name == sample.type_name())

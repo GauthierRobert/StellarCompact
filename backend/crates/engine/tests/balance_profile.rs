@@ -253,7 +253,7 @@ fn out_of_range_values_are_named_in_the_error() {
     };
     assert!(
         edit(
-            "\"deficitAttritionRate\": 0.10",
+            "\"deficitAttritionRate\": 0.1",
             "\"deficitAttritionRate\": 0.0"
         )
         .contains("deficitAttritionRate")

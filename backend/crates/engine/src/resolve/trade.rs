@@ -37,7 +37,9 @@ use super::market::currency_of;
 /// Drops every directed offer that had expired when the tick began.
 pub fn prune_expired(state: &mut GameState) {
     let tick = state.tick;
-    state.trade_offers.retain(|_, offer| !offer.is_expired(tick));
+    state
+        .trade_offers
+        .retain(|_, offer| !offer.is_expired(tick));
 }
 
 fn is_goods(b: ResourceBundle) -> bool {
@@ -50,7 +52,11 @@ fn is_goods(b: ResourceBundle) -> bool {
 /// The lifetime, in ticks, of an offer or order asked to last `expires_in`.
 #[must_use]
 pub fn lifetime(expires_in: Option<i32>, default_ticks: i32, max_ticks: i32) -> i64 {
-    i64::from(expires_in.unwrap_or(default_ticks).clamp(1, max_ticks.max(1)))
+    i64::from(
+        expires_in
+            .unwrap_or(default_ticks)
+            .clamp(1, max_ticks.max(1)),
+    )
 }
 
 /// Open offers `faction` has made.
@@ -79,9 +85,9 @@ pub fn open_orders_of(state: &GameState, faction: &FactionId) -> usize {
 #[must_use]
 pub fn can_trade_at(state: &GameState, actor: &FactionId, hub: &ActiveSystem) -> bool {
     let has_hub = hub.planets.iter().any(|p| {
-        p.buildings
-            .iter()
-            .any(|b| b.building_type == BuildingType::MarketHub && b.status == BuildingStatus::Active)
+        p.buildings.iter().any(|b| {
+            b.building_type == BuildingType::MarketHub && b.status == BuildingStatus::Active
+        })
     });
     has_hub
         && hub
@@ -153,8 +159,11 @@ pub fn propose(
     if state.trade_offers.contains_key(&id) || state.market_orders.contains_key(&id) {
         return;
     }
-    let expires_tick =
-        tick.saturating_add(lifetime(expires_in, cfg.offer_default_ticks, cfg.offer_max_ticks));
+    let expires_tick = tick.saturating_add(lifetime(
+        expires_in,
+        cfg.offer_default_ticks,
+        cfg.offer_max_ticks,
+    ));
     state.trade_offers.insert(
         id.clone(),
         TradeOffer {
@@ -199,7 +208,12 @@ pub fn accept(
         .can_afford(offer.give)
     {
         state.trade_offers.remove(offer_id);
-        adjust_reputation(state, &offer.from, -cfg.reputation_penalty_failed_delivery, f64::INFINITY);
+        adjust_reputation(
+            state,
+            &offer.from,
+            -cfg.reputation_penalty_failed_delivery,
+            f64::INFINITY,
+        );
         return;
     }
     if !ledger
@@ -358,8 +372,11 @@ pub fn place_order(
     if state.market_orders.contains_key(&id) || state.trade_offers.contains_key(&id) {
         return;
     }
-    let expires_tick =
-        tick.saturating_add(lifetime(expires_in, cfg.order_default_ticks, cfg.offer_max_ticks));
+    let expires_tick = tick.saturating_add(lifetime(
+        expires_in,
+        cfg.order_default_ticks,
+        cfg.offer_max_ticks,
+    ));
     state.market_orders.insert(
         id.clone(),
         MarketOrder {

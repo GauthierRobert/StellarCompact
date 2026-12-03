@@ -327,7 +327,7 @@ fn attrition_loss(ship: &Ship, rate: f64, fleet: &FleetId, game_seed: i64, tick:
 fn apply_population(
     system: &mut ActiveSystem,
     pop_cfg: &Population,
-    min_growth: i32,
+    min_growth: i64,
     food_deficit: bool,
 ) {
     let mut changed = false;
@@ -343,7 +343,7 @@ fn apply_population(
             let growth = jmath::floor_to_i64(
                 jmath::long_to_f64(pop.wrapping_add(1)) * pop_cfg.growth_per_food_surplus,
             );
-            let growth = growth.max(i64::from(min_growth)).max(0);
+            let growth = growth.max(min_growth).max(0);
             // A planet above its cap (a cap-raising building was lost) holds.
             pop.max(cap.min(pop.wrapping_add(growth)))
         };

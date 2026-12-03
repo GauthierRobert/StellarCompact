@@ -171,7 +171,9 @@ fn salts_and_mixers_match_the_reference() {
             -4_806_810_003_058_469_893,
         ),
     ];
-    assert_eq!(SaltDomain::ALL.len(), expected.len());
+    // `Attrition` was added after the reference vectors; its tag is pinned below.
+    assert_eq!(SaltDomain::ALL.len(), expected.len() + 1);
+    assert_eq!(SaltDomain::Attrition.domain_tag(), 0x3D85_B2E6_7A1F_C049);
     for (domain, numeric, text) in expected {
         assert_eq!(domain.salt(7), numeric, "{domain:?} numeric salt");
         // Non-ASCII, including a character outside the BMP (two UTF-16 units).

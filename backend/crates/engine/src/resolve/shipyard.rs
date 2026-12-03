@@ -20,10 +20,9 @@ use super::ledger::SpendLedger;
 #[must_use]
 pub fn has_active_shipyard(system: &ActiveSystem) -> bool {
     system.planets.iter().any(|planet| {
-        planet
-            .buildings
-            .iter()
-            .any(|b| b.building_type == BuildingType::Shipyard && b.status == BuildingStatus::Active)
+        planet.buildings.iter().any(|b| {
+            b.building_type == BuildingType::Shipyard && b.status == BuildingStatus::Active
+        })
     })
 }
 
@@ -68,7 +67,8 @@ pub fn begin(
         return;
     }
     let known = &profile.combat.tier_multipliers;
-    if (!known.is_empty() && !known.contains_key(spec)) || !capability_unlocked(faction, spec, profile)
+    if (!known.is_empty() && !known.contains_key(spec))
+        || !capability_unlocked(faction, spec, profile)
     {
         return;
     }
@@ -136,10 +136,9 @@ pub fn advance(state: &mut GameState) {
 /// Adds the finished hull to the owner's lowest-id fleet parked at the
 /// shipyard's system, or founds `fleet:{owner}:{queued tick}:{order}` there.
 fn launch(state: &mut GameState, build: &ShipBuild) {
-    let parked = state
-        .fleets
-        .values_mut()
-        .find(|f| f.owner == build.owner && !f.en_route() && f.location.as_ref() == Some(&build.system));
+    let parked = state.fleets.values_mut().find(|f| {
+        f.owner == build.owner && !f.en_route() && f.location.as_ref() == Some(&build.system)
+    });
     if let Some(fleet) = parked {
         if let Some(stack) = fleet.ships.iter_mut().find(|s| s.spec == build.spec) {
             stack.count = stack.count.saturating_add(1);

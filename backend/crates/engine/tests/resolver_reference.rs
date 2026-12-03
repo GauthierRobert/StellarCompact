@@ -473,7 +473,7 @@ fn sub_resolutions(
                     development::begin_research(&mut r, &sa.actor, tech_id, profile, &mut l);
                 }
                 Action::Terraform { planet } => {
-                    development::begin_terraform(&mut r, &sa.actor, planet, profile);
+                    development::start_terraform(&mut r, &sa.actor, planet, profile, &mut l);
                 }
                 _ => {}
             }

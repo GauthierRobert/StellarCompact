@@ -115,6 +115,14 @@ pub fn validate(
             resources,
             volume,
         } => environment::establish_route(&ctx, system_a, system_b, resources, *volume),
+        Action::PlaceOrder {
+            hub,
+            side,
+            resource,
+            quantity,
+            price,
+            expires_in,
+        } => interagent::place_order(&ctx, hub, *side, *resource, *quantity, *price, *expires_in),
         Action::SendMessage { to, text } => interagent::send_message(&ctx, to, text),
         Action::ProposeTrade {
             to,

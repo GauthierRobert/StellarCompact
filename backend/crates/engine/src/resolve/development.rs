@@ -120,7 +120,7 @@ pub fn begin_research(
 /// planet is free (not mid-step), and the cost is covered. The step then
 /// takes `construction.buildTimes.terraformerStep` ticks, the order's tick
 /// included (see [`advance`]).
-pub fn begin_terraform(
+pub fn start_terraform(
     state: &mut GameState,
     actor: &FactionId,
     planet: &PlanetId,
@@ -163,6 +163,16 @@ pub fn begin_terraform(
         return;
     }
     terraformer.progress = 1;
+}
+
+/// Retained for API compatibility; does nothing. A terraform step is paid
+/// for, so it needs the tick's ledger: use [`start_terraform`].
+pub fn begin_terraform(
+    _state: &mut GameState,
+    _actor: &FactionId,
+    _planet: &PlanetId,
+    _profile: &BalanceProfile,
+) {
 }
 
 /// True iff `planet` could start a terraform step: its biome has a next rung

@@ -9,6 +9,9 @@ use crate::state::{
 
 use super::tech::{locked_behind, missing_prerequisites, prerequisites_met};
 use super::{Ctx, describe, reject};
+use crate::resolve::development::terraform_ready;
+use crate::resolve::routes::{capacity, endpoints_serviceable, owned_count, route_id, setup_cost};
+use crate::resolve::shipyard::queued_at;
 use crate::validation::{RejectionReason, ValidationResult};
 
 /// The planet `id` and the system that contains it.
@@ -132,6 +135,16 @@ pub(super) fn colonize(ctx: &Ctx<'_>, planet: &PlanetId, via_fleet: &FleetId) ->
             format!(
                 "Fleet {via_fleet} must be stationed at {} to colonise planet {planet}.",
                 host.id
+            ),
+        );
+    }
+    let cost = ctx.profile.colonisation.cost;
+    if !ctx.faction.stockpiles.can_afford(cost) {
+        return reject(
+            RejectionReason::InsufficientResources,
+            format!(
+                "Insufficient resources to found a colony; need {}.",
+                describe(cost)
             ),
         );
     }
@@ -266,6 +279,40 @@ pub(super) fn terraform(ctx: &Ctx<'_>, planet_id: &PlanetId) -> ValidationResult
             format!("Planet {planet_id} has no active Terraformer to terraform with."),
         );
     }
+    if !ctx
+        .profile
+        .construction
+        .terraform_chain
+        .contains_key(planet.biome.config_key())
+    {
+        return reject(
+            RejectionReason::Malformed,
+            format!(
+                "Planet {planet_id} ({}) is at the top of the terraform chain; it cannot be \
+                 improved further.",
+                planet.biome
+            ),
+        );
+    }
+    if !terraform_ready(planet, ctx.profile) {
+        return reject(
+            RejectionReason::Malformed,
+            format!(
+                "Planet {planet_id} is already mid-way through a terraform step; wait for it \
+                 to finish."
+            ),
+        );
+    }
+    let cost = ctx.profile.construction.terraform_step_cost;
+    if !ctx.faction.stockpiles.can_afford(cost) {
+        return reject(
+            RejectionReason::InsufficientResources,
+            format!(
+                "Insufficient resources for a terraform step; need {}.",
+                describe(cost)
+            ),
+        );
+    }
     ValidationResult::Valid
 }
 
@@ -305,6 +352,26 @@ pub(super) fn build_fleet(ctx: &Ctx<'_>, system: &SystemId, ship_spec: &str) -> 
         return reject(
             RejectionReason::TechPrereqMissing,
             format!("Ship tier {ship_spec} requires unlocking {gate} first."),
+        );
+    }
+    let berths = usize::try_from(ctx.profile.shipyard.max_queue_per_system).unwrap_or(0);
+    if queued_at(ctx.state, ctx.actor, system) >= berths {
+        return reject(
+            RejectionReason::NoFreeSlot,
+            format!(
+                "The shipyard at {system} is already building {berths} hull(s); wait for one \
+                 to launch."
+            ),
+        );
+    }
+    let cost = ctx.profile.shipyard.cost_of(ship_spec);
+    if !ctx.faction.stockpiles.can_afford(cost) {
+        return reject(
+            RejectionReason::InsufficientResources,
+            format!(
+                "Insufficient resources to build a {ship_spec}; need {}.",
+                describe(cost)
+            ),
         );
     }
     ValidationResult::Valid
@@ -421,6 +488,22 @@ pub(super) fn establish_route(
             "A route's volume must be a finite, non-negative number.".to_owned(),
         );
     }
+    let max_volume = ctx.profile.routes.max_volume;
+    if volume <= 0.0 || volume > max_volume {
+        return reject(
+            RejectionReason::Malformed,
+            format!(
+                "A route's volume must be above 0 and at most {}.",
+                double_to_string(max_volume)
+            ),
+        );
+    }
+    if resources.is_empty() {
+        return reject(
+            RejectionReason::Malformed,
+            "A route must carry at least one resource.".to_owned(),
+        );
+    }
     if resources
         .iter()
         .enumerate()
@@ -453,6 +536,48 @@ pub(super) fn establish_route(
         return reject(
             RejectionReason::NotOwned,
             format!("You must own at least one endpoint to establish a route between {a} and {b}."),
+        );
+    }
+    if !endpoints_serviceable(ctx.state, ctx.actor, a, b) {
+        return reject(
+            RejectionReason::NotOwned,
+            format!(
+                "The far end of a route must be your own system or belong to a faction you \
+                 have an active trade pact or alliance with; that is not the case between {a} \
+                 and {b}."
+            ),
+        );
+    }
+    if !ctx.network.is_empty() && !ctx.network.adjacent(a, b) {
+        return reject(
+            RejectionReason::NoPath,
+            format!("Systems {a} and {b} are not joined by a lane; a route runs along one lane."),
+        );
+    }
+    if route_id(ctx.actor, a, b).is_some_and(|id| ctx.state.routes.contains_key(&id)) {
+        return reject(
+            RejectionReason::Malformed,
+            format!("You already run a route between {a} and {b}."),
+        );
+    }
+    let slots = capacity(ctx.state, ctx.actor, ctx.profile);
+    if owned_count(ctx.state, ctx.actor) >= slots {
+        return reject(
+            RejectionReason::NoFreeSlot,
+            format!(
+                "You already run {slots} route(s), all you can; an active Market Hub adds \
+                 route slots."
+            ),
+        );
+    }
+    let cost = setup_cost(volume, ctx.profile);
+    if !ctx.faction.stockpiles.can_afford(cost) {
+        return reject(
+            RejectionReason::InsufficientResources,
+            format!(
+                "Insufficient resources to open this route; need {}.",
+                describe(cost)
+            ),
         );
     }
     ValidationResult::Valid

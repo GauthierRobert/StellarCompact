@@ -533,7 +533,7 @@ fn apply_action(state: &mut GameState, sa: &SubmittedAction, ctx: &mut StepConte
             development::begin_research(state, actor, tech_id, ctx.profile, &mut ctx.ledger);
         }
         Action::Terraform { planet } => {
-            development::begin_terraform(state, actor, planet, ctx.profile, &mut ctx.ledger);
+            development::start_terraform(state, actor, planet, ctx.profile, &mut ctx.ledger);
         }
         Action::Explore { target_system } => explore(state, actor, target_system, ctx),
         Action::EstablishRoute {
@@ -694,7 +694,7 @@ fn colonise(
     if cfg.starter_population > 0 {
         for p in &mut system.planets {
             if p.id == *planet {
-                p.population = p.population.max(i64::from(cfg.starter_population));
+                p.population = p.population.max(cfg.starter_population);
             }
         }
         system.population = system

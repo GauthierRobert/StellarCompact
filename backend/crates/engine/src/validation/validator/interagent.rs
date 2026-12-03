@@ -3,8 +3,11 @@
 
 use std::collections::BTreeMap;
 
+use crate::resolve::market::currency_of;
+use crate::resolve::{jmath, trade};
 use crate::state::{
-    FactionId, MarketOrderId, ResourceBundle, Treaty, TreatyId, TreatyStatus, TreatyType,
+    FactionId, MarketOrderId, MarketSide, PhysicalResource, ResourceBundle, SystemId, Treaty,
+    TreatyId, TreatyStatus, TreatyType,
 };
 
 use super::{
@@ -63,6 +66,34 @@ pub(super) fn propose_trade(
             "A trade must offer or request at least one resource.".to_owned(),
         );
     }
+    if give.influence != 0.0 || receive.influence != 0.0 {
+        return reject(
+            RejectionReason::Malformed,
+            "Influence cannot be traded; offer Energy, Minerals, Food or Tech.".to_owned(),
+        );
+    }
+    let cap = usize::try_from(ctx.profile.trade.max_open_offers_per_faction).unwrap_or(0);
+    if trade::open_offers_of(ctx.state, ctx.actor) >= cap {
+        return reject(
+            RejectionReason::NoFreeSlot,
+            format!(
+                "You already have {cap} trade offer(s) open, the most allowed; withdraw one \
+                 or wait for an answer."
+            ),
+        );
+    }
+    let duplicate = ctx.state.trade_offers.values().any(|o| {
+        o.from == *ctx.actor
+            && o.to == *to
+            && jmath::bundle_eq(o.give, give)
+            && jmath::bundle_eq(o.receive, receive)
+    });
+    if duplicate {
+        return reject(
+            RejectionReason::Malformed,
+            format!("You already have this exact offer open with {to}."),
+        );
+    }
     if !ctx.faction.stockpiles.can_afford(give) {
         return reject(
             RejectionReason::InsufficientResources,
@@ -83,6 +114,27 @@ pub(super) fn directed_offer(
     offer_id: &MarketOrderId,
     verb: &str,
 ) -> ValidationResult {
+    if let Some(offer) = ctx.state.trade_offers.get(offer_id) {
+        if offer.to != *ctx.actor {
+            return reject(
+                RejectionReason::NotOwned,
+                format!("Trade offer {offer_id} is not addressed to you to {verb}."),
+            );
+        }
+        if offer.is_expired(ctx.state.tick) {
+            return expired(ctx, offer_id, offer.expires_tick);
+        }
+        if verb == "accept" && !ctx.faction.stockpiles.can_afford(offer.receive) {
+            return reject(
+                RejectionReason::InsufficientResources,
+                format!(
+                    "You cannot pay for trade offer {offer_id}; it asks {}.",
+                    describe(offer.receive)
+                ),
+            );
+        }
+        return ValidationResult::Valid;
+    }
     let Some(offer) = ctx.state.market_orders.get(offer_id) else {
         return reject(
             RejectionReason::TargetUnknown,
@@ -131,7 +183,115 @@ fn closed_offer(
 
 /// Withdraw of the actor's own offer or order: it must still be open. A filled,
 /// cancelled or expired offer is already closed and cannot be withdrawn again.
+fn expired(ctx: &Ctx<'_>, offer_id: &MarketOrderId, expires_tick: i64) -> ValidationResult {
+    reject(
+        RejectionReason::OfferExpired,
+        format!(
+            "Trade offer {offer_id} expired at tick {expires_tick} (now tick {}).",
+            ctx.state.tick
+        ),
+    )
+}
+
+/// `PlaceOrder`: a limit order on a market hub's book.
+pub(super) fn place_order(
+    ctx: &Ctx<'_>,
+    hub: &SystemId,
+    side: MarketSide,
+    resource: PhysicalResource,
+    quantity: f64,
+    price: f64,
+    expires_in: Option<i32>,
+) -> ValidationResult {
+    let Some(system) = ctx.state.systems.get(hub) else {
+        return reject(
+            RejectionReason::TargetUnknown,
+            format!("Cannot place an order at unknown system {hub}."),
+        );
+    };
+    if !quantity.is_finite() || !price.is_finite() || !(quantity * price).is_finite() {
+        return reject(
+            RejectionReason::Malformed,
+            "An order's quantity and price must be finite numbers.".to_owned(),
+        );
+    }
+    if quantity <= 0.0 || price < 0.0 {
+        return reject(
+            RejectionReason::Malformed,
+            "An order needs a quantity above 0 and a price of at least 0.".to_owned(),
+        );
+    }
+    if expires_in.is_some_and(|ticks| ticks <= 0) {
+        return reject(
+            RejectionReason::Malformed,
+            "An order's expiresIn must be at least 1 tick.".to_owned(),
+        );
+    }
+    let currency = currency_of(ctx.profile);
+    if resource == currency {
+        return reject(
+            RejectionReason::Malformed,
+            format!("{resource} is the market currency; orders are priced in it, not for it."),
+        );
+    }
+    if !trade::can_trade_at(ctx.state, ctx.actor, system) {
+        return reject(
+            RejectionReason::NotOwned,
+            format!(
+                "You cannot trade at {hub}: it needs an active Market Hub and must be yours \
+                 or belong to a faction you have an active trade pact or alliance with."
+            ),
+        );
+    }
+    let cap = usize::try_from(ctx.profile.trade.max_open_orders_per_faction).unwrap_or(0);
+    if trade::open_orders_of(ctx.state, ctx.actor) >= cap {
+        return reject(
+            RejectionReason::NoFreeSlot,
+            format!("You already have {cap} market order(s) open, the most allowed."),
+        );
+    }
+    let backing = match side {
+        MarketSide::Sell => match resource {
+            PhysicalResource::Energy => ResourceBundle::new(quantity, 0.0, 0.0, 0.0, 0.0),
+            PhysicalResource::Minerals => ResourceBundle::new(0.0, quantity, 0.0, 0.0, 0.0),
+            PhysicalResource::Food => ResourceBundle::new(0.0, 0.0, quantity, 0.0, 0.0),
+            PhysicalResource::Tech => ResourceBundle::new(0.0, 0.0, 0.0, quantity, 0.0),
+        },
+        MarketSide::Buy => {
+            let funds = quantity * price;
+            match currency {
+                PhysicalResource::Energy => ResourceBundle::new(funds, 0.0, 0.0, 0.0, 0.0),
+                PhysicalResource::Minerals => ResourceBundle::new(0.0, funds, 0.0, 0.0, 0.0),
+                PhysicalResource::Food => ResourceBundle::new(0.0, 0.0, funds, 0.0, 0.0),
+                PhysicalResource::Tech => ResourceBundle::new(0.0, 0.0, 0.0, funds, 0.0),
+            }
+        }
+    };
+    if !ctx.faction.stockpiles.can_afford(backing) {
+        return reject(
+            RejectionReason::InsufficientResources,
+            format!(
+                "You cannot back this order; you do not hold {}.",
+                describe(backing)
+            ),
+        );
+    }
+    ValidationResult::Valid
+}
+
 pub(super) fn withdraw_offer(ctx: &Ctx<'_>, offer_id: &MarketOrderId) -> ValidationResult {
+    if let Some(offer) = ctx.state.trade_offers.get(offer_id) {
+        if offer.from != *ctx.actor {
+            return reject(
+                RejectionReason::NotOwned,
+                format!("Trade offer {offer_id} was not proposed by you."),
+            );
+        }
+        if offer.is_expired(ctx.state.tick) {
+            return expired(ctx, offer_id, offer.expires_tick);
+        }
+        return ValidationResult::Valid;
+    }
     let Some(offer) = ctx.state.market_orders.get(offer_id) else {
         return reject(
             RejectionReason::TargetUnknown,

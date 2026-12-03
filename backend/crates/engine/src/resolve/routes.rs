@@ -39,7 +39,9 @@ pub fn capacity(state: &GameState, owner: &FactionId, profile: &BalanceProfile) 
         .filter(|s| s.is_owned_by(owner))
         .flat_map(|s| s.planets.iter())
         .flat_map(|p| p.buildings.iter())
-        .filter(|b| b.building_type == BuildingType::MarketHub && b.status == BuildingStatus::Active)
+        .filter(|b| {
+            b.building_type == BuildingType::MarketHub && b.status == BuildingStatus::Active
+        })
         .count();
     let cfg = &profile.routes;
     let base = usize::try_from(cfg.base_routes_per_faction).unwrap_or(0);
@@ -123,7 +125,8 @@ pub fn establish(
     let Some(id) = route_id(actor, a, b) else {
         return;
     };
-    if state.routes.contains_key(&id) || owned_count(state, actor) >= capacity(state, actor, profile)
+    if state.routes.contains_key(&id)
+        || owned_count(state, actor) >= capacity(state, actor, profile)
     {
         return;
     }

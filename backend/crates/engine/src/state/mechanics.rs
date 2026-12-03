@@ -131,6 +131,28 @@ canonical_record!(VictoryHold as "VictoryHold" {
 impl VictoryHold {
     /// Key of the hold on the match's active victory condition.
     pub const CONDITION: &'static str = "CONDITION";
+    /// Key of the hold on the profile's alternate victory condition
+    /// (`victory.alternate`).
+    pub const ALTERNATE: &'static str = "ALTERNATE";
     /// Key of the "top Influence for N ticks" streak of the economic victory.
     pub const INFLUENCE_TOP: &'static str = "INFLUENCE_TOP";
+}
+
+/// Keys of [`GameState::marks`](super::GameState::marks).
+pub mod marks {
+    use super::super::{FactionId, RouteId};
+
+    /// The last tick `x` and `y` fought each other (either order gives the
+    /// same key).
+    #[must_use]
+    pub fn war(x: &FactionId, y: &FactionId) -> String {
+        let (a, b) = if x > y { (y, x) } else { (x, y) };
+        format!("war:{a}|{b}")
+    }
+
+    /// The last tick `route` was raided.
+    #[must_use]
+    pub fn raid(route: &RouteId) -> String {
+        format!("raid:{route}")
+    }
 }

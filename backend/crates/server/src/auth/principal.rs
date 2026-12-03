@@ -135,6 +135,33 @@ where
     }
 }
 
+/// Operator principal: as [`RequirePrincipal`], and the name must be listed in
+/// `auth.admin_principals` (else 403). With no admin configured nobody passes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequireAdmin(pub Principal);
+
+impl<S> FromRequestParts<S> for RequireAdmin
+where
+    S: Send + Sync,
+    Arc<JwtService>: FromRef<S>,
+    Arc<Settings>: FromRef<S>,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let RequirePrincipal(principal) =
+            RequirePrincipal::from_request_parts(parts, state).await?;
+        if Arc::<Settings>::from_ref(state)
+            .auth
+            .is_admin(&principal.name)
+        {
+            Ok(Self(principal))
+        } else {
+            Err(ApiError::forbidden("this operation requires an operator"))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;

@@ -2,7 +2,7 @@
 
 ## 1. Victory conditions (one selected per match)
 
-A match is configured with **one** primary victory condition. All are reachable by a mix of the systems above, but each rewards a different style, so the chosen condition shapes how Sovereigns should play.
+A match is configured with **one** primary victory condition, and optionally one **alternate** condition that also wins (`victory.alternate`). All are reachable by a mix of the systems above, but each rewards a different style, so the chosen condition shapes how Sovereigns should play.
 
 | Condition | Win when… | Rewards style |
 |---|---|---|
@@ -20,14 +20,26 @@ galaxy's cue to deny the leader. Losing the condition, or a change in who holds 
 clock. The economic "top Influence" variant needs the strict leader to hold at least
 `victory.economic.orTopMinShare` of the target for `victory.economic.orTopForTicks` ticks.
 
+**The alternate condition.** A profile may name a second condition in `victory.alternate` (it must
+differ from the primary; absent: there is none). It is evaluated every tick after the primary, by
+the same rules and with its own hold timer (hold record `ALTERNATE`); whichever condition is
+satisfied first — the primary on a tie — ends the match. It exists so that a match does not depend
+on a single style to finish: with Domination as the primary and Economic as the alternate, a galaxy
+of builders that never go to war is still decided, on Influence, instead of running to the hard
+tick limit. When either condition is Economic, both Economic rules apply: the Influence target, and
+the lead (`orTopMinShare` of the target held as strict leader for `orTopForTicks`, hold record
+`INFLUENCE_TOP`).
+
 **Last one standing.** Whatever the active condition, when elimination is enabled and a single
 faction is left in a match that began with several, it wins at once.
 
 **Hard tick limit.** At `victory.hardTickLimit` the top-scored surviving faction wins.
 
-Shipped values: `small-default` plays Domination at 55 % of the active systems held for 20 ticks,
-hard limit 400; `large-persistent` plays Survival to tick 5,000 (hard limit 8,000; Domination there
-would need 65 % for 60 ticks). Measured match lengths: 08, "Measured balance".
+Shipped values: `small-default` plays Domination at 55 % of the active systems held for 50 ticks,
+with Economic as the alternate (1,500 Influence, or the strict lead with at least 750 for 100
+ticks), hard limit 400; `large-persistent` plays Survival to tick 5,000 with no alternate (hard
+limit 8,000; Domination there would need 65 % for 60 ticks). Measured match lengths and how each
+match ended: 08, "Measured balance".
 
 Shared (alliance) conditions split the win by the alliance's pre-agreed victory-sharing rule — which is itself a negotiated term and a classic late-game betrayal trigger.
 

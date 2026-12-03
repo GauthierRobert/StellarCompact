@@ -1734,3 +1734,300 @@ fn a_signed_ceasefire_ends_the_war() {
     let t1 = t1.with_fleet(fleet("force", a(), "far", vec![Ship::new("corvette", 3)]));
     assert!(!validate(&t1, &a(), &assault("force", "far"), &p, &no_lanes()).is_valid());
 }
+
+// ===== 9. Honoured treaties, white peace, raid escorts, trade size, alternate victory =====
+
+fn two_homes() -> GameState {
+    world()
+        .with_faction(faction(a(), rich()))
+        .with_faction(faction(b(), rich()))
+        .with_faction(faction(c(), rich()))
+        .with_system(system("home", Some(a()), Vec::new()))
+        .with_system(system("far", Some(b()), Vec::new()))
+        .with_system(system("third", Some(c()), Vec::new()))
+}
+
+#[test]
+fn a_treaty_kept_to_its_expiry_earns_its_signatories_standing() {
+    let p = quiet();
+    let gain = p.diplomacy.reputation.gain_honour_treaty;
+    assert!(gain > 0.0);
+    let mut unanswered = treaty("ask", TreatyType::TradePact, a(), c(), 10);
+    unanswered.status = TreatyStatus::Proposed;
+    let state = two_homes()
+        .with_treaty(treaty("pact", TreatyType::NonAggression, a(), b(), 10))
+        .with_treaty(treaty("long", TreatyType::NonAggression, b(), c(), 500))
+        .with_treaty(unanswered);
+    // Tick 10 is the last tick the pact binds; it lapses on tick 11.
+    let (t1, _) = tick(state, &[], &p, &no_lanes());
+    assert_eq!(t1.factions[&a()].reputation, 0.0);
+    let (t2, events) = tick(t1, &[], &p, &no_lanes());
+    assert!(events.is_empty(), "an expiry is not announced");
+    assert_eq!(
+        t2.treaties[&TreatyId::new("pact")].status,
+        TreatyStatus::Expired
+    );
+    assert_eq!(t2.factions[&a()].reputation, gain);
+    assert_eq!(t2.factions[&b()].reputation, gain);
+    assert_eq!(
+        t2.factions[&c()].reputation,
+        0.0,
+        "a proposal that lapses unanswered honours nothing"
+    );
+    // Once: the lapsed treaty is swept, not honoured again.
+    let (t3, _) = tick(t2, &[], &p, &no_lanes());
+    assert_eq!(t3.factions[&a()].reputation, gain);
+
+    // A broken treaty earns nothing when its term would have ended.
+    let broken = two_homes().with_treaty(treaty("pact", TreatyType::NonAggression, a(), b(), 11));
+    let breaking = Action::BreakTreaty {
+        treaty_id: TreatyId::new("pact"),
+    };
+    let (b1, _) = tick(broken, &[by(a(), breaking)], &p, &no_lanes());
+    let after_break = (b1.factions[&a()].reputation, b1.factions[&b()].reputation);
+    let (b3, _) = run(b1, 3, &p, &no_lanes());
+    assert_eq!(
+        (b3.factions[&a()].reputation, b3.factions[&b()].reputation),
+        after_break
+    );
+}
+
+#[test]
+fn a_war_nobody_fights_ends_in_a_white_peace() {
+    let mut p = quiet();
+    p.war.white_peace_quiet_ticks = 5;
+    p.war.white_peace_ceasefire_ticks = 3;
+    let state = two_homes()
+        .with_war(a(), b(), 8)
+        .unwrap()
+        .with_war(a(), c(), 10)
+        .unwrap();
+    // Declared on tick 8: quiet through tick 12, peace on tick 13.
+    let (t12, events) = run(state, 3, &p, &no_lanes());
+    assert!(events.is_empty());
+    assert!(t12.at_war(&a(), &b()));
+    let (t13, events) = tick(t12, &[], &p, &no_lanes());
+    assert_eq!(
+        events,
+        vec![PublicEvent::TreatySigned {
+            signatories: vec![a(), b()],
+            tick: 13
+        }]
+    );
+    assert!(!t13.at_war(&a(), &b()));
+    assert!(t13.at_war(&a(), &c()), "a younger war goes on");
+    let truce = &t13.treaties[&TreatyId::new("treaty:alpha:beta:ceasefire:13:peace")];
+    assert_eq!(
+        (truce.treaty_type, truce.status, truce.expires_tick),
+        (TreatyType::Ceasefire, TreatyStatus::Active, 16)
+    );
+    let declare = Action::DeclareWar { target: b() };
+    assert!(
+        !validate(&t13, &a(), &declare, &p, &no_lanes()).is_valid(),
+        "the ceasefire binds"
+    );
+    // The ceasefire runs out, honoured: both gain standing, and war is legal again.
+    let (t18, _) = run(t13, 4, &p, &no_lanes());
+    assert_eq!(
+        t18.factions[&b()].reputation,
+        p.diplomacy.reputation.gain_honour_treaty
+    );
+    assert!(validate(&t18, &a(), &declare, &p, &no_lanes()).is_valid());
+
+    // Off by default (0): the war stands.
+    p.war.white_peace_quiet_ticks = 0;
+    let forever = two_homes().with_war(a(), b(), 0).unwrap();
+    let (later, events) = run(forever, 12, &p, &no_lanes());
+    assert!(later.at_war(&a(), &b()) && events.is_empty() && later.marks.is_empty());
+}
+
+#[test]
+fn a_battle_restarts_the_white_peace_clock() {
+    let mut p = quiet();
+    p.war.white_peace_quiet_ticks = 5;
+    p.war.white_peace_ceasefire_ticks = 3;
+    // Beta's home is populous: its militia beats the assault off and the war
+    // goes on.
+    let state = world()
+        .with_faction(faction(a(), rich()))
+        .with_faction(faction(b(), rich()))
+        .with_system(system("home", Some(a()), Vec::new()))
+        .with_system(system_with(
+            "far",
+            Some(b()),
+            Biome::Terran,
+            400,
+            Vec::new(),
+        ))
+        .with_fleet(fleet("force", a(), "far", vec![Ship::new("corvette", 40)]))
+        .with_war(a(), b(), 8)
+        .unwrap();
+    let (t12, _) = run(state, 2, &p, &no_lanes());
+    let (t13, events) = tick(t12, &[by(a(), assault("force", "far"))], &p, &no_lanes());
+    assert!(kinds(&events).contains(&"BattleResolved"));
+    assert_eq!(t13.marks["war:alpha|beta"], 12);
+    // Peace would have come on tick 13; the battle moved it to tick 17.
+    let (t17, events) = run(t13, 4, &p, &no_lanes());
+    assert!(t17.at_war(&a(), &b()) && events.is_empty());
+    let (t18, events) = tick(t17, &[], &p, &no_lanes());
+    assert_eq!(kinds(&events), vec!["TreatySigned"]);
+    assert!(!t18.at_war(&a(), &b()));
+    assert!(t18.marks.is_empty(), "the mark goes with the war");
+}
+
+#[test]
+fn a_raided_route_is_escorted_for_the_cooldown() {
+    let mut p = quiet();
+    p.routes.raid_cooldown_ticks = 3;
+    let (t1, _) = tick(
+        route_world(),
+        &[by(a(), open_route("home", "colony", 10.0))],
+        &p,
+        &lanes(),
+    );
+    let route_id = t1.routes.keys().next().unwrap().clone();
+    let at_war = t1
+        .with_fleet(fleet("raiders", b(), "colony", vec![Ship::new("scout", 3)]))
+        .with_war(a(), b(), 10)
+        .unwrap();
+    let raid = || {
+        by(
+            b(),
+            Action::Raid {
+                fleet: FleetId::new("raiders"),
+                route_id: route_id.clone(),
+            },
+        )
+    };
+    // Tick 11 lands; ticks 12 and 13 find the route escorted; tick 14 lands.
+    let mut state = at_war;
+    let mut landed = Vec::new();
+    for _ in 0..4 {
+        let (next, events) = tick(state, &[raid()], &p, &lanes());
+        landed.push(kinds(&events).contains(&"RouteRaided"));
+        state = next;
+    }
+    assert_eq!(landed, vec![true, false, false, true]);
+    // The mark lapses with the cooldown.
+    let (rested, _) = run(state, 3, &p, &lanes());
+    assert!(rested.marks.keys().all(|key| !key.starts_with("raid:")));
+}
+
+#[test]
+fn standing_from_a_trade_follows_its_size() {
+    let mut p = quiet();
+    p.trade.reputation_full_value = 40.0;
+    let settle = |give: f64, receive: f64| {
+        let (t1, _) = tick(
+            trade_world(),
+            &[by(
+                a(),
+                propose(
+                    stock(0.0, give, 0.0, 0.0),
+                    stock(0.0, 0.0, receive, 0.0),
+                    None,
+                ),
+            )],
+            &p,
+            &no_lanes(),
+        );
+        let accept = Action::AcceptTrade {
+            offer_id: offer_id(),
+        };
+        let (t2, events) = tick(t1, &[by(b(), accept)], &p, &no_lanes());
+        assert_eq!(kinds(&events), vec!["TradeCompleted"]);
+        (t2.factions[&a()].reputation, t2.factions[&b()].reputation)
+    };
+    let full = p.trade.reputation_gain_per_trade;
+    assert_eq!(settle(40.0, 50.0), (full, full));
+    // The smaller leg counts: a token for a fortune earns a token's standing.
+    assert_eq!(settle(1.0, 50.0), (full / 40.0, full / 40.0));
+    assert_eq!(settle(20.0, 10.0), (full / 4.0, full / 4.0));
+}
+
+#[test]
+fn the_alternate_condition_also_wins() {
+    let mut p = victory_profile(VictoryKind::Domination);
+    p.victory.alternate = Some(VictoryKind::Economic);
+    p.victory.domination.system_pct = 0.9;
+    p.influence.decay_rate = 0.0;
+    p.influence.per_capital_system = 0.0;
+    p.victory.economic.influence_target = 1000.0;
+    p.victory.economic.or_top_for_ticks = 4;
+    p.victory.economic.or_top_min_share = 0.5;
+    let with_influence = |alpha: f64, beta: f64| {
+        let mut state = three_way();
+        state.factions.get_mut(&a()).unwrap().stockpiles.influence = alpha;
+        state.factions.get_mut(&b()).unwrap().stockpiles.influence = beta;
+        state
+    };
+    // Nobody dominates, but beta reaches the Influence target.
+    let (won, events) = tick(with_influence(0.0, 1000.0), &[], &p, &no_lanes());
+    assert_eq!(
+        events,
+        vec![PublicEvent::VictoryAchieved {
+            winner: b(),
+            tick: 10
+        }]
+    );
+    assert_eq!(won.status, GameStatus::Concluded);
+    // ... or leads on Influence for the lead's hold.
+    let (t4, _) = run(with_influence(100.0, 600.0), 4, &p, &no_lanes());
+    assert_eq!(t4.status, GameStatus::Running);
+    let (_, events) = tick(t4, &[], &p, &no_lanes());
+    assert_eq!(
+        events,
+        vec![PublicEvent::VictoryAchieved {
+            winner: b(),
+            tick: 14
+        }]
+    );
+    // Without the alternate, Influence decides nothing.
+    p.victory.alternate = None;
+    let (idle, events) = run(with_influence(0.0, 5000.0), 6, &p, &no_lanes());
+    assert!(events.is_empty() && idle.status == GameStatus::Running);
+
+    // An alternate with a hold keeps its own timer and announces itself.
+    let mut q = victory_profile(VictoryKind::Economic);
+    q.victory.alternate = Some(VictoryKind::Domination);
+    q.victory.domination.system_pct = 0.6;
+    q.victory.domination.hold_ticks = 2;
+    let (t1, events) = tick(three_way(), &[], &q, &no_lanes());
+    assert_eq!(kinds(&events), vec!["VictoryImminent"]);
+    assert_eq!(t1.victory_holds[VictoryHold::ALTERNATE].holders, vec![a()]);
+    let (_, events) = run(t1, 2, &q, &no_lanes());
+    assert_eq!(kinds(&events), vec!["VictoryAchieved"]);
+}
+
+#[test]
+fn the_new_knobs_are_range_checked() {
+    let load = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut json: serde_json::Value =
+            serde_json::from_str(stellar_engine::config::SMALL_DEFAULT_JSON).unwrap();
+        edit(&mut json);
+        serde_json::from_value::<BalanceProfile>(json)
+    };
+    assert!(load(&|_| {}).is_ok());
+    assert!(load(&|j| j["victory"]["alternate"] = "DOMINATION".into()).is_err());
+    assert!(load(&|j| j["war"]["whitePeaceQuietTicks"] = (-1).into()).is_err());
+    assert!(load(&|j| j["routes"]["raidCooldownTicks"] = (-1).into()).is_err());
+    assert!(load(&|j| j["trade"]["reputationFullValue"] = (-1.0).into()).is_err());
+    // Absent: the rules are off, as before they existed.
+    let bare = load(&|j| {
+        j.as_object_mut().unwrap().remove("war");
+        j["victory"].as_object_mut().unwrap().remove("alternate");
+        j["routes"]
+            .as_object_mut()
+            .unwrap()
+            .remove("raidCooldownTicks");
+        j["trade"]
+            .as_object_mut()
+            .unwrap()
+            .remove("reputationFullValue");
+    })
+    .unwrap();
+    assert_eq!(bare.victory.alternate, None);
+    assert_eq!(bare.war.white_peace_quiet_ticks, 0);
+    assert_eq!(bare.routes.raid_cooldown_ticks, 0);
+    assert_eq!(bare.trade.reputation_full_value, 0.0);
+}

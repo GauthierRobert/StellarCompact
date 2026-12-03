@@ -115,14 +115,16 @@ pub fn evaluate_since(
 /// 1. **Last one standing.** With elimination enabled and more than one
 ///    faction in the match, a single faction left un-eliminated wins at once,
 ///    whatever the active condition.
-/// 2. **The active condition**, with its hold timer: the factions meeting the
+/// 2. **The active condition**, then `victory.alternate` if the profile names
+///    one (same rules, its own hold record `ALTERNATE`), with its hold timer: the factions meeting the
 ///    condition must keep meeting it for the condition's hold ticks
 ///    (`domination.holdTicks`, `diplomatic.holdTicks`, `wonder.holdTicks`,
 ///    `kardashev.ascensionHoldTicks`; none for the Influence target and
 ///    survival). The hold is tracked in `GameState::victory_holds`; starting
 ///    one emits [`PublicEvent::VictoryImminent`], losing the condition (or a
 ///    change of who holds it) resets it.
-/// 3. **Economic, by lead**: the strict Influence leader holding at least
+/// 3. **Economic, by lead** (when the active or the alternate condition is
+///    Economic): the strict Influence leader holding at least
 ///    `economic.orTopMinShare` of the target for `economic.orTopForTicks`
 ///    consecutive ticks.
 /// 4. **Hard tick limit**: the top-ranked surviving faction.
@@ -159,9 +161,30 @@ pub fn evaluate_tick(
     if cfg.condition_enabled && state.status == GameStatus::Running {
         let mut winners = last_standing(state, cfg);
         if winners.is_empty() {
-            winners = held_condition(state, profile, cfg, events);
+            winners = held_condition(
+                state,
+                profile,
+                cfg,
+                cfg.active,
+                VictoryHold::CONDITION,
+                events,
+            );
         }
-        if winners.is_empty() && cfg.active == VictoryKind::Economic {
+        if winners.is_empty()
+            && let Some(alternate) = cfg.alternate
+        {
+            winners = held_condition(
+                state,
+                profile,
+                cfg,
+                alternate,
+                VictoryHold::ALTERNATE,
+                events,
+            );
+        }
+        if winners.is_empty()
+            && (cfg.active == VictoryKind::Economic || cfg.alternate == Some(VictoryKind::Economic))
+        {
             winners = influence_lead(state, cfg);
         }
         if winners.is_empty() {
@@ -203,12 +226,12 @@ fn last_standing(state: &GameState, cfg: &Victory) -> Vec<FactionId> {
 /// for before it wins (0: it wins on the tick it is met).
 #[must_use]
 pub fn required_hold_ticks(profile: &BalanceProfile) -> i64 {
-    required_hold(profile, &profile.victory)
+    required_hold(profile, &profile.victory, profile.victory.active)
 }
 
-/// The hold, in ticks, the active condition must be kept for.
-fn required_hold(profile: &BalanceProfile, cfg: &Victory) -> i64 {
-    let ticks = match cfg.active {
+/// The hold, in ticks, the condition `kind` must be kept for.
+fn required_hold(profile: &BalanceProfile, cfg: &Victory, kind: VictoryKind) -> i64 {
+    let ticks = match kind {
         VictoryKind::Domination => cfg.domination.hold_ticks,
         VictoryKind::Diplomatic => cfg.diplomatic.hold_ticks,
         VictoryKind::Wonder => cfg.wonder.hold_ticks,
@@ -218,25 +241,28 @@ fn required_hold(profile: &BalanceProfile, cfg: &Victory) -> i64 {
     i64::from(ticks.max(0))
 }
 
-/// The winners by the active condition, once it has been held long enough.
-/// Maintains the `CONDITION` hold record.
+/// The winners by the condition `kind`, once it has been held long enough.
+/// Maintains the hold record `hold_key` (`CONDITION` for the primary
+/// condition, `ALTERNATE` for `victory.alternate`).
 fn held_condition(
     state: &mut GameState,
     profile: &BalanceProfile,
     cfg: &Victory,
+    kind: VictoryKind,
+    hold_key: &str,
     events: &mut Vec<PublicEvent>,
 ) -> Vec<FactionId> {
     let tick = state.tick;
-    let qualifiers = evaluate_winners(state, profile, cfg);
+    let qualifiers = evaluate_winners(state, profile, cfg, kind);
     if qualifiers.is_empty() {
-        state.victory_holds.remove(VictoryHold::CONDITION);
+        state.victory_holds.remove(hold_key);
         return Vec::new();
     }
-    let required = required_hold(profile, cfg);
+    let required = required_hold(profile, cfg, kind);
     if required == 0 {
         return qualifiers;
     }
-    match state.victory_holds.get(VictoryHold::CONDITION) {
+    match state.victory_holds.get(hold_key) {
         Some(hold) if hold.holders == qualifiers => {
             if tick.saturating_sub(hold.since_tick) >= required {
                 qualifiers
@@ -252,7 +278,7 @@ fn held_condition(
                 });
             }
             state.victory_holds.insert(
-                VictoryHold::CONDITION.to_owned(),
+                hold_key.to_owned(),
                 VictoryHold {
                     holders: qualifiers,
                     since_tick: tick,
@@ -327,8 +353,13 @@ pub fn is_vassal(state: &GameState, fid: &FactionId) -> bool {
         .any(|t| t.parties.iter().skip(1).any(|p| p == fid))
 }
 
-fn evaluate_winners(state: &GameState, profile: &BalanceProfile, cfg: &Victory) -> Vec<FactionId> {
-    match cfg.active {
+fn evaluate_winners(
+    state: &GameState,
+    profile: &BalanceProfile,
+    cfg: &Victory,
+    kind: VictoryKind,
+) -> Vec<FactionId> {
+    match kind {
         VictoryKind::Domination => domination(state, cfg),
         VictoryKind::Economic => economic(state, cfg),
         VictoryKind::Diplomatic => diplomatic(state, cfg),

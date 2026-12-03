@@ -1049,8 +1049,10 @@ fn choose_contact(
         .iter()
         .flat_map(|s| s.lane_neighbours.iter())
         .chain(
+            // A fleet under way is nowhere: only a parked one extends reach.
             view.own_fleets
                 .iter()
+                .filter(|f| !f.en_route)
                 .flat_map(|f| f.lane_neighbours.iter()),
         )
         .collect();
@@ -1214,13 +1216,31 @@ pub(super) fn set_out(
     committed: Option<&SystemId>,
     energy_floor: f64,
 ) -> Option<(Action, SystemId)> {
+    set_out_with(view, committed, energy_floor, false)
+}
+
+/// [`set_out`]; with `settlers_only`, only a fleet that cannot capture sets
+/// out, and only while none of those is under way (a warfleet on the move
+/// does not hold the settlers back).
+pub(super) fn set_out_with(
+    view: &WorldView,
+    committed: Option<&SystemId>,
+    energy_floor: f64,
+    settlers_only: bool,
+) -> Option<(Action, SystemId)> {
     if view.self_view.stockpiles.energy <= energy_floor {
         return None;
     }
-    if view.own_fleets.iter().any(|f| f.en_route) {
+    let eligible = |f: &&crate::view::FleetView| !(settlers_only && f.can_capture);
+    if view.own_fleets.iter().filter(eligible).any(|f| f.en_route) {
         return None;
     }
-    let mut fleets: Vec<_> = view.own_fleets.iter().filter(|f| f.is_idle()).collect();
+    let mut fleets: Vec<_> = view
+        .own_fleets
+        .iter()
+        .filter(eligible)
+        .filter(|f| f.is_idle())
+        .collect();
     fleets.sort_by(|a, b| a.can_capture.cmp(&b.can_capture).then(a.id.cmp(&b.id)));
     let neutral: BTreeSet<&SystemId> = view
         .neighbours

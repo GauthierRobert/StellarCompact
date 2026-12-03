@@ -13,7 +13,7 @@ use std::{
     fmt,
     future::Future,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -48,6 +48,7 @@ use crate::{
     config::{MAX_SAFE_SEED, Settings},
     error::ApiError,
     ownership::OwnershipRegistry,
+    ratelimit::KeyedLimiter,
     stomp::{Delivery, Hub, topics},
 };
 
@@ -57,7 +58,8 @@ pub const DEFAULT_BALANCE_PROFILE: &str = "small-default";
 pub const DEFAULT_FACTION_COUNT: usize = 2;
 /// How often idle matches are swept from memory.
 const JANITOR_PERIOD: Duration = Duration::from_secs(30);
-/// Distinct rate-limit keys remembered at once.
+/// Distinct creation rate-limit keys remembered at once (see [`KeyedLimiter`]: a full table
+/// recycles its least recently seen bucket, it never refuses a key).
 const MAX_LIMITER_KEYS: usize = 10_000;
 
 /// The collaborators every part of the match service shares.
@@ -156,39 +158,6 @@ impl Drop for RunningSlot {
     }
 }
 
-/// Per-key token bucket for match creation.
-struct CreateLimiter {
-    per_minute: f64,
-    buckets: HashMap<String, (f64, Instant)>,
-}
-
-impl CreateLimiter {
-    fn try_take(&mut self, key: &str, now: Instant) -> bool {
-        if self.buckets.len() >= MAX_LIMITER_KEYS {
-            let horizon = Duration::from_secs(120);
-            self.buckets
-                .retain(|_, (_, seen)| now.duration_since(*seen) < horizon);
-            if self.buckets.len() >= MAX_LIMITER_KEYS {
-                // Still saturated with fresh keys: refuse rather than grow without bound.
-                return false;
-            }
-        }
-        let (tokens, seen) = self
-            .buckets
-            .entry(key.to_owned())
-            .or_insert((self.per_minute, now));
-        let refill = now.duration_since(*seen).as_secs_f64() * self.per_minute / 60.0;
-        *tokens = (*tokens + refill).min(self.per_minute);
-        *seen = now;
-        if *tokens >= 1.0 {
-            *tokens -= 1.0;
-            true
-        } else {
-            false
-        }
-    }
-}
-
 /// A validated request to create a match.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateMatch {
@@ -220,7 +189,7 @@ struct Inner {
     load_lock: tokio::sync::Mutex<()>,
     running: Arc<AtomicUsize>,
     tasks: TaskTracker,
-    limiter: Mutex<CreateLimiter>,
+    limiter: KeyedLimiter<String>,
     replay: ReplayCache,
     booted: AtomicBool,
     epoch: Instant,
@@ -307,11 +276,12 @@ impl MatchService {
     #[must_use]
     pub fn new(deps: Deps) -> Self {
         let cfg = &deps.settings.matches;
-        let limiter = CreateLimiter {
-            per_minute: f64::from(cfg.create_per_minute),
-            buckets: HashMap::new(),
-        };
-        let replay = ReplayCache::new(cfg.replay_cache_frames, cfg.replay_concurrency);
+        let limiter = KeyedLimiter::per_minute(cfg.create_per_minute, MAX_LIMITER_KEYS);
+        let replay = ReplayCache::new(
+            cfg.replay_cache_frames,
+            cfg.replay_concurrency,
+            cfg.replay_folds_per_client,
+        );
         Self {
             inner: Arc::new(Inner {
                 deps: Arc::new(deps),
@@ -319,7 +289,7 @@ impl MatchService {
                 load_lock: tokio::sync::Mutex::new(()),
                 running: Arc::new(AtomicUsize::new(0)),
                 tasks: TaskTracker::new(),
-                limiter: Mutex::new(limiter),
+                limiter,
                 replay,
                 booted: AtomicBool::new(false),
                 epoch: Instant::now(),
@@ -726,13 +696,7 @@ impl MatchService {
     /// # Errors
     /// [`ApiError::TooManyRequests`].
     pub fn check_create_rate(&self, key: &str) -> Result<(), ApiError> {
-        let allowed = self
-            .inner
-            .limiter
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .try_take(key, Instant::now());
-        if allowed {
+        if self.inner.limiter.take(&key.to_owned()).is_allowed() {
             Ok(())
         } else {
             Err(ApiError::too_many_requests(
@@ -1415,20 +1379,5 @@ mod tests {
             let seed = derive_seed();
             assert!((0..=MAX_SAFE_SEED as i64).contains(&seed));
         }
-    }
-
-    #[test]
-    fn the_create_limiter_refills_per_minute() {
-        let mut limiter = CreateLimiter {
-            per_minute: 2.0,
-            buckets: HashMap::new(),
-        };
-        let start = Instant::now();
-        assert!(limiter.try_take("alice", start));
-        assert!(limiter.try_take("alice", start));
-        assert!(!limiter.try_take("alice", start));
-        assert!(limiter.try_take("bob", start), "keys are independent");
-        assert!(limiter.try_take("alice", start + Duration::from_secs(31)));
-        assert!(!limiter.try_take("alice", start + Duration::from_secs(32)));
     }
 }

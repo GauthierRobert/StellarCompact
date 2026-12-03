@@ -241,8 +241,7 @@ async fn live_stream(kind: &str, state: AppState) {
     // The seat owner: admitted to the private view of that seat only.
     let token = |user: &str| server.token(user);
     let mut owner =
-        StompClient::connect(&server.ws_url(&format!("gameId={id}&access_token={}", token("bob"))))
-            .await;
+        StompClient::connect_as(&server.ws_url(&format!("gameId={id}")), &token("bob")).await;
     owner.subscribe_ok("view", &view).await;
     let other = if seat == "faction-1" {
         "faction-2"
@@ -253,18 +252,15 @@ async fn live_stream(kind: &str, state: AppState) {
         .subscribe_denied("other", &topics::faction_view_subscription(other))
         .await;
     // An authenticated non-owner: public topics yes, the view no.
-    let mut mallory = StompClient::connect(
-        &server.ws_url(&format!("gameId={id}&access_token={}", token("mallory"))),
-    )
-    .await;
+    let mut mallory =
+        StompClient::connect_as(&server.ws_url(&format!("gameId={id}")), &token("mallory")).await;
     mallory.subscribe_denied("view", &view).await;
     mallory.subscribe_ok("ticks", &topics::ticks(&id)).await;
     // The owner of the seat, but with a session opened for another game: denied.
-    let mut elsewhere = StompClient::connect(&server.ws_url(&format!(
-        "gameId={}&access_token={}",
-        Uuid::new_v4(),
-        token("bob")
-    )))
+    let mut elsewhere = StompClient::connect_as(
+        &server.ws_url(&format!("gameId={}", Uuid::new_v4())),
+        &token("bob"),
+    )
     .await;
     elsewhere.subscribe_denied("view", &view).await;
 
@@ -454,8 +450,7 @@ async fn live_stream(kind: &str, state: AppState) {
         "{kind}: the loop exited"
     );
 
-    let metrics = app.get("/metrics").await;
-    let metrics = String::from_utf8_lossy(&metrics.body).into_owned();
+    let metrics = app.state.metrics.render();
     for name in [
         "matches_running",
         "tick_duration_seconds",
@@ -497,8 +492,9 @@ async fn an_owner_view_is_delivered_only_to_sessions_of_its_match() {
             .as_str()
             .expect("home")
             .to_owned();
-        let mut client = StompClient::connect(
-            &server.ws_url(&format!("gameId={id}&access_token={}", server.token("bob"))),
+        let mut client = StompClient::connect_as(
+            &server.ws_url(&format!("gameId={id}")),
+            &server.token("bob"),
         )
         .await;
         client
@@ -778,6 +774,23 @@ impl MatchStore for FaultyStore {
     ) -> StoreResult<Vec<GameSummary>> {
         self.inner.list_resumable(after, limit).await
     }
+    async fn unfinished_created_by(
+        &self,
+        principal: &str,
+        limit: u32,
+    ) -> StoreResult<Vec<GameSummary>> {
+        self.inner.unfinished_created_by(principal, limit).await
+    }
+    async fn list_idle(
+        &self,
+        before: chrono::DateTime<chrono::Utc>,
+        limit: u32,
+    ) -> StoreResult<Vec<GameSummary>> {
+        self.inner.list_idle(before, limit).await
+    }
+    async fn delete_match(&self, id: Uuid) -> StoreResult<()> {
+        self.inner.delete_match(id).await
+    }
     async fn update_status(
         &self,
         id: Uuid,
@@ -1009,8 +1022,12 @@ async fn a_tick_that_cannot_be_committed_is_never_published_and_the_match_pauses
                 .await
                 .ok(StatusCode::OK);
             assert_eq!(overlay["asOfTick"], FAILING);
-            let metrics = app.get("/metrics").await;
-            assert!(String::from_utf8_lossy(&metrics.body).contains("tick_commit_failures_total"));
+            assert!(
+                app.state
+                    .metrics
+                    .render()
+                    .contains("tick_commit_failures_total")
+            );
 
             // Still down: a resume fails the same tick again and pauses again.
             app.post_empty("alice", &format!("/api/games/{id}/resume"))
@@ -1320,8 +1337,9 @@ async fn idle_matches_are_evicted_and_reloaded_on_demand() {
     );
 
     // The owner's STOMP subscription reloads the match (and its seat owners) on demand.
-    let mut owner = StompClient::connect(
-        &server.ws_url(&format!("gameId={id}&access_token={}", server.token("bob"))),
+    let mut owner = StompClient::connect_as(
+        &server.ws_url(&format!("gameId={id}")),
+        &server.token("bob"),
     )
     .await;
     owner
@@ -1388,7 +1406,7 @@ async fn soak_fifty_concurrent_matches() {
     }
     for (kind, store, _schema) in variants {
         let app = App::new(state_on(store, settings.clone()));
-        let before = String::from_utf8_lossy(&app.get("/metrics").await.body).into_owned();
+        let before = app.state.metrics.render();
         let mut ids = Vec::new();
         for index in 0..MATCHES {
             // Half the field are builders, half are warmongers.
@@ -1431,7 +1449,7 @@ async fn soak_fifty_concurrent_matches() {
         for id in &ids {
             ticks += hashes(&app, id).await.len();
         }
-        let after = String::from_utf8_lossy(&app.get("/metrics").await.body).into_owned();
+        let after = app.state.metrics.render();
         let delta = |name: &str| metric(&after, name) - metric(&before, name);
         let resolved = delta("ticks_total");
         let ideal = Duration::from_millis(INTERVAL_MS * (ticks / MATCHES) as u64);

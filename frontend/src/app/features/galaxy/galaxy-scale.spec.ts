@@ -33,6 +33,7 @@ import {
   tileSide,
   tileUrl,
   tilesForBbox,
+  toRenderAggregates,
   toRenderStar,
   type AggregateTileDto,
   type StarListTileDto,
@@ -529,13 +530,28 @@ describe('representative-star dithering (coarse aggregate tiles only)', () => {
     return { bbox, reps };
   };
 
-  it('leaves the levels next to the star lists exactly where the catalog puts them', () => {
-    for (const level of [13, 12, 11]) {
-      const n = 2 ** level;
-      const { bbox, reps } = render(level, Math.floor(n * 0.56), Math.floor(n * 0.5));
-      expect((bbox.maxX - bbox.minX) / 50).toBeLessThanOrEqual(DITHER_MIN_SPAN_CELLS);
+  it('leaves the last aggregate level untouched and only nudges the next two', () => {
+    // Level 13: every cell is sampled — identical array back.
+    {
+      const n = 2 ** 13;
+      const { bbox, reps } = render(13, Math.floor(n * 0.56), Math.floor(n * 0.5));
       expect(reps.length).toBeGreaterThan(0);
       expect(ditherRepresentatives(reps, bbox)).toBe(reps);
+    }
+    // Levels 12 and 11: positions move by at most half a lattice stride (≤ 62.5
+    // units) to break the cell columns; every other attribute is the star's own.
+    for (const level of [12, 11]) {
+      const n = 2 ** level;
+      const { bbox, reps } = render(level, Math.floor(n * 0.56), Math.floor(n * 0.5));
+      const span = (bbox.maxX - bbox.minX) / 50;
+      expect(span).toBeLessThanOrEqual(DITHER_MIN_SPAN_CELLS);
+      const out = ditherRepresentatives(reps, bbox);
+      expect(out.length).toBe(reps.length);
+      out.forEach((s, i) => {
+        expect({ ...s, x: 0, y: 0 }).toEqual({ ...reps[i], x: 0, y: 0 });
+        expect(Math.abs(s.x - reps[i].x)).toBeLessThanOrEqual((span / 16) * 25 + 1e-6);
+        expect(Math.abs(s.y - reps[i].y)).toBeLessThanOrEqual(62.5 + 1e-6);
+      });
     }
   });
 
@@ -562,6 +578,46 @@ describe('representative-star dithering (coarse aggregate tiles only)', () => {
       if (offLattice(s.x, bbox.minX) > 0.05 && offLattice(s.x, bbox.minX) < 0.95) spread++;
     });
     expect(spread / out.length).toBeGreaterThan(0.7);
+    // Population styling: brightest-first becomes a visible falloff, and a
+    // stable share of the points takes warm (G/K/M) colours.
+    expect(out[0].b).toBeGreaterThanOrEqual(reps[0].b * 0.8 - 1e-9);
+    expect(out[out.length - 1].b).toBeLessThan(reps[reps.length - 1].b * 0.5);
+    const warm = out.filter((s) => s.k >= 4).length / out.length;
+    expect(warm).toBeGreaterThan(0.3);
+    expect(warm).toBeLessThan(0.95);
+  });
+
+  it('jitters impostors of the larger shapes off their sample lattice; small is untouched', () => {
+    const bbox = tileBbox({ level: 3, x: 4, y: 4 }, colossal.rMax);
+    const sum = summariseAggregate(seed, colossal, bbox);
+    const dto = {
+      kind: 'aggregate' as const,
+      level: 3,
+      x: 4,
+      y: 4,
+      bbox,
+      impostors: sum.impostors,
+      colorStats: { avgDensity: 0, peakDensity: 0, sampleCount: 64 },
+      schemaVersion: 3,
+    };
+    const spacing = (bbox.maxX - bbox.minX) / 8;
+    const big = toRenderAggregates({ ...dto, shape: 'colossal' } as AggregateTileDto);
+    expect(big).toEqual(toRenderAggregates({ ...dto, shape: 'colossal' } as AggregateTileDto));
+    expect(big.length).toBe(sum.impostors.length);
+    let moved = 0;
+    big.forEach((a, i) => {
+      expect(a.spacing).toBe(spacing);
+      expect(a.weight).toBe(sum.impostors[i].weight);
+      expect(Math.abs(a.x - sum.impostors[i].x)).toBeLessThanOrEqual(spacing * 0.45 + 1e-6);
+      expect(Math.abs(a.y - sum.impostors[i].y)).toBeLessThanOrEqual(spacing * 0.45 + 1e-6);
+      if (Math.hypot(a.x - sum.impostors[i].x, a.y - sum.impostors[i].y) > spacing * 0.05) moved++;
+    });
+    expect(moved / big.length).toBeGreaterThan(0.9);
+    // Small (and shape-less v2 payloads): the historical impostors, exactly.
+    for (const shape of ['small', undefined]) {
+      const out = toRenderAggregates({ ...dto, shape } as AggregateTileDto);
+      expect(out).toEqual(sum.impostors.map((im) => ({ x: im.x, y: im.y, weight: im.weight })));
+    }
   });
 });
 

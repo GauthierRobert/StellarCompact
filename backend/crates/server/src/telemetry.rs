@@ -2,8 +2,7 @@
 //! instrumentation.
 //!
 //! Tokens and secrets are never logged: request spans record the path only (never the query
-//! string, which carries `access_token` on `/ws`), and secret-bearing types redact their
-//! `Debug` output.
+//! string), and secret-bearing types redact their `Debug` output.
 
 use std::{
     sync::OnceLock,
@@ -109,8 +108,32 @@ pub fn spawn_metrics_upkeep(
     })
 }
 
-/// `GET /metrics` — Prometheus text exposition.
-pub(crate) async fn metrics_endpoint(State(state): State<AppState>) -> Response {
+/// `GET /metrics` on the main listener. Served only when `metrics.token` is configured and
+/// the request carries it as a bearer token; otherwise the route answers `404` like any
+/// unknown path (metrics name routes, counts and timings — not for the public internet).
+pub(crate) async fn metrics_endpoint(
+    State(state): State<AppState>,
+    headers: http::HeaderMap,
+) -> Response {
+    let authorised = state.settings.metrics.token.as_ref().is_some_and(|token| {
+        crate::auth::bearer_token(&headers)
+            .ok()
+            .flatten()
+            .is_some_and(|offered| constant_time_eq(offered.as_bytes(), token.expose().as_bytes()))
+    });
+    if !authorised {
+        return crate::error::ApiError::not_found("no such resource").into_response();
+    }
+    render_metrics(&state)
+}
+
+/// `GET /metrics` on the dedicated `metrics.bind` listener (no token: the listener itself is
+/// the access control).
+pub(crate) async fn metrics_unguarded(State(state): State<AppState>) -> Response {
+    render_metrics(&state)
+}
+
+fn render_metrics(state: &AppState) -> Response {
     let mut response = state.metrics.render().into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -120,6 +143,18 @@ pub(crate) async fn metrics_endpoint(State(state): State<AppState>) -> Response 
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+/// Compares two byte strings without an early exit on the first difference.
+#[must_use]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for index in 0..a.len().max(b.len()) {
+        let x = a.get(index).copied().unwrap_or(0);
+        let y = b.get(index).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
 }
 
 /// Bounded label for the request method (arbitrary method tokens must not create series).

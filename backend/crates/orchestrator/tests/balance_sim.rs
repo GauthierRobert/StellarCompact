@@ -46,8 +46,9 @@ struct Stats {
     final_wealth: f64,
     eliminated: usize,
     peak_fleets: usize,
-    /// How the match ended: `domination`, `last standing`, `hard limit`, or
-    /// `tick budget` when it did not conclude.
+    /// How the match ended: `domination`, `prestige` (the Influence
+    /// condition), `last standing`, `hard limit`, or `tick budget` when it
+    /// did not conclude.
     ended_by: &'static str,
     /// Systems held by each seat at the end, then `/ total`.
     holdings: String,
@@ -108,7 +109,11 @@ fn simulate(lineup: Lineup, seed: i64, profile: &BalanceProfile, max_ticks: usiz
             for action in response.actions {
                 stats.proposed += 1;
                 let name = action.type_name().to_owned();
-                if validate(&state, &actor, &action, profile, &scenario.network).is_valid() {
+                let verdict = validate(&state, &actor, &action, profile, &scenario.network);
+                if std::env::var_os("BALANCE_TRACE").is_some() && !verdict.is_valid() {
+                    println!("{lineup} seed {seed} tick {tick} {actor}: {action:?} -> {verdict:?}");
+                }
+                if verdict.is_valid() {
                     *stats.actions.entry(name).or_default() += 1;
                     batch.push(SubmittedAction::new(actor.clone(), action, order));
                     order += 1;
@@ -197,7 +202,29 @@ fn simulate(lineup: Lineup, seed: i64, profile: &BalanceProfile, max_ticks: usiz
             } else if tick >= i64::from(profile.victory.hard_tick_limit) {
                 "hard limit"
             } else {
-                "condition"
+                // Which condition: the winners hold the domination share, or
+                // they won on Influence (the alternate condition).
+                let held = resolved
+                    .events
+                    .iter()
+                    .filter_map(|event| match event {
+                        PublicEvent::VictoryAchieved { winner, .. } => Some(
+                            resolved
+                                .state
+                                .systems
+                                .values()
+                                .filter(|s| s.is_owned_by(winner))
+                                .count(),
+                        ),
+                        _ => None,
+                    })
+                    .sum::<usize>();
+                let share = held as f64 / resolved.state.systems.len().max(1) as f64;
+                if share >= profile.victory.domination.system_pct {
+                    "domination"
+                } else {
+                    "prestige"
+                }
             };
             state = resolved.state;
             break;
@@ -245,6 +272,13 @@ impl Sweep {
                     .push((format!("{} {lineup} seed {seed}", profile.name), stats));
             }
         }
+    }
+
+    fn ended_by(&self, how: &str) -> usize {
+        self.matches
+            .iter()
+            .filter(|(_, s)| s.ended_by == how)
+            .count()
     }
 
     fn total(&self, pick: impl Fn(&Stats) -> &BTreeMap<String, usize>) -> BTreeMap<String, usize> {
@@ -348,6 +382,13 @@ fn light_sweep_stays_inside_the_envelopes() {
     sweep.run(&profile, &lineups, &[7, 99], 520);
     sweep.report();
     sweep.assert_envelopes(small_limit);
+    // A small match is decided by a victory condition, not by the clock.
+    let on_the_clock = sweep.ended_by("hard limit");
+    assert!(
+        on_the_clock * 3 <= sweep.matches.len(),
+        "{on_the_clock} of {} matches ran to the hard limit",
+        sweep.matches.len()
+    );
     let events = sweep.total(|s| &s.events);
     let actions = sweep.total(|s| &s.actions);
     for event in [
@@ -384,6 +425,18 @@ fn heavy_sweep_prints_the_balance_tables() {
     println!("## small-default");
     sweep.report();
     sweep.assert_envelopes(small_limit);
+    // The targets of game-design 08, "Measured balance": at least three
+    // matches in four are decided by a victory condition, none in a rush.
+    let on_the_clock = sweep.ended_by("hard limit");
+    assert!(
+        on_the_clock * 4 <= sweep.matches.len(),
+        "{on_the_clock} matches ran to the hard limit"
+    );
+    let shortest = sweep.matches.iter().map(|(_, s)| s.ticks).min();
+    assert!(
+        shortest >= Some(100),
+        "a match was over in {shortest:?} ticks"
+    );
 
     let large = BalanceProfile::large_persistent();
     let mut long = Sweep::default();

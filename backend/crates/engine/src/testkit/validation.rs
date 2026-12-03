@@ -384,6 +384,7 @@ pub fn profile_from(
         trade: Trade::default(),
         routes: Routes::default(),
         colonisation: Colonisation::inert(),
+        war: crate::config::War::default(),
     }
 }
 

@@ -49,7 +49,8 @@ sqlx or any I/O crate (enforced by their `Cargo.toml`; reviewed in CI).
   and malformed payloads are rejected, never guessed), then validated by the engine validator
   (`stellar_engine::validation`) against authoritative state.
 - **Numbers live in config:** every gameplay constant comes from a balance profile
-  (`crates/engine/balance/*.json`, embedded at compile time, overridable by path).
+  (`crates/engine/balance/*.json`, embedded at compile time). The engine parses a profile from
+  text or bytes only; reading a profile *file* is done by the host (`stellar_server::profiles`).
 - **Testing:** engine resolver is test-first with golden state-hash tests and replay tests;
   galaxy has cross-language golden vectors shared with the TypeScript client; server has
   router-level integration tests; persistence tests run against a real PostgreSQL when

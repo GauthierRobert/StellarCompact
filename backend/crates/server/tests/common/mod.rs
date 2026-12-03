@@ -19,6 +19,8 @@ use tokio_tungstenite::{
     tungstenite::{self, Message, client::IntoClientRequest, http::HeaderValue},
 };
 
+/// The operator principal of the test settings (`auth.admin_principals`).
+pub const ADMIN: &str = "ops";
 pub const WAIT: Duration = Duration::from_secs(5);
 pub const QUIET: Duration = Duration::from_millis(250);
 
@@ -27,6 +29,7 @@ pub fn test_settings() -> Settings {
     let mut settings = Settings::default();
     settings.server.bind = SocketAddr::from(([127, 0, 0, 1], 0));
     settings.auth.dev_login = true;
+    settings.auth.admin_principals = vec![ADMIN.to_owned()];
     settings.server.shutdown_grace = Duration::from_secs(3);
     settings
 }
@@ -106,6 +109,8 @@ pub struct StompClient {
     pub subprotocol: Option<String>,
     pending: Vec<u8>,
     next_receipt: u32,
+    /// Sent as `Authorization: Bearer` in the STOMP CONNECT frame.
+    token: Option<String>,
 }
 
 impl StompClient {
@@ -131,7 +136,23 @@ impl StompClient {
             subprotocol,
             pending: Vec::new(),
             next_receipt: 0,
+            token: None,
         })
+    }
+
+    /// Opens the WebSocket; the CONNECT frame will carry `token` (as the browser client's).
+    pub async fn open_as(url: &str, token: &str) -> Result<Self, tungstenite::Error> {
+        let mut client = Self::open(url).await?;
+        client.token = Some(token.to_owned());
+        Ok(client)
+    }
+
+    /// [`Self::connect`] authenticated by `token` in the CONNECT frame.
+    pub async fn connect_as(url: &str, token: &str) -> Self {
+        let mut client = Self::open_as(url, token).await.expect("websocket opens");
+        let connected = client.stomp_connect("0,0").await;
+        assert_eq!(connected.command, Command::Connected, "{connected:?}");
+        client
     }
 
     /// Opens and completes the STOMP handshake without heart-beats.
@@ -143,12 +164,13 @@ impl StompClient {
     }
 
     pub async fn stomp_connect(&mut self, heartbeat: &str) -> Frame {
-        self.send(
-            &Frame::new(Command::Connect)
-                .header("accept-version", "1.2,1.1,1.0")
-                .header("heart-beat", heartbeat),
-        )
-        .await;
+        let mut connect = Frame::new(Command::Connect)
+            .header("accept-version", "1.2,1.1,1.0")
+            .header("heart-beat", heartbeat);
+        if let Some(token) = &self.token {
+            connect = connect.header("Authorization", format!("Bearer {token}"));
+        }
+        self.send(&connect).await;
         self.expect_frame().await
     }
 

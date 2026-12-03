@@ -116,6 +116,7 @@ fn profile(k: &Knobs) -> BalanceProfile {
         },
         score_weights: weights(),
         hard_tick_limit: k.hard_tick_limit,
+        alternate: None,
     };
     profile
 }

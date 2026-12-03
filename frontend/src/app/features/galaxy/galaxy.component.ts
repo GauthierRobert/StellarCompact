@@ -1079,6 +1079,9 @@ export class GalaxyComponent implements AfterViewInit, OnDestroy {
     ) {
       return;
     }
+    if (seed === '') {
+      return; // the host does not know its galaxy yet: fetch nothing
+    }
     this.fetchKeyCam = cam;
     this.fetchKeyViewport = viewport;
     this.fetchKeySeed = seed;

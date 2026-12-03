@@ -8,6 +8,7 @@ import {
   CAMERA_ZMAX,
   GALAXY_R_MAX_DEFAULT,
   ORIGIN_REBASE_PX,
+  cameraDepthOffset,
   cameraZMax,
 } from './camera.store';
 
@@ -410,6 +411,30 @@ describe('CameraStore at galaxy scale', () => {
     expect(cameraZMax(500)).toBe(CAMERA_ZMAX);
     expect(cameraZMax(0)).toBe(CAMERA_ZMAX);
     expect(cameraZMax(Number.NaN)).toBe(CAMERA_ZMAX);
+  });
+
+  it('exposes the physical depth: the equivalent small-galaxy zoom at the same px per unit', () => {
+    // Small: physical == relative, exactly (nothing keyed to it changes).
+    store.setRMax(1000);
+    store.jumpTo(0, 0, 6);
+    for (let i = 0; i < 400; i++) store.stepFrame(0.016, null);
+    expect(store.depthOffset()).toBe(0);
+    expect(store.physicalLevelF()).toBe(store.levelF());
+    expect(store.physicalZoomFactor()).toBe(store.zoomFactor());
+    const smallScale = store.scale();
+
+    // Colossal, 11 levels deeper: same pixels per world unit, same physical depth.
+    store.setRMax(2_048_000);
+    store.jumpTo(0, 0, 17);
+    for (let i = 0; i < 600; i++) store.stepFrame(0.016, null);
+    expect(cameraDepthOffset(2_048_000)).toBe(11);
+    expect(store.depthOffset()).toBe(11);
+    expect(store.scale()).toBeCloseTo(smallScale, 9);
+    expect(store.physicalLevelF()).toBeCloseTo(6, 9);
+    expect(store.physicalZoomFactor()).toBeCloseTo(64, 6);
+    expect(store.zoomFactor()).toBeCloseTo(64 * 2048, 3);
+    // Smaller-than-reference radii never go negative.
+    expect(cameraDepthOffset(500)).toBe(0);
   });
 
   it('pulls the camera back inside the range when the galaxy shrinks', () => {

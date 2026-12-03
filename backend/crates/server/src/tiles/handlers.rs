@@ -1,5 +1,7 @@
 //! HTTP handlers for the galaxy tile service.
 
+use std::sync::Arc;
+
 use axum::{
     extract::State,
     response::{IntoResponse, Response},
@@ -10,14 +12,15 @@ use serde::{Deserialize, Serialize};
 use stellar_galaxy::{GalaxyShape, GameSeed, Planet, SpectralClass, StarId, TileAddress, system};
 
 use super::{
-    cache::TileCache,
+    cache::{TileCache, TileCacheError},
     encoding::Encoding,
     etag::ResourceTag,
     payload::{SCHEMA_VERSION, unsigned_decimal},
     prebake::{self, WorldRegion},
 };
 use crate::{
-    auth::RequirePrincipal,
+    auth::RequireAdmin,
+    config::Settings,
     error::ApiError,
     extract::{ApiJson, ApiPath, ApiQuery},
 };
@@ -95,6 +98,19 @@ fn immutable_headers(
     ]
 }
 
+/// `503` + `Retry-After`: the pending-generation bound is reached (`tiles.max_pending_generations`).
+fn refuse(settings: &Settings, error: TileCacheError) -> Result<Response, ApiError> {
+    match error {
+        TileCacheError::Busy => Ok(crate::http::with_retry_after(
+            ApiError::unavailable("the tile service is busy; retry shortly").into_response(),
+            settings.tiles.busy_retry_after,
+        )),
+        TileCacheError::Generation(_) | TileCacheError::Interrupted => {
+            Err(ApiError::internal(error))
+        }
+    }
+}
+
 /// `GET|HEAD /api/galaxy/{gameSeed}/tile/{level}/{x}/{y}[?shape=]` → `200` tile | `304`.
 ///
 /// A conditional request that matches is answered from the address alone — the tile is
@@ -102,6 +118,7 @@ fn immutable_headers(
 /// serialised and compressed in the coding negotiated from `Accept-Encoding`.
 pub(super) async fn tile(
     State(cache): State<TileCache>,
+    State(settings): State<Arc<Settings>>,
     ApiPath((seed, level, x, y)): ApiPath<(String, String, String, String)>,
     ApiQuery(query): ApiQuery<TileQuery>,
     headers: HeaderMap,
@@ -116,11 +133,10 @@ pub(super) async fn tile(
         return Ok((StatusCode::NOT_MODIFIED, immutable_headers(tag, encoding)).into_response());
     }
 
-    let body = cache
-        .get_in(seed, shape, address)
-        .await
-        .map_err(ApiError::internal)?
-        .bytes(encoding);
+    let body = match cache.get_in(seed, shape, address).await {
+        Ok(body) => body.bytes(encoding),
+        Err(error) => return refuse(&settings, error),
+    };
     metrics::counter!("tile_bytes_served_total", "encoding" => encoding.label())
         .increment(body.len() as u64);
 
@@ -162,10 +178,11 @@ pub struct PrebakeResult {
 /// `POST /api/galaxy/{gameSeed}/prebake?level=&minX=&minY=&maxX=&maxY=[&shape=]` → [`PrebakeResult`].
 ///
 /// An operations endpoint (it spends CPU and cache capacity on request), so it requires an
-/// authenticated principal.
+/// operator: a principal listed in `auth.admin_principals` (`403` for anyone else).
 pub(super) async fn prebake(
     State(cache): State<TileCache>,
-    RequirePrincipal(_principal): RequirePrincipal,
+    State(settings): State<Arc<Settings>>,
+    RequireAdmin(_principal): RequireAdmin,
     ApiPath(seed): ApiPath<String>,
     ApiQuery(query): ApiQuery<PrebakeQuery>,
 ) -> Result<Response, ApiError> {
@@ -194,12 +211,14 @@ pub(super) async fn prebake(
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let coarse = prebake::coarse_tiles_in(shape);
 
-    let coarse_tiles = prebake::warm_in(&cache, seed, shape, &coarse)
-        .await
-        .map_err(ApiError::internal)?;
-    let active_tiles = prebake::warm_in(&cache, seed, shape, &active)
-        .await
-        .map_err(ApiError::internal)?;
+    let coarse_tiles = match prebake::warm_in(&cache, seed, shape, &coarse).await {
+        Ok(count) => count,
+        Err(error) => return refuse(&settings, error),
+    };
+    let active_tiles = match prebake::warm_in(&cache, seed, shape, &active).await {
+        Ok(count) => count,
+        Err(error) => return refuse(&settings, error),
+    };
     let result = PrebakeResult {
         coarse_tiles,
         active_tiles,

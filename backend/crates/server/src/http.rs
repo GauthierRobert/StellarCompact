@@ -12,11 +12,16 @@
 //! `/api` responses default to `Cache-Control: no-store`; a handler that wants caching (tiles)
 //! simply sets its own `Cache-Control`.
 
-use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     Router,
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Request, State},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
@@ -40,6 +45,8 @@ use crate::{
     error::ApiError,
     health::{self, ReadinessCheck},
     matches::{self, MatchService, MatchStore, PostgresStore, StoreError},
+    net::{ClientIp, TrustedProxies},
+    ratelimit::{KeyedLimiter, Take},
     stomp,
     telemetry::{self, REQUEST_ID_HEADER},
     tiles,
@@ -94,9 +101,10 @@ pub fn build_router_with(state: AppState, extra_api_routes: Router<AppState>) ->
         .route("/metrics", get(telemetry::metrics_endpoint))
         .method_not_allowed_fallback(method_not_allowed);
     let router = match &server.static_dir {
-        Some(dir) => router.fallback_service(static_site(dir)),
+        Some(dir) => router.fallback_service(static_site(dir, server)),
         None => router.fallback(not_found),
     };
+    let edge = Arc::new(Edge::new(&state.settings));
 
     let request_id = HeaderName::from_static(REQUEST_ID_HEADER);
     let trace = TraceLayer::new_for_http()
@@ -118,6 +126,7 @@ pub fn build_router_with(state: AppState, extra_api_routes: Router<AppState>) ->
 
     // Outermost first.
     let stack = ServiceBuilder::new()
+        .layer(middleware::from_fn(sanitize_request_id))
         .layer(SetRequestIdLayer::new(request_id.clone(), MakeRequestUuid))
         .layer(trace)
         .layer(PropagateRequestIdLayer::new(request_id))
@@ -133,9 +142,23 @@ pub fn build_router_with(state: AppState, extra_api_routes: Router<AppState>) ->
             header::REFERRER_POLICY,
             HeaderValue::from_static("no-referrer"),
         ))
+        .option_layer(server.tls_terminated.then(|| {
+            SetResponseHeaderLayer::overriding(
+                header::STRICT_TRANSPORT_SECURITY,
+                hsts_value(server.hsts_max_age),
+            )
+        }))
+        // The SPA sets its own policy; everything else (JSON, problem+json) is inert.
+        .option_layer(server.csp_enabled.then(|| {
+            SetResponseHeaderLayer::if_not_present(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(API_CSP),
+            )
+        }))
         .option_layer(cors_layer(server))
         .layer(CompressionLayer::new())
         .layer(middleware::from_fn(telemetry::track_http))
+        .layer(middleware::from_fn_with_state(edge, client_edge))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .layer(DefaultBodyLimit::max(server.max_body_bytes));
 
@@ -178,6 +201,133 @@ fn cors_layer(server: &ServerSettings) -> Option<CorsLayer> {
     )
 }
 
+/// `Content-Security-Policy` of every response that is not the SPA: nothing may load or frame it.
+const API_CSP: &str = "default-src 'none'; frame-ancestors 'none'";
+
+/// Longest client-supplied request id kept.
+const MAX_REQUEST_ID_BYTES: usize = 64;
+
+/// Whether a client-supplied `x-request-id` is safe to echo and log: 1–64 characters of
+/// `[A-Za-z0-9._-]`.
+fn is_valid_request_id(value: &[u8]) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_REQUEST_ID_BYTES
+        && value
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Drops a client-supplied request id that is over-long or carries anything but
+/// `[A-Za-z0-9._-]`, so the server generates one instead: the id is echoed in a response
+/// header and written to every log line of the request.
+async fn sanitize_request_id(mut request: Request, next: Next) -> Response {
+    let acceptable = request
+        .headers()
+        .get(REQUEST_ID_HEADER)
+        .is_none_or(|value| is_valid_request_id(value.as_bytes()));
+    if !acceptable || request.headers().get_all(REQUEST_ID_HEADER).iter().count() > 1 {
+        request.headers_mut().remove(REQUEST_ID_HEADER);
+    }
+    next.run(request).await
+}
+
+fn hsts_value(max_age: Duration) -> HeaderValue {
+    HeaderValue::from_str(&format!("max-age={}; includeSubDomains", max_age.as_secs()))
+        .unwrap_or_else(|_| HeaderValue::from_static("max-age=31536000; includeSubDomains"))
+}
+
+/// Which request budget a path draws from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Budget {
+    /// Probes and metrics: never limited.
+    Exempt,
+    /// Tiles, system details and static assets: many small cacheable requests per view.
+    Bulk,
+    /// Everything else under `/api` and the WebSocket upgrade.
+    Api,
+}
+
+fn budget_of(path: &str) -> Budget {
+    if matches!(path, "/healthz" | "/readyz" | "/metrics") {
+        return Budget::Exempt;
+    }
+    let is_tile = path.strip_prefix("/api/galaxy/").is_some_and(|rest| {
+        let mut segments = rest.split('/');
+        segments.next();
+        matches!(segments.next(), Some("tile" | "system"))
+    });
+    if is_tile || !(path.starts_with("/api/") || path == "/ws") {
+        Budget::Bulk
+    } else {
+        Budget::Api
+    }
+}
+
+/// The per-client edge of the server: client-address resolution and request budgets.
+#[derive(Debug)]
+struct Edge {
+    proxies: TrustedProxies,
+    api: Option<KeyedLimiter<IpAddr>>,
+    bulk: Option<KeyedLimiter<IpAddr>>,
+}
+
+impl Edge {
+    fn new(settings: &Settings) -> Self {
+        let limits = &settings.rate_limit;
+        let limiter = |per_second: u32, burst: u32| {
+            limits.enabled.then(|| {
+                KeyedLimiter::new(f64::from(per_second), f64::from(burst), limits.max_keys)
+            })
+        };
+        Self {
+            proxies: TrustedProxies::parse(&settings.server.trusted_proxies),
+            api: limiter(limits.requests_per_second, limits.burst),
+            bulk: limiter(limits.tile_requests_per_second, limits.tile_burst),
+        }
+    }
+}
+
+/// Resolves the client address (stored as [`ClientIp`] for handlers) and applies the
+/// per-client request budget: `429` with `Retry-After` once it is spent.
+async fn client_edge(State(edge): State<Arc<Edge>>, mut request: Request, next: Next) -> Response {
+    let client = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|peer| edge.proxies.client_ip(peer.0.ip(), request.headers()));
+    request.extensions_mut().insert(ClientIp(client));
+    let limiter = match budget_of(request.uri().path()) {
+        Budget::Exempt => None,
+        Budget::Bulk => edge.bulk.as_ref(),
+        Budget::Api => edge.api.as_ref(),
+    };
+    // Without a peer address (a router driven directly, as tests do) there is no client to
+    // account: the limiter applies to real connections only.
+    if let (Some(limiter), Some(key)) = (limiter, ClientIp(client).key())
+        && let Take::Limited(wait) = limiter.take(&key)
+    {
+        metrics::counter!("http_rate_limited_total").increment(1);
+        return too_many_requests("request rate limit reached; slow down", wait);
+    }
+    next.run(request).await
+}
+
+/// A `429` problem with `Retry-After` (whole seconds, at least 1).
+pub(crate) fn too_many_requests(detail: &str, retry_after: Duration) -> Response {
+    with_retry_after(
+        ApiError::too_many_requests(detail).into_response(),
+        retry_after,
+    )
+}
+
+/// Adds `Retry-After` (whole seconds, at least 1) to a response.
+pub(crate) fn with_retry_after(mut response: Response, retry_after: Duration) -> Response {
+    let seconds = retry_after.as_secs_f64().ceil().clamp(1.0, 86_400.0) as u64;
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+    response
+}
+
 /// Enforces the request deadline and refuses declared-oversize bodies up front.
 async fn guard(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let server = &state.settings.server;
@@ -209,13 +359,82 @@ async fn method_not_allowed() -> ApiError {
 /// The built Angular app: real files first; client-side routes (paths whose last segment has
 /// no file extension) fall back to `index.html`; a missing *file* is a plain 404 so a stale
 /// bundle URL can never be answered — and cached — with HTML.
-fn static_site(dir: &Path) -> Router {
+fn static_site(dir: &Path, server: &ServerSettings) -> Router {
     let spa_fallback = Router::new()
         .fallback_service(ServeFile::new(dir.join("index.html")))
         .layer(middleware::from_fn(spa_routes_only));
+    let policy = server
+        .csp_enabled
+        .then(|| Arc::new(server.csp_connect_src.clone()));
     Router::new()
         .fallback_service(ServeDir::new(dir).fallback(spa_fallback))
         .layer(middleware::from_fn(static_cache_control))
+        .layer(middleware::from_fn_with_state(
+            policy,
+            spa_content_security_policy,
+        ))
+}
+
+/// The host a request was addressed to, when it is a plain `host[:port]` (anything else is
+/// not echoed into a header).
+fn request_host(request: &Request) -> Option<String> {
+    let host = request
+        .uri()
+        .authority()
+        .map(|authority| authority.as_str().to_owned())
+        .or_else(|| {
+            request
+                .headers()
+                .get(header::HOST)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        })?;
+    let plain = !host.is_empty()
+        && host.len() <= 255
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
+    plain.then_some(host)
+}
+
+/// The SPA policy. Scripts, styles, fonts and images come from the page's own origin only;
+/// `style-src` allows inline styles because Angular injects component styles as `<style>`
+/// elements; `connect-src` names the page's own WebSocket origin explicitly (`'self'` does
+/// not cover `ws:`/`wss:` in every browser); `blob:`/`data:` cover canvas exports and
+/// inlined assets. No inline or evaluated script is allowed.
+fn spa_policy(host: Option<&str>, extra_connect: &[String]) -> String {
+    let mut connect = String::from("connect-src 'self'");
+    if let Some(host) = host {
+        connect.push_str(&format!(" ws://{host} wss://{host}"));
+    }
+    for source in extra_connect {
+        connect.push(' ');
+        connect.push_str(source);
+    }
+    format!(
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+         img-src 'self' data: blob:; font-src 'self' data:; {connect}; \
+         worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; \
+         frame-ancestors 'none'"
+    )
+}
+
+async fn spa_content_security_policy(
+    State(policy): State<Option<Arc<Vec<String>>>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(extra) = policy else {
+        return next.run(request).await;
+    };
+    let host = request_host(&request);
+    let mut response = next.run(request).await;
+    if let Ok(value) = HeaderValue::from_str(&spa_policy(host.as_deref(), &extra)) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, value);
+    }
+    response
 }
 
 async fn spa_routes_only(request: Request, next: Next) -> Response {
@@ -359,6 +578,36 @@ pub async fn serve(settings: Settings) -> Result<(), ServeError> {
         .readiness
         .register("matches", Arc::new(BootReady(state.matches.clone())));
 
+    if let Some(url) = state.settings.auth.jwks_url.clone() {
+        state.readiness.register(
+            "auth-keys",
+            Arc::new(auth::jwks::KeysReady(state.jwt.clone())),
+        );
+        auth::jwks::spawn_refresh(
+            state.jwt.clone(),
+            url,
+            state.settings.auth.jwks_refresh,
+            state.shutdown.clone(),
+        );
+    }
+
+    if let Some(bind) = state.settings.metrics.bind {
+        let metrics_listener = TcpListener::bind(bind).await?;
+        tracing::info!(address = %bind, "metrics listener bound");
+        let router = Router::new()
+            .route("/metrics", get(telemetry::metrics_unguarded))
+            .with_state(state.clone());
+        let stop = state.shutdown.clone();
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(metrics_listener, router)
+                .with_graceful_shutdown(stop.cancelled_owned())
+                .await
+            {
+                tracing::error!(%error, "the metrics listener failed");
+            }
+        });
+    }
+
     let listener = TcpListener::bind(state.settings.server.bind).await?;
     let shutdown = state.shutdown.clone();
     tokio::spawn(async move {
@@ -431,7 +680,84 @@ pub async fn serve_on(
 
 #[cfg(test)]
 mod tests {
-    use super::is_hashed_asset;
+    use super::*;
+
+    #[test]
+    fn request_ids_are_a_closed_alphabet_of_bounded_length() {
+        for ok in [
+            "a",
+            "req-1",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "A.b_c-9",
+            &"x".repeat(64),
+        ] {
+            assert!(is_valid_request_id(ok.as_bytes()), "{ok}");
+        }
+        for bad in [
+            "",
+            " ",
+            "a b",
+            "a\"b",
+            "{}",
+            "a;b",
+            "é",
+            "a/b",
+            "a=b",
+            &"x".repeat(65),
+        ] {
+            assert!(!is_valid_request_id(bad.as_bytes()), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn budgets_by_path() {
+        for exempt in ["/healthz", "/readyz", "/metrics"] {
+            assert_eq!(budget_of(exempt), Budget::Exempt, "{exempt}");
+        }
+        for bulk in [
+            "/api/galaxy/42/tile/3/1/2",
+            "/api/galaxy/-7/system/123",
+            "/",
+            "/main-ABCDEFGH.js",
+            "/games/x",
+        ] {
+            assert_eq!(budget_of(bulk), Budget::Bulk, "{bulk}");
+        }
+        for api in [
+            "/api/games",
+            "/api/galaxy/42/prebake",
+            "/api/galaxy/some-game/overlay",
+            "/api/auth/login",
+            "/ws",
+        ] {
+            assert_eq!(budget_of(api), Budget::Api, "{api}");
+        }
+    }
+
+    #[test]
+    fn the_spa_policy_allows_only_same_origin_code_and_its_own_websocket() {
+        let policy = spa_policy(
+            Some("play.example.com:8443"),
+            &["https://api.example.com".to_owned()],
+        );
+        assert!(policy.contains("script-src 'self';"), "{policy}");
+        assert!(!policy.contains("unsafe-eval"));
+        assert!(!policy.contains("script-src 'self' 'unsafe-inline'"));
+        assert!(policy.contains(
+            "connect-src 'self' ws://play.example.com:8443 wss://play.example.com:8443 https://api.example.com;"
+        ));
+        assert!(policy.contains("frame-ancestors 'none'"));
+        assert!(policy.contains("object-src 'none'"));
+        assert!(spa_policy(None, &[]).contains("connect-src 'self';"));
+    }
+
+    #[test]
+    fn hsts_header_value() {
+        assert_eq!(
+            hsts_value(Duration::from_secs(31_536_000)),
+            "max-age=31536000; includeSubDomains"
+        );
+    }
 
     #[test]
     fn hashed_asset_detection() {

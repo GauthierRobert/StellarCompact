@@ -1,6 +1,6 @@
 //! The engine stays pure: no clock, no unseeded randomness, no hash-ordered
-//! collections, no network/process/thread access anywhere in its sources, and
-//! the filesystem only in the profile loader's opt-in `from_path`.
+//! collections, no network/process/thread/filesystem access anywhere in its
+//! sources (a host reads profile files itself: `BalanceProfile::from_bytes`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -50,10 +50,10 @@ fn sources_use_nothing_impure() {
         for token in FORBIDDEN {
             assert!(!text.contains(token), "{name} must not use `{token}`");
         }
-        if name != "config/loader.rs" {
+        for token in ["std::fs", "std::path", "std::io", "File::"] {
             assert!(
-                !text.contains("std::fs"),
-                "{name} must not touch the filesystem"
+                !text.contains(token),
+                "{name} must not touch the filesystem (`{token}`)"
             );
         }
     }

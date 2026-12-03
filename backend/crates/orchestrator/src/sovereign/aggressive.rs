@@ -16,7 +16,7 @@ use crate::view::{FleetView, WorldView};
 
 use super::retry::RetryBook;
 use super::scripted::{
-    Budget, balanced_build, choose_colonise, order_hull, route, set_out, slot_for,
+    Budget, balanced_build, choose_colonise, order_hull, route, set_out_with, slot_for,
 };
 use super::{RestoreError, Sovereign, SovereignConfigError};
 
@@ -69,7 +69,10 @@ use super::{RestoreError, Sovereign, SovereignConfigError};
 ///   estimated defence, advances when it is strong enough for a target out of
 ///   range, and otherwise musters at its Shipyard, where new hulls join it;
 ///   enemy routes its fleets sight are blockaded, then raided;
-/// * at peace it sends a fleet that cannot capture to settle neutral systems;
+/// * it keeps settling neutral systems: at peace with whatever fleet is idle
+///   (one that cannot capture first), at war with the fleets that cannot
+///   capture only — its warfleets have other orders, and a conqueror that
+///   stops growing stalls just short of the domination share;
 /// * every [`SABOTAGE_CADENCE`](Self::SABOTAGE_CADENCE) ticks at war it runs a
 ///   sabotage operation it can pay for;
 /// * it turns down its rival's treaty proposals, signs Non-Aggression with
@@ -316,8 +319,9 @@ impl AggressiveScriptedSovereign {
             if budget.spend(rules.colony_cost) {
                 actions.push(colonise);
             }
-        } else if !at_war && let Some((expedition, _)) = set_out(view, None, Self::SUPPLY_FLOOR) {
-            // At peace it grows; at war its fleets have other orders.
+        } else if let Some((expedition, _)) = set_out_with(view, None, Self::SUPPLY_FLOOR, at_war) {
+            // At peace it grows with whatever is idle; at war its warfleets
+            // have other orders and only the settlers keep expanding.
             actions.push(expedition);
         }
         // One lab so the doctrine can be researched at all.

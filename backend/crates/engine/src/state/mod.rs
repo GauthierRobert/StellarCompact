@@ -34,7 +34,7 @@ pub use ids::{
     FactionId, FleetId, MarketOrderId, PlanetId, RouteId, ShipBuildId, SystemId, TechId, TreatyId,
 };
 pub use market::MarketOrder;
-pub use mechanics::{ShipBuild, TradeOffer, VictoryHold};
+pub use mechanics::{ShipBuild, TradeOffer, VictoryHold, marks};
 pub use resources::ResourceBundle;
 pub use route::Route;
 pub use system::{ActiveSystem, Building, Coords, Planet};

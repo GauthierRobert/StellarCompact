@@ -417,6 +417,7 @@ fn apply_step(
             ctx.pending_battles.extend(battles);
         }
         ResolutionStep::Combat => {
+            let first_event = ctx.events.len();
             // Interceptions triggered by this tick's movement come first.
             for battle in &ctx.pending_battles {
                 combat::resolve_interception(
@@ -442,11 +443,18 @@ fn apply_step(
                     );
                 }
             }
+            note_hostilities(state, &ctx.events[first_event..], ctx.tick, ctx.profile);
         }
         ResolutionStep::Interdiction => {
+            let first_event = ctx.events.len();
             // Statuses first: a blockade nobody sustains is lifted before
             // this tick's blockades and raids land.
             routes::refresh(state, ctx.network);
+            let cooldown = i64::from(ctx.profile.routes.raid_cooldown_ticks);
+            let tick = ctx.tick;
+            state.marks.retain(|key, last| {
+                !key.starts_with("raid:") || tick.saturating_sub(*last) < cooldown
+            });
             for sa in slice {
                 if combat::kinetic_action_in_range(state, ctx.network, &sa.action) {
                     interdiction::resolve(
@@ -460,6 +468,7 @@ fn apply_step(
                     );
                 }
             }
+            note_hostilities(state, &ctx.events[first_event..], ctx.tick, ctx.profile);
         }
         ResolutionStep::Development => {
             // Begins precede the sweep: an item queued this tick also receives
@@ -487,6 +496,27 @@ fn apply_step(
                 &ctx.eliminated_before,
                 &ctx.landed_before,
             );
+        }
+    }
+}
+
+/// Restarts the white-peace clock of every war a battle or a raid among
+/// `events` was fought in (see [`diplomacy::note_hostility`]).
+fn note_hostilities(
+    state: &mut GameState,
+    events: &[PublicEvent],
+    tick: i64,
+    profile: &BalanceProfile,
+) {
+    for event in events {
+        match event {
+            PublicEvent::BattleResolved {
+                attacker, defender, ..
+            } => diplomacy::note_hostility(state, attacker, defender, tick, profile),
+            PublicEvent::RouteRaided { raider, victim, .. } => {
+                diplomacy::note_hostility(state, raider, victim, tick, profile);
+            }
+            _ => {}
         }
     }
 }

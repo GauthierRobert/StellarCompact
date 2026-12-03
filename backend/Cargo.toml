@@ -41,7 +41,7 @@ http-body-util = "0.1"
 figment = { version = "0.10", features = ["toml", "env"] }
 humantime = "2"
 humantime-serde = "1"
-jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
+jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto", "use_pem"] }
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
 tokio-tungstenite = "0.28"

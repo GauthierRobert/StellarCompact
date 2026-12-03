@@ -1,7 +1,6 @@
 //! Parsing, validation and the embedded profiles.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use serde::Deserialize;
 
@@ -37,14 +36,6 @@ pub enum BalanceError {
     /// No embedded profile has this name.
     #[error("unknown embedded balance profile '{0}'")]
     UnknownProfile(String),
-    /// The profile file could not be read.
-    #[error("could not read balance profile {path}: {message}")]
-    Io {
-        /// Path that was read.
-        path: String,
-        /// The I/O error text.
-        message: String,
-    },
 }
 
 type Checked<T = ()> = Result<T, BalanceError>;
@@ -886,22 +877,19 @@ impl BalanceProfile {
         Self::try_from(raw)
     }
 
-    /// Reads, parses and validates a profile file.
+    /// Parses and validates a profile from raw bytes (UTF-8 JSON).
     ///
-    /// This is the crate's only filesystem access: a start-up convenience for
-    /// hosts that override the embedded profiles. Nothing in validation or
-    /// resolution ever calls it.
+    /// The engine performs no I/O: a host that keeps profiles in files reads
+    /// the file itself and hands the bytes over (the server does so in
+    /// `stellar_server::profiles`).
     ///
     /// # Errors
-    /// [`BalanceError::Io`] if the file cannot be read, otherwise as
+    /// [`BalanceError::Parse`] when the bytes are not UTF-8, otherwise as
     /// [`Self::from_json`].
-    pub fn from_path(path: impl AsRef<Path>) -> Result<Self, BalanceError> {
-        let path = path.as_ref();
-        let json = std::fs::read_to_string(path).map_err(|e| BalanceError::Io {
-            path: path.display().to_string(),
-            message: e.to_string(),
-        })?;
-        Self::from_json(&json)
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, BalanceError> {
+        let json = std::str::from_utf8(bytes)
+            .map_err(|e| BalanceError::Parse(format!("the profile is not UTF-8: {e}")))?;
+        Self::from_json(json)
     }
 
     /// Names of the profiles embedded in the crate.

@@ -74,7 +74,7 @@ export function frameSystems(
   ],
   template: `
     <h1 class="sc-sr-only">{{ session.isReplay() ? 'Replay of match' : 'Live match' }} {{ session.gameId() }}</h1>
-    <app-hud-shell [seed]="session.seed()" [rMax]="rMax()" [leftLabel]="session.isOwner() ? 'Empire' : 'Match'" rightLabel="Standings">
+    <app-hud-shell [seed]="galaxySeed()" [rMax]="rMax()" [leftLabel]="session.isOwner() ? 'Empire' : 'Match'" rightLabel="Standings">
       <app-match-strip hudTop (fit)="fit()" />
 
       <ng-container hudLeft>
@@ -186,6 +186,16 @@ export class SpectatorComponent implements OnDestroy {
    * 1000 (the small galaxy) until the summary arrives or for an older server.
    */
   protected readonly rMax = computed<number>(() => this.session.summary()?.galaxy?.rMax ?? 1000);
+  /**
+   * Seed handed to the galaxy view: empty (= draw nothing yet, fetch nothing)
+   * until the match summary or a load error is known, so the view never fetches
+   * a screenful of tiles for the placeholder seed first.
+   */
+  protected readonly galaxySeed = computed<string>(() =>
+    this.session.summary() || this.session.loadError() || this.session.isReplay()
+      ? this.session.seed()
+      : '',
+  );
 
   private readonly params = toSignal(
     this.route.paramMap.pipe(map((p) => p.get('gameId') ?? '')),

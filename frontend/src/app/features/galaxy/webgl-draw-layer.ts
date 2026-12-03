@@ -336,6 +336,29 @@ float valueNoise(vec2 p) {
   float d = hash(i + vec2(1.0, 1.0));
   return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
+// Lattice-periodic value noise for coordinates that can be large (the
+// view-following detail of the bigger galaxy shapes): the hash only ever sees
+// cell indices wrapped to 64, so it keeps full float32 precision anywhere.
+float valueNoiseP(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  float a = hash(mod(i, 64.0));
+  float b = hash(mod(i + vec2(1.0, 0.0), 64.0));
+  float c = hash(mod(i + vec2(0.0, 1.0), 64.0));
+  float d = hash(mod(i + vec2(1.0, 1.0), 64.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+float fbmP(vec2 p) {
+  float v = 0.0;
+  float amp = 0.5;
+  for (int i = 0; i < 4; i++) {
+    v += amp * valueNoiseP(p);
+    p = p * 2.0 + vec2(11.0, 7.0);
+    amp *= 0.5;
+  }
+  return v;
+}
 float fbm(vec2 p) {
   float v = 0.0;
   float amp = 0.5;
@@ -517,6 +540,12 @@ void main() {
   // Bar dust: filaments threading the warm bar, broken up by the clouds.
   float barDust = bar * smoothstep(0.4, 0.95, fbm(nUv * 4.0 + 9.0)) * 0.6;
   float dust = clamp(armDust + barDust, 0.0, 1.0);
+  // Intermediate zooms of a larger galaxy (see the mid block below). Exactly 0
+  // for the small galaxy and at any whole-galaxy view.
+  float mid = (sizeK > 1.0) ? smoothstep(1.5, 10.0, zoomFactor) : 0.0;
+  // The dust lanes converge on a point at the exact centre; magnified, that
+  // pinch reads as a black cross through the nucleus. Open it up at mid zoom.
+  dust *= mix(1.0, smoothstep(0.015, 0.10, rr), mid);
 
   vec3 col = vec3(0.0);
   col += discCol * disc * 0.065;           // faint inter-arm disc haze
@@ -535,14 +564,13 @@ void main() {
   // no popping), dim it so the representative stars read against it, and
   // compress the nucleus so a core view is a warm glow, not a white screen.
   // mid is exactly 0 for the small galaxy and at any whole-galaxy view.
-  float mid = (sizeK > 1.0) ? smoothstep(1.5, 10.0, zoomFactor) : 0.0;
   if (mid > 0.0) {
     float viewW = min(uViewportPx.x, uViewportPx.y) / max(uScalePx, 1e-6);
     float lod = log2(max(viewW, 1e-3));
     float b0 = floor(lod);
     float bf = lod - b0;
-    float n0 = fbm(world / exp2(b0) * 3.0 + 17.0);
-    float n1 = fbm(world / exp2(b0 + 1.0) * 3.0 + 17.0);
+    float n0 = fbmP(world / exp2(b0) * 3.0 + 17.0);
+    float n1 = fbmP(world / exp2(b0 + 1.0) * 3.0 + 17.0);
     float detail = mix(n0, n1, bf);
     float knots = smoothstep(0.35, 0.8, detail);
     col *= mix(1.0, 0.22 + 1.30 * knots, mid);

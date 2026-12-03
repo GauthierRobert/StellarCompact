@@ -13,7 +13,8 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use serde_json::Value;
 use stellar_engine::{
     hash::sha256_hex,
     state::{GameState, GameStatus, lifecycle},
@@ -282,6 +283,57 @@ impl MatchStore for MemoryStore {
             .collect();
         games.sort_by_key(|s| s.id);
         Ok(games.into_iter().take(limit).cloned().collect())
+    }
+
+    async fn unfinished_created_by(
+        &self,
+        principal: &str,
+        limit: u32,
+    ) -> StoreResult<Vec<GameSummary>> {
+        let limit = clamp(limit, MAX_GAMES_PAGE);
+        let inner = self.lock();
+        let mut games: Vec<&Game> = inner
+            .games
+            .values()
+            .filter(|g| {
+                !matches!(
+                    g.summary.status,
+                    GameStatus::Concluded | GameStatus::Archived
+                ) && g.summary.params.get("createdBy").and_then(Value::as_str) == Some(principal)
+            })
+            .collect();
+        games.sort_by_key(|g| std::cmp::Reverse(g.seq));
+        Ok(games
+            .into_iter()
+            .take(limit)
+            .map(|g| g.summary.clone())
+            .collect())
+    }
+
+    async fn list_idle(&self, before: DateTime<Utc>, limit: u32) -> StoreResult<Vec<GameSummary>> {
+        let limit = clamp(limit, MAX_GAMES_PAGE);
+        let inner = self.lock();
+        let mut games: Vec<&GameSummary> = inner
+            .games
+            .values()
+            .map(|g| &g.summary)
+            .filter(|s| {
+                matches!(
+                    s.status,
+                    GameStatus::Created | GameStatus::Lobby | GameStatus::Paused
+                ) && s.updated_at < before
+            })
+            .collect();
+        games.sort_by_key(|s| (s.updated_at, s.id));
+        Ok(games.into_iter().take(limit).cloned().collect())
+    }
+
+    async fn delete_match(&self, id: Uuid) -> StoreResult<()> {
+        self.lock()
+            .games
+            .remove(&id)
+            .map(|_| ())
+            .ok_or_else(|| not_found(id))
     }
 
     async fn update_status(

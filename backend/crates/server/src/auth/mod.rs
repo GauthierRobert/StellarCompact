@@ -1,18 +1,22 @@
-//! Authentication: HS256 JWT mint/verify, the request principal extractors and the dev login
-//! endpoints (`docs/specs/rest-api.md` — "Authentication (dev)").
+//! Authentication: JWT verification (HS256 with a shared secret, or externally issued
+//! RS256 / ES256 / EdDSA tokens verified with a configured public key or JWKS), the request
+//! principal extractors and the dev login endpoints (`docs/specs/rest-api.md` —
+//! "Authentication").
 //!
-//! Swapping the dev login for an external identity provider later only replaces the token
-//! issuer/decoder ([`JwtService`]); the extractors and every ownership decision stay as they are.
+//! An external identity provider only changes the token issuer/decoder ([`JwtService`]); the
+//! extractors and every ownership decision stay as they are.
 
 mod handlers;
+pub mod jwks;
 mod jwt;
 mod principal;
 
 pub use handlers::{LoginRequest, LoginResponse, MeResponse, routes};
-pub use jwt::{Claims, JwtError, JwtService, MintedToken};
+pub use jwt::{Claims, JwtError, JwtService, MAX_PRINCIPAL_BYTES, MintedToken, is_valid_principal};
 pub(crate) use principal::unauthorized_for;
 pub use principal::{
-    MaybePrincipal, OWNER_TOKEN_HEADER, Principal, PrincipalSource, RequirePrincipal, bearer_token,
+    MaybePrincipal, OWNER_TOKEN_HEADER, Principal, PrincipalSource, RequireAdmin, RequirePrincipal,
+    bearer_token,
 };
 
 /// Maximum username length.

@@ -511,6 +511,55 @@ async fn any_coding_of_a_tile_validates_a_conditional_request() {
     assert_eq!(reply.etag(), brotli);
 }
 
+/// Regression (security review, finding 8): uncached tile misses queued without bound. Past
+/// `tiles.max_pending_generations` a miss is refused with `503` + `Retry-After`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tile_miss_beyond_the_pending_bound_is_503_with_retry_after() {
+    use std::time::Duration;
+    use stellar_server::tiles::{TileCache, TileCacheError};
+
+    let mut settings = test_settings();
+    settings.tiles.max_pending_generations = 1;
+    settings.tiles.busy_retry_after = Duration::from_secs(3);
+    let slow = TileCache::with_source(64, |_, _, _| {
+        std::thread::sleep(Duration::from_millis(400));
+        Err(TileCacheError::Generation("slow test source".into()))
+    })
+    .with_max_pending(settings.tiles.max_pending_generations);
+    let state = AppState::builder(settings)
+        .tiles(slow.clone())
+        .build()
+        .expect("state");
+    let app = App {
+        router: build_router(state.clone()),
+        state,
+    };
+    let first = tokio::spawn({
+        let router = app.router.clone();
+        async move {
+            router
+                .oneshot(
+                    Request::get("/api/galaxy/7/tile/5/1/1")
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("response")
+                .status()
+        }
+    });
+    while slow.pending() == 0 {
+        tokio::task::yield_now().await;
+    }
+    let refused = app.get("/api/galaxy/7/tile/5/2/2").await;
+    refused.assert_problem(StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refused.header("retry-after"), Some("3"));
+    assert_eq!(
+        first.await.expect("task"),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+}
+
 // ---- pre-bake -------------------------------------------------------------------------
 
 const PREBAKE: &str = "/api/galaxy/555/prebake?level=4&minX=-100&minY=-100&maxX=100&maxY=100";
@@ -524,6 +573,18 @@ async fn prebake_requires_an_authenticated_principal() {
     app.request(Method::POST, PREBAKE, &[("authorization", "Bearer nope")])
         .await
         .assert_problem(StatusCode::UNAUTHORIZED);
+    // Regression (security review, finding 8): any logged-in user could spend the server's
+    // CPU and cache on a prebake. It now takes an operator (`auth.admin_principals`).
+    let user = format!(
+        "Bearer {}",
+        app.state.jwt.mint("mallory").expect("mint").token
+    );
+    app.request(Method::POST, PREBAKE, &[("authorization", &user)])
+        .await
+        .assert_problem(StatusCode::FORBIDDEN);
+    app.request(Method::POST, PREBAKE, &[("x-owner-token", "mallory")])
+        .await
+        .assert_problem(StatusCode::FORBIDDEN);
     assert!(app.state.tiles.is_empty(), "nothing was warmed");
     app.request(Method::GET, PREBAKE, &[("authorization", &app.bearer())])
         .await
@@ -777,7 +838,7 @@ async fn tile_metrics_are_exported() {
         .await; // hit
     app.get("/api/galaxy/31337/tile/3/4/5").await; // miss + eviction
 
-    let metrics = String::from_utf8(app.get("/metrics").await.body).expect("text");
+    let metrics = app.state.metrics.render();
     for series in [
         "tile_cache_hits_total",
         "tile_cache_misses_total",

@@ -128,15 +128,24 @@ Caching / conditional-GET contract (MUST):
   → `304 Not Modified` with the ETag (of the negotiated coding), `Cache-Control` and `Vary`, and no
   body. A `304` is answered from the address alone: the tile is neither generated nor looked up.
 - Tiles are never persisted; the cache is a pure-CDN/client optimisation (lod-tiling invariant).
+- **Bounded generation.** At most `tiles.max_pending_generations` (default 256) uncached tiles may
+  be queued or generating at once. A miss beyond that is refused with **`503`** `problem+json` and
+  `Retry-After: <tiles.busy_retry_after, seconds>` instead of queueing without bound; cached tiles,
+  `304`s and requests that join a generation already in flight are never refused. A queued
+  generation whose every requester has gone away is abandoned before it starts.
 
 Pre-bake / CDN warming (populate the common views' cache):
 ```
-POST /api/galaxy/{gameSeed}/prebake?level=L&minX&minY&maxX&maxY     (authenticated)
+POST /api/galaxy/{gameSeed}/prebake?level=L&minX&minY&maxX&maxY     (operator only)
     → 200 { coarseTiles, activeTiles, totalTiles }   (Cache-Control: no-store)
-    | 400 problem+json | 401 problem+json
+    | 400 problem+json | 401 problem+json | 403 problem+json | 503 + Retry-After
 ```
-- **Requires an authenticated principal** (`Authorization: Bearer <jwt>`; `401` otherwise). It is an
-  operations endpoint that spends CPU and cache capacity on demand. (The Java service left it open.)
+- **Requires an operator**: an authenticated principal listed in `auth.admin_principals` (`401`
+  without a principal, `403` for any other user — with no operator configured nobody may call it).
+  It is an operations endpoint that spends CPU and cache capacity on demand. (The Java service left
+  it open; the first Rust server let any logged-in user call it.)
+- The warm runs in small waves under the tile cache's pending-generation bound (below); if the
+  tile service is saturated it answers `503` + `Retry-After` like a tile read.
 - Warms (a) every coarse aggregate level `0..(STAR_LIST_MIN_LEVEL-1)` (fixed, tiny set: 21 tiles)
   and (b) the fine star-list tiles overlapping the active-region world bbox at `level`, row-major
   from the bbox's minimum corner, hard-capped by `MAX_ACTIVE_TILES` (1024) so the warm never
@@ -189,7 +198,8 @@ GET /api/galaxy/{gameId}/overlay?bbox=minX,minY,maxX,maxY&sinceTick=N
 ## Match lifecycle
 
 ```
-POST /api/games                      { seed?, size?, galaxyShape?, factionCount?, tickIntervalMs?, victoryCondition?, balanceProfile?, seats? } → 201 GameSummary { gameId, gameSeed, status:CREATED, tick, balanceProfile, factions[], size, galaxyShape, galaxy { shape, rMax, starListMinLevel, maxLevel, expectedStars } }
+POST /api/games                      { seed?, size?, galaxyShape?, factionCount?, tickIntervalMs?, victoryCondition?, balanceProfile?, seats?, joinPolicy? } → 201 GameSummary { gameId, gameSeed, status:CREATED, tick, balanceProfile, factions[], size, galaxyShape, galaxy { shape, rMax, starListMinLevel, maxLevel, expectedStars }, joinPolicy } + { joinCode? }
+GET  /api/games/{gameId}/access      → MatchAccess { gameId, joinPolicy, joinable, directivesLocked, isCreator, canControl, joinCode? }
 GET  /api/games[?status=&limit=]     → GameSummary[]  (newest first)
 GET  /api/games/{gameId}             → GameSummary
 POST /api/games/{gameId}/start       → GameSummary status:RUNNING
@@ -207,11 +217,45 @@ Implemented contract (Rust server, `crates/server/src/matches`). Every response 
 
 - **Identity and authorisation of writes.** `gameId` is a UUID. With `auth.require_login_for_writes`
   (default **true**) `POST /api/games` requires an authenticated principal (`401` otherwise) and
-  records it as the match creator. `start` / `pause` / `resume` are restricted to **the creator or
-  the owner of a seat** of that match: no principal ⇒ `401`, anyone else ⇒ `403`. (The Java service
-  left all four open.) With the setting off, a match created anonymously has no creator and may be
-  driven by anyone; a match created by a principal stays restricted. The demo match has no creator
-  and is driven only by the server. Reads are public.
+  records it as the match creator. `start` / `pause` / `resume` are restricted to **the creator**
+  of that match, or an **operator** (a principal listed in `auth.admin_principals`): no principal ⇒
+  `401`, anyone else ⇒ `403`. 🔒 **Owning a seat grants no lifecycle control** (the first Rust
+  server let any seat owner start, pause and resume; with open seat claiming that handed every
+  match to every logged-in user). With `auth.require_login_for_writes=false` (development), a match
+  created anonymously has no creator and may be driven by anyone; a match created by a principal
+  stays restricted. The demo match has no creator and is driven only by the server or an operator.
+  Reads are public.
+- **Join policy** (🔒 who may take a seat). `joinPolicy` is fixed at creation and returned in every
+  `GameSummary`:
+  - `invite` (**default**) — only the creator may take a seat, plus anyone who presents the
+    match's **join code** in the attach request. The code is generated by the server (80 random
+    bits, 16 characters of `[A-Z2-7]`), returned **once in the `201` body** (`joinCode`, to whoever
+    created the match) and afterwards only to the creator or an operator through
+    `GET …/access`. It never appears in a `GameSummary`, a list, an event or a log line.
+  - `open` — any authenticated principal may take a free seat (no code).
+  An unknown value is `400`. Matches stored before join policies existed are `invite` without a
+  code: only their creator can take a seat.
+- **Access** (`GET /api/games/{gameId}/access`) tells the caller what it may do, so a client can
+  hide what would be refused: `joinPolicy`; `joinable` (a first-time attach is still possible: the
+  match has not started); `directivesLocked` (Sovereign configuration is frozen, see *Sovereign
+  configuration*); `isCreator`; `canControl` (the caller may `start`/`pause`/`resume`);
+  `joinCode` — present only for the creator or an operator of an `invite` match. Anonymous callers
+  get the public fields with `isCreator:false` (and `canControl:false` unless the match is open to
+  everyone as described above). It is advisory: every write re-checks server-side.
+- **Quotas per creator** (`429` `problem+json`, nothing changes). A principal may have at most
+  `matches.max_unfinished_per_principal` (16) matches that are not `CONCLUDED`/`ARCHIVED`, at most
+  `matches.max_llm_seats_per_principal` (16) `LLM` seats across them, and at most
+  `matches.max_running_per_principal` (4) of them `RUNNING` (checked on `start`/`resume`).
+  Operators and the server's own matches are exempt. These sit under the global caps
+  (`matches.max_running`, `matches.max_games`), so one account cannot take the whole server.
+- **Fair model scheduling.** Model calls are bounded globally (`agent.max_concurrency`) and per
+  match (`agent.max_concurrency_per_match`, default 2): a match with many `LLM` seats queues behind
+  itself, never in front of other matches. A seat that does not get a model slot before the phase
+  deadline Holds for that tick, as with any slow provider.
+- **Idle matches expire.** A match that is not ticking and has not changed for
+  `matches.idle_archive_after` (default 7 days; `0s` disables) is retired by the server: a
+  `CREATED`/`LOBBY` match (never started — nothing to replay) is **deleted**; a `PAUSED` match is
+  concluded and archived (`PAUSED→CONCLUDED→ARCHIVED`), keeping its replay.
 - **Create** (`POST /api/games`) seeds a small galaxy deterministically in
   `(seed, factionCount, balanceProfile, size)` and returns `201` with the `GameSummary`. The body
   is optional (absent/empty ⇒ all defaults) and limited to 16 KiB (`413` beyond). Fields: `seed`
@@ -233,8 +277,10 @@ Implemented contract (Rust server, `crates/server/src/matches`). Every response 
   for `small` it is the historical neighbourhood of the origin (bootstrap bit-identical); for
   larger shapes it is a bounded neighbourhood (at most 13×13 placement cells) around a
   seed-chosen anchor — the densest of 24 seed-hashed points within `0.6·rMax`.
-  Creation is rate-limited per principal (per client address when anonymous):
-  `matches.create_per_minute`, `429` beyond.
+  Creation is rate-limited per principal (per **resolved client address** when anonymous — see
+  *Client address*; never a header the client controls): `matches.create_per_minute`, `429`
+  beyond. The limiter's key table is bounded and recycles its least recently seen keys, so
+  filling it cannot lock out other callers.
 - **Per-seat agent selection** (🔒 security-sensitive): the optional `seats` field is a per-seat
   list of tokens from the **closed whitelist** `SCRIPTED` | `AGGRESSIVE` | `LLM` (case-insensitive),
   in faction-id order (`faction-1`, `faction-2`, …).
@@ -297,8 +343,24 @@ Implemented contract (Rust server, `crates/server/src/matches`). Every response 
   returned whole). `nextFromTick` is the forward cursor, or `-1` at the end of the log. `systemId`
   is always present (`null` when the event has no system); `techId` only on `TechUnlocked`.
 - **Leaderboard** (`GET …/leaderboard`) is the engine's config-weighted ranking at the last
-  resolved state: `entries[]` rank-1-first (score desc, faction id asc on ties). Public by
-  construction.
+  resolved state: `entries[]` rank-1-first (score desc, faction id asc on ties). It is public —
+  and it is **not** free of hidden information: see *What spectators can see* below.
+- **What spectators can see (the information model).** 🔒 Public spectator data is
+  *omniscient-ish by design*: this is a game people watch. The score is an exact weighted mix of
+  each faction's stockpiles, technology and military strength (weights in the balance profile), so
+  a spectator who follows it tick by tick can infer movements in those hidden quantities; the
+  overlay publishes ownership, fleets, trade routes and contested systems galaxy-wide; the event
+  log is the public record. None of that is a leak, because of two rules that *are* enforced:
+  1. **An agent only ever receives its fogged `WorldView`.** No spectator payload, leaderboard,
+     overlay or event feed is an input to any Sovereign's prompt or to a scripted bot; the only
+     path from the server to an agent is the fog-filtered view built by the `WorldViewBuilder`.
+  2. **A Sovereign's directives are frozen from the first `start` until the match is
+     `CONCLUDED`** (*Sovereign configuration*). A human who watches the omniscient stream cannot
+     pause, feed what they saw into persona/goals/constraints, and resume: the only channel from a
+     spectator to an agent is closed for as long as the match can still be played.
+  A spectator delay (`spectator.delay_ticks`: publish overlay/leaderboard/events N ticks late) is
+  **future work**, not implemented: public reads, the STOMP fan-out and replay all serve the one
+  committed snapshot, and a restart-safe per-reader delay needs that split first.
 - **Factions** (`GET …/factions`) lists the seats in faction-id order: `factionId` (the seat id,
   e.g. `faction-1`), `name`, `tint` (`#RRGGBB`, stable per seat), `seatType`
   (`SCRIPTED`|`AGGRESSIVE`|`LLM`), `status` (`ACTIVE`|`ELIMINATED`), `score` and `rank` (as the
@@ -338,8 +400,12 @@ Implemented contract (E9-02 — deterministic replay; game-design 07 §5; archit
   identically to live. The spectator UI gains **scrub/seek/play/pause/step**, entered via the route
   query `?replay`.
 - **Public-only (principle 2).** A replay frame is a strictly-public spectator projection — it carries
-  only common-knowledge state (public events, the weighted leaderboard which leaks no hidden state, the
-  public reputation ledger). The authoritative `GameState` is never serialised; no faction's private
+  only what a live spectator already saw (public events, the weighted leaderboard, the public
+  reputation ledger; see *What spectators can see* for what the score does and does not reveal).
+- **Fair folding.** An uncached frame is folded server-side under a global bound
+  (`matches.replay_concurrency`) and a per-client one: one principal (or one client address, when
+  anonymous) may have at most `matches.replay_folds_per_client` (1) folds queued or running;
+  beyond that the read is `429` + `Retry-After`. Cached frames are never limited. The authoritative `GameState` is never serialised; no faction's private
   systems/fleets/stockpiles/tech ever leave the server.
 - **Determinism (principle 1).** Replay re-resolves through the pure resolver from `(seed, action
   log)`; no wall-clock, no unseeded RNG enters the engine. The engine stays pure; the REST/recording
@@ -348,7 +414,7 @@ Implemented contract (E9-02 — deterministic replay; game-design 07 §5; archit
 ## Sovereign (agent) configuration
 
 ```
-POST /api/games/{gameId}/factions    { personaPreset|customPersona, goals, hardConstraints, modelTier } → 201 { factionId, gameId, seatId }
+POST /api/games/{gameId}/factions    { personaPreset|customPersona, goals, hardConstraints, modelTier, joinCode? } → 201 { factionId, gameId, seatId }
 GET  /api/factions/{factionId}       → FactionConfigView (owner-only sensitive fields redacted otherwise)
 PATCH/api/factions/{factionId}       update standing directives (between matches only for persistent galaxies)
 ```
@@ -359,12 +425,21 @@ Implemented contract (security-sensitive, owner-only redaction):
   `201 { factionId, gameId, seatId }`. `factionId` is the globally unique seat handle
   `gameId:seatId` (seat ids like `faction-1` repeat across matches). Seat choice: the caller's
   existing seat if they have one (re-attaching **updates** it), else a free `LLM` seat, else any
-  free seat; two principals attaching concurrently always get different seats. The body (optional,
-  ≤ 64 KiB) is `{ personaPreset|customPersona, goals[], hardConstraints[], modelTier }`:
+  free seat; two principals attaching concurrently always get different seats.
+  🔒 **Who may take a seat** is the match's join policy (*Match lifecycle*): in an `invite` match
+  the caller must be the creator or send the match's `joinCode` (compared in constant time; a
+  missing or wrong code is `403` and says nothing about seats); in an `open` match any principal
+  may. 🔒 **When:** a seat can only be taken **before the match first starts** (`CREATED`/`LOBBY`,
+  no tick resolved); afterwards a first-time attach is `409` — nobody joins, and no seat's
+  controller or persona changes, mid-match. (The first Rust server let any logged-in user claim a
+  free seat of anyone's match at any time, and reloaded a running `LLM` seat with the claimant's
+  persona.) The body (optional,
+  ≤ 64 KiB) is `{ personaPreset|customPersona, goals[], hardConstraints[], modelTier, joinCode? }`:
   `customPersona` wins over `personaPreset`; `modelTier ∈ {SMALL,MEDIUM,LARGE}` (an orchestration
   tier, never a vendor/model name — principle 4) defaults to `agent.default_tier`. Errors: unknown
-  match `404`; **no authenticated principal `401`** (the Java service answered `403`); no free seat
-  `403`; over-long text `400`; re-configuring an owned seat while the match is `RUNNING` `409`.
+  match `404`; **no authenticated principal `401`** (the Java service answered `403`); not allowed
+  by the join policy `403`; no free seat `403`; over-long text `400`; the match has started `409`
+  (first-time attach, or re-configuring an owned seat while directives are frozen — below).
   The configuration is normalised into the agent runtime's `SovereignConfig` — what an `LLM` seat
   renders into its system prompt. It is **never** engine state and never enters the resolver.
 - **Owner is resolved server-side, never from the body (the security crux).** The owner is the
@@ -379,12 +454,45 @@ Implemented contract (security-sensitive, owner-only redaction):
   view: `owner=false`, `persona=null`, `goals/hardConstraints=[]`, `modelTier=null`. A non-owner
   read is not an error; an unknown handle is `404`.
 - **PATCH directives** (`PATCH /api/factions/{factionId}`): only the present fields are applied.
-  **Owner-gated** (no principal ⇒ `401`, non-owner ⇒ `403`) and **lifecycle-gated** (`409` while the
-  match is `RUNNING` — re-steering mid-match would be an unfair timing channel). Authorisation is
+  **Owner-gated** (no principal ⇒ `401`, non-owner ⇒ `403`) and **lifecycle-gated**. Authorisation is
   decided before the body is looked at.
+- 🔒 **Directives are frozen from the first `start` until `CONCLUDED`.** Persona, goals, hard
+  constraints and model tier can be written (attach or PATCH) only while the match is
+  `CREATED`/`LOBBY`, or after it is `CONCLUDED`/`ARCHIVED`; while it is `RUNNING` **or `PAUSED`**
+  the write is `409`. Pausing is therefore not a window for re-steering a Sovereign with what the
+  public spectator stream showed (the first Rust server only refused while `RUNNING`). A running
+  seat is never reloaded with a new configuration.
 - **Not cacheable.** Every config read carries `Cache-Control: no-store`.
 
-## Authentication (dev) — username-only JWT
+## Authentication
+
+Two ways to obtain a principal, selected **by configuration, never by the token**:
+
+| mode | `auth.algorithm` | tokens | keys |
+| --- | --- | --- | --- |
+| dev login (below) | `HS256` (default) | minted by `POST /api/auth/login` | `auth.jwt_secret` (≥ 32 bytes; a fixed dev secret only with `auth.dev_login`) |
+| external issuer | `RS256` \| `ES256` \| `EdDSA` | issued by your identity provider (OIDC or any JWT issuer); the server never mints | exactly one of `auth.public_key_pem`, `auth.public_key_file` (PEM), `auth.jwks_file`, `auth.jwks_url` |
+
+- **No algorithm confusion.** The verification algorithm is the configured one. A token whose
+  header names any other `alg` (including `none`, or `HS256` signed with the public key as the
+  secret) is rejected before its signature is looked at.
+- **Claims checked on every token:** signature; `exp` (required); `nbf` when present; `iss` must
+  equal `auth.issuer`; `aud` must contain `auth.audience` when that is configured (and is required
+  then). The principal is the claim named by `auth.principal_claim` (default `sub`; e.g. `email`
+  or `preferred_username`), which must be 1–128 bytes without control characters.
+- **JWKS.** With `auth.jwks_url` the key set is fetched at boot and refreshed every
+  `auth.jwks_refresh` (default 10 min); a token is matched to a key by `kid`. `/readyz` reports
+  not-ready until a key set has been loaded. A failed refresh keeps the last good set.
+- **External mode has no login endpoint**: `POST /api/auth/login` is `404`, `auth.dev_login` must be
+  off, and `X-Owner-Token` is ignored.
+- **Operators.** `auth.admin_principals` lists the principals that may call operator endpoints
+  (tile pre-bake) and control any match. Empty by default.
+- 🔒 **Dev login is refused on a public bind.** `auth.dev_login=true` lets anyone become any user
+  (including an operator). The server **refuses to boot** with it unless `server.bind` is a
+  loopback address or `auth.dev_login_allow_public=true` is set explicitly (a container that
+  publishes the port on the host's loopback only, as the shipped `docker-compose.yml` does).
+
+### Dev login — username-only JWT
 
 A deliberately thin, password-less identity flow for development. It establishes the `Principal`
 that every owner-gated surface already resolves (`resolveOwner` → owner-view STOMP gate). It is
@@ -417,11 +525,12 @@ Implemented contract (dev auth):
   gameSeed, balanceProfile, factionCount } ] }`, ascending by `gameId`. `factionId` is the
   `gameId:seatId` handle (subscribe key); `seatId` is the per-match seat (the STOMP owner-view id).
   Only games where the caller owns a seat appear — no other game's private state is exposed.
-- **WebSocket handshake auth.** The STOMP handshake accepts `?access_token=<jwt>`; when present the
-  server **verifies** it (same decoder) and pins `Principal = sub`. This closes the prior dev hole
-  where `?principal=alice` was trusted verbatim — a spectator may still connect anonymously (no
-  token, no owner-view), but the owner-only `/user/queue/faction/{id}/view` requires a verified
-  token whose `sub` owns that faction (the `OwnerViewAuthorizationInterceptor` is unchanged).
+- **WebSocket auth.** The token travels in the STOMP `CONNECT` frame (`Authorization: Bearer <jwt>`,
+  or `passcode`), never in the URL: `?access_token=` is refused with `400`
+  (`websocket-protocol.md` — *Handshake & identity*). The server verifies it with the same decoder
+  and pins the session principal. A spectator may still connect anonymously (no token, no
+  owner-view), but the owner-only `/user/queue/faction/{id}/view` requires a verified token whose
+  principal owns that faction.
 - **Endpoint protection.** `POST /api/auth/**` and all public spectator reads (`GET /api/games/**`,
   the overlay, tiles, `/ws`) are open. `/api/me/**`, `GET /api/auth/me`, the tile pre-bake, config
   writes (`POST …/factions`, `PATCH /api/factions/**`) and the private `state?requester=` read
@@ -453,6 +562,41 @@ SystemDetail { systemId, spectral, brightness, size,
 - **No `404` for an unknown id.** A star id is a one-way hash of the star's placement, so the server
   cannot tell from the id alone whether such a star exists in the galaxy; every 64-bit id yields a
   well-defined system. Only ids taken from a tile's `localId` are meaningful.
+
+## Edge protections (server config)
+
+- **Client address.** Per-client limits use the TCP peer address. `X-Forwarded-For` is honoured
+  **only** when the peer is inside one of the CIDR ranges in `server.trusted_proxies` (empty by
+  default ⇒ the header is ignored); the client is then the right-most address of the header that
+  is not itself a trusted proxy. IPv6 clients are accounted per /64.
+- **Request rate limit** (`rate_limit.*`, on by default). Each client address has a token bucket
+  for `/api/**` and `/ws` upgrades (`rate_limit.requests_per_second` 30, `rate_limit.burst` 120)
+  and a separate, much larger one for tiles, system detail and static files
+  (`rate_limit.tile_requests_per_second` 300, `rate_limit.tile_burst` 1200). `/healthz` and
+  `/readyz` are exempt. Over budget ⇒ **`429`** `problem+json` with `Retry-After` (seconds). The
+  key table is bounded (`rate_limit.max_keys`) and recycles its least recently seen entries.
+- **`Retry-After`** accompanies every `429` produced by a rate or fairness limit and the tile
+  service's `503`.
+- **`X-Request-Id`.** A client-supplied id is echoed only if it is 1–64 characters of
+  `[A-Za-z0-9._-]`; anything else is replaced by a server-generated UUID (it is written to logs).
+- **Security headers.** Every response: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer`. API responses: `Content-Security-Policy: default-src 'none';
+  frame-ancestors 'none'`. The served SPA (`server.static_dir`) gets a policy that fits the Angular
+  build: `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'
+  data: blob:; font-src 'self' data:; connect-src 'self' ws://{host} wss://{host} {server.csp_connect_src…};
+  worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self';
+  frame-ancestors 'none'` (`server.csp_enabled=false` removes it). The production build must not
+  inline critical CSS with an `onload` handler (`angular.json`: `optimization.styles.inlineCritical:
+  false`), which `script-src 'self'` would block.
+- **HSTS** (`Strict-Transport-Security: max-age={server.hsts_max_age}; includeSubDomains`) is sent
+  only when `server.tls_terminated=true` — i.e. the operator states that TLS is terminated in
+  front of the server. It is never sent on a plain-HTTP deployment.
+- **Metrics.** `GET /metrics` on the public listener is `404` unless `metrics.token` is set, and
+  then requires `Authorization: Bearer <metrics.token>` (≥ 16 characters, compared in constant
+  time; a user JWT is not accepted). Alternatively (or additionally) `metrics.bind` serves
+  unauthenticated metrics on a separate listener meant for a private interface.
+- **`GET /api/system/llm`** probes the model provider at most once at a time: concurrent requests
+  share one probe.
 
 ## Conventions
 - Pagination via `?cursor=`/`?fromTick=`.

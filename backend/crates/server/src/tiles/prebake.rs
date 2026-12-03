@@ -112,6 +112,9 @@ pub fn active_region_tiles_in(
         .collect())
 }
 
+/// Tiles warmed concurrently by one prebake.
+const WARM_WAVE: usize = 32;
+
 /// Warms `tiles` for `seed`; returns how many were requested (hits included).
 ///
 /// # Errors
@@ -134,13 +137,17 @@ pub async fn warm_in(
     shape: GalaxyShape,
     tiles: &[TileAddress],
 ) -> Result<usize, TileCacheError> {
-    // The cache bounds concurrent generation itself; the futures are cheap to hold.
-    try_join_all(
-        tiles
-            .iter()
-            .map(|&address| cache.get_in(seed, shape, address)),
-    )
-    .await?;
+    // Warm in small waves: an operator's prebake must fit under the cache's pending bound
+    // and leave room for interactive misses.
+    let wave = (cache.max_pending() / 2).clamp(1, WARM_WAVE);
+    for chunk in tiles.chunks(wave) {
+        try_join_all(
+            chunk
+                .iter()
+                .map(|&address| cache.get_in(seed, shape, address)),
+        )
+        .await?;
+    }
     Ok(tiles.len())
 }
 

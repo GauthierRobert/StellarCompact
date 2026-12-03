@@ -191,6 +191,58 @@ impl GameRepository {
         rows.iter().map(game_from_row).collect()
     }
 
+    /// The unfinished matches (`CREATED`, `LOBBY`, `RUNNING`, `PAUSED`) whose creation
+    /// parameters record `creator` as `createdBy`, newest first. Quota accounting: callers
+    /// pass their cap plus one as `limit`.
+    ///
+    /// # Errors
+    /// [`Error::Database`] on failure.
+    #[tracing::instrument(name = "db.game.list_unfinished_by_creator", skip_all, err)]
+    pub async fn list_unfinished_by_creator(
+        &self,
+        creator: &str,
+        limit: u32,
+    ) -> Result<Vec<GameSummary>> {
+        let limit = clamp_limit(limit, MAX_GAMES_PAGE);
+        let sql = format!(
+            "SELECT {GAME_COLS} FROM game \
+             WHERE status IN ('CREATED', 'LOBBY', 'RUNNING', 'PAUSED') \
+               AND params->>'createdBy' = $1 \
+             ORDER BY created_at DESC, id DESC LIMIT $2"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(creator)
+            .bind(i64::from(limit))
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(game_from_row).collect()
+    }
+
+    /// Matches that are not ticking (`CREATED`, `LOBBY`, `PAUSED`) and were last touched
+    /// before `before`, least recently touched first (the idle-match sweep).
+    ///
+    /// # Errors
+    /// [`Error::Database`] on failure.
+    #[tracing::instrument(name = "db.game.list_idle", skip_all, err)]
+    pub async fn list_idle(
+        &self,
+        before: chrono::DateTime<chrono::Utc>,
+        limit: u32,
+    ) -> Result<Vec<GameSummary>> {
+        let limit = clamp_limit(limit, MAX_GAMES_PAGE);
+        let sql = format!(
+            "SELECT {GAME_COLS} FROM game \
+             WHERE status IN ('CREATED', 'LOBBY', 'PAUSED') AND updated_at < $1 \
+             ORDER BY updated_at, id LIMIT $2"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(before)
+            .bind(i64::from(limit))
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(game_from_row).collect()
+    }
+
     /// Moves a match to `to` under an optimistic lock, bumping its version.
     /// Only the `game` row changes; the stored snapshots keep the status they
     /// were resolved with.

@@ -14,8 +14,16 @@ use stellar_engine::state::{
 };
 use stellar_engine::testkit::resolve::{alpha, beta};
 
+/// The shipped profile with the Influence rates these tests are written
+/// against, so a balance pass does not move their expectations.
 fn small() -> BalanceProfile {
-    BalanceProfile::small_default()
+    let mut profile = BalanceProfile::small_default();
+    profile.influence.per_capital_system = 1.0;
+    profile.influence.per_monument = 3.0;
+    profile.influence.per_trade_volume = 0.5;
+    profile.influence.per_active_treaty = 0.5;
+    profile.influence.decay_rate = 0.02;
+    profile
 }
 
 fn faction(id: FactionId, influence: f64) -> Faction {

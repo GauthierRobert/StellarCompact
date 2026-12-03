@@ -22,6 +22,7 @@ use stellar_server::{
         topics,
     },
 };
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const GAME: &str = "game-A";
 
@@ -172,37 +173,130 @@ async fn disconnect_with_receipt_is_acknowledged_then_closed() {
 // Identity at the handshake
 // ---------------------------------------------------------------------------------------------
 
+/// Regression (security review, finding 9): the token used to travel in the URL
+/// (`?access_token=`), where access logs, proxies and browser history keep it. It is now
+/// refused there; the browser sends it in the STOMP CONNECT frame.
 #[tokio::test]
-async fn bad_token_is_rejected_at_the_upgrade_with_401() {
+async fn a_token_in_the_url_is_refused() {
     let server = TestServer::start().await;
-    let error = StompClient::open(&server.ws_url("access_token=not-a-jwt&gameId=game-A"))
-        .await
-        .err()
-        .expect("upgrade refused");
-    assert_eq!(handshake_status(&error), Some(401));
+    for query in [
+        format!("access_token={}&gameId=game-A", server.token("alice")),
+        "access_token=not-a-jwt".to_owned(),
+        "access_token=".to_owned(),
+    ] {
+        let error = StompClient::open(&server.ws_url(&query))
+            .await
+            .err()
+            .expect("upgrade refused");
+        assert_eq!(handshake_status(&error), Some(400), "{query}");
+    }
+    assert_eq!(server.state.hub.stats().sessions, 0);
+}
 
-    // A token signed with another key is just as dead — even alongside a `principal=` hint.
+fn forged_token() -> String {
     let mut other = test_settings();
     other.auth.jwt_secret = Some(stellar_server::config::Secret::new(
         "a-completely-different-secret-0123456789abcdef",
     ));
-    let forged = AppState::new(other)
+    AppState::new(other)
         .unwrap()
         .jwt
         .mint("alice")
         .unwrap()
-        .token;
-    let error =
-        StompClient::open(&server.ws_url(&format!("principal=alice&access_token={forged}")))
-            .await
-            .err()
-            .expect("upgrade refused");
-    assert_eq!(handshake_status(&error), Some(401));
-    assert_eq!(server.state.hub.stats().sessions, 0);
+        .token
 }
 
 #[tokio::test]
-async fn expired_token_is_rejected_at_the_upgrade() {
+async fn a_bad_connect_token_ends_the_session_and_is_never_downgraded_to_anonymous() {
+    let server = TestServer::start().await;
+    // Garbage, a token signed with another key, and a malformed Authorization header.
+    for token in ["not-a-jwt".to_owned(), forged_token()] {
+        let mut client = StompClient::open_as(&server.ws_url("gameId=game-A"), &token)
+            .await
+            .unwrap();
+        let answer = client.stomp_connect("0,0").await;
+        assert_eq!(answer.command, Command::Error, "{answer:?}");
+        let (_, code) = client.drain_until_closed().await;
+        assert_eq!(code, Some(1008));
+    }
+    for (name, value) in [
+        ("Authorization", "Basic YWxpY2U6eA=="),
+        ("Authorization", "Bearer "),
+        ("passcode", "not-a-jwt"),
+    ] {
+        let mut client = StompClient::open(&server.ws_url("")).await.unwrap();
+        client
+            .send(
+                &Frame::new(Command::Connect)
+                    .header("accept-version", "1.2")
+                    .header(name, value),
+            )
+            .await;
+        assert_eq!(
+            client.expect_frame().await.command,
+            Command::Error,
+            "{name}"
+        );
+        let (_, code) = client.drain_until_closed().await;
+        assert_eq!(code, Some(1008), "{name}");
+    }
+    server
+        .eventually("sessions released", |s| s.hub.stats().sessions == 0)
+        .await;
+
+    // The `Authorization` header of the HTTP upgrade (non-browser clients) is still checked
+    // at the upgrade itself.
+    let mut request = server.ws_url("").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("Authorization", "Bearer not-a-jwt".parse().unwrap());
+    request
+        .headers_mut()
+        .insert("Sec-WebSocket-Protocol", "v12.stomp".parse().unwrap());
+    let error = tokio_tungstenite::connect_async(request)
+        .await
+        .err()
+        .expect("upgrade refused");
+    assert_eq!(handshake_status(&error), Some(401));
+}
+
+#[tokio::test]
+async fn the_connect_frame_token_is_the_session_identity() {
+    let server = TestServer::start().await;
+    let token = server.token("alice");
+    // `Authorization: Bearer` (the Angular client) …
+    let mut client = StompClient::open_as(&server.ws_url("principal=mallory"), &token)
+        .await
+        .unwrap();
+    assert_eq!(
+        client.stomp_connect("0,0").await.get("user-name"),
+        Some("alice"),
+        "from the token, never from the query"
+    );
+    // … or `passcode` (plain STOMP clients).
+    let mut plain = StompClient::open(&server.ws_url("")).await.unwrap();
+    plain
+        .send(
+            &Frame::new(Command::Connect)
+                .header("accept-version", "1.2")
+                .header("login", "whoever")
+                .header("passcode", token.as_str()),
+        )
+        .await;
+    assert_eq!(plain.expect_frame().await.get("user-name"), Some("alice"));
+
+    let mut forged = StompClient::open(&server.ws_url("principal=alice"))
+        .await
+        .unwrap();
+    assert_eq!(
+        forged.stomp_connect("0,0").await.get("user-name"),
+        None,
+        "an unverified principal= is ignored: anonymous spectator"
+    );
+}
+
+#[tokio::test]
+async fn expired_token_is_rejected_at_connect() {
     let mut settings = test_settings();
     settings.auth.ttl = Duration::from_secs(60);
     let clock = Arc::new(stellar_server::clock::ManualClock::at_unix_seconds(
@@ -215,7 +309,7 @@ async fn expired_token_is_rejected_at_the_upgrade() {
     let server = TestServer::start_state(state).await;
     let token = server.token("alice");
 
-    let mut ok = StompClient::open(&server.ws_url(&format!("access_token={token}")))
+    let mut ok = StompClient::open_as(&server.ws_url(""), &token)
         .await
         .unwrap();
     assert_eq!(
@@ -224,34 +318,78 @@ async fn expired_token_is_rejected_at_the_upgrade() {
     );
 
     clock.advance(Duration::from_secs(61));
-    let error = StompClient::open(&server.ws_url(&format!("access_token={token}")))
+    let mut late = StompClient::open_as(&server.ws_url(""), &token)
+        .await
+        .unwrap();
+    let answer = late.stomp_connect("0,0").await;
+    assert_eq!(answer.command, Command::Error);
+    assert_eq!(answer.get("message"), Some("the access token has expired"));
+}
+
+/// Regression (security review, finding 4): a client that negotiated no heart-beats
+/// (`heart-beat:0,0`) used to be able to hold its session for ever without reading or
+/// writing. Every session now has a read deadline; the server's pings let a live client
+/// stay.
+#[tokio::test]
+async fn a_silent_session_without_heartbeats_is_closed_at_the_idle_timeout() {
+    let server =
+        TestServer::start_with(|s| s.stomp.idle_timeout = Duration::from_millis(300)).await;
+
+    // A peer that holds the socket without servicing it (it never reads, so it never
+    // answers a ping) …
+    let _stuck = StompClient::connect(&server.ws_url("")).await;
+    // … and a live one, which answers the server's WebSocket pings while it is being read.
+    let mut live = StompClient::connect(&server.ws_url("")).await;
+    let until = tokio::time::Instant::now() + Duration::from_millis(1200);
+    while tokio::time::Instant::now() < until {
+        assert!(
+            live.next_frame(Duration::from_millis(50)).await.is_none(),
+            "nothing but pings"
+        );
+    }
+    // Well past the idle timeout: the live session is still there, the stuck one is gone.
+    live.sync().await;
+    assert_eq!(server.state.hub.stats().sessions, 1);
+}
+
+/// Regression (security review, finding 4): one client could take every live-stream slot.
+#[tokio::test]
+async fn sessions_are_capped_per_address_per_principal_and_in_the_anonymous_pool() {
+    // Per address (every test client is 127.0.0.1): refused at the upgrade with 429.
+    let server = TestServer::start_with(|s| s.stomp.max_sessions_per_ip = 2).await;
+    let _a = StompClient::connect(&server.ws_url("")).await;
+    let _b = StompClient::connect(&server.ws_url("")).await;
+    let error = StompClient::open(&server.ws_url(""))
         .await
         .err()
         .expect("upgrade refused");
-    assert_eq!(handshake_status(&error), Some(401));
-}
+    assert_eq!(handshake_status(&error), Some(429));
+    drop(_a);
+    server
+        .eventually("slot released", |s| s.hub.stats().sessions == 1)
+        .await;
+    StompClient::connect(&server.ws_url("")).await;
 
-#[tokio::test]
-async fn principal_comes_from_the_token_never_from_the_query() {
-    let server = TestServer::start().await;
-    let token = server.token("alice");
-    let mut client =
-        StompClient::open(&server.ws_url(&format!("principal=mallory&access_token={token}")))
-            .await
-            .unwrap();
-    assert_eq!(
-        client.stomp_connect("0,0").await.get("user-name"),
-        Some("alice")
-    );
-
-    let mut forged = StompClient::open(&server.ws_url("principal=alice"))
+    // Per principal, and a separate smaller anonymous pool: refused at CONNECT.
+    let server = TestServer::start_with(|s| {
+        s.stomp.max_sessions_per_principal = 1;
+        s.stomp.max_anonymous_sessions = 1;
+    })
+    .await;
+    let alice = server.token("alice");
+    let _first = StompClient::connect_as(&server.ws_url(""), &alice).await;
+    let mut second = StompClient::open_as(&server.ws_url(""), &alice)
         .await
         .unwrap();
-    assert_eq!(
-        forged.stomp_connect("0,0").await.get("user-name"),
-        None,
-        "an unverified principal= is ignored: anonymous spectator"
-    );
+    assert_eq!(second.stomp_connect("0,0").await.command, Command::Error);
+    let (_, code) = second.drain_until_closed().await;
+    assert_eq!(code, Some(1013));
+
+    let _spectator = StompClient::connect(&server.ws_url("")).await;
+    let mut crowd = StompClient::open(&server.ws_url("")).await.unwrap();
+    assert_eq!(crowd.stomp_connect("0,0").await.command, Command::Error);
+    // A full anonymous pool never blocks a signed-in player.
+    StompClient::connect_as(&server.ws_url(""), &server.token("bob")).await;
 }
 
 #[tokio::test]
@@ -393,14 +531,12 @@ async fn owner_view_reaches_only_the_verified_owner() {
 
     // The owner, in the right game.
     let mut alice =
-        StompClient::connect(&server.ws_url(&format!("gameId={GAME}&access_token={alice_token}")))
-            .await;
+        StompClient::connect_as(&server.ws_url(&format!("gameId={GAME}")), &alice_token).await;
     alice.subscribe_ok("view", &view).await;
 
     // A different authenticated player in the same game.
     let mut bob =
-        StompClient::connect(&server.ws_url(&format!("gameId={GAME}&access_token={bob_token}")))
-            .await;
+        StompClient::connect_as(&server.ws_url(&format!("gameId={GAME}")), &bob_token).await;
     bob.subscribe_denied("view", &view).await;
 
     // An anonymous spectator.
@@ -414,11 +550,9 @@ async fn owner_view_reaches_only_the_verified_owner() {
 
     // Alice herself, but with a session pinned to another game (or to none).
     let mut cross_game =
-        StompClient::connect(&server.ws_url(&format!("gameId=game-B&access_token={alice_token}")))
-            .await;
+        StompClient::connect_as(&server.ws_url("gameId=game-B"), &alice_token).await;
     cross_game.subscribe_denied("view", &view).await;
-    let mut no_game =
-        StompClient::connect(&server.ws_url(&format!("access_token={alice_token}"))).await;
+    let mut no_game = StompClient::connect_as(&server.ws_url(""), &alice_token).await;
     no_game.subscribe_denied("view", &view).await;
 
     // A faction nobody owns.
@@ -486,8 +620,7 @@ async fn denied_subscribe_without_receipt_is_dropped_silently() {
         .bind("alice", GAME, "faction-1")
         .unwrap();
     let token = server.token("bob");
-    let mut bob =
-        StompClient::connect(&server.ws_url(&format!("gameId={GAME}&access_token={token}"))).await;
+    let mut bob = StompClient::connect_as(&server.ws_url(&format!("gameId={GAME}")), &token).await;
     bob.send(&Frame::new(Command::Subscribe).header("id", "view").header(
         "destination",
         topics::faction_view_subscription("faction-1"),
@@ -518,12 +651,10 @@ async fn ownership_is_checked_at_subscribe_time_and_scoped_per_game() {
     let token = server.token("alice");
     let view = topics::faction_view_subscription("faction-1");
 
-    let mut in_a =
-        StompClient::connect(&server.ws_url(&format!("gameId={GAME}&access_token={token}"))).await;
+    let mut in_a = StompClient::connect_as(&server.ws_url(&format!("gameId={GAME}")), &token).await;
     in_a.subscribe_denied("view", &view).await;
 
-    let mut in_b =
-        StompClient::connect(&server.ws_url(&format!("gameId=game-B&access_token={token}"))).await;
+    let mut in_b = StompClient::connect_as(&server.ws_url("gameId=game-B"), &token).await;
     in_b.subscribe_ok("view", &view).await;
 
     // Both of alice's sessions share the principal, but only the admitted one has a route.
@@ -699,7 +830,7 @@ async fn send_frames_reach_the_app_handler_and_never_the_broker() {
     let server = TestServer::start_state(state).await;
     let token = server.token("alice");
     let mut client =
-        StompClient::connect(&server.ws_url(&format!("gameId={GAME}&access_token={token}"))).await;
+        StompClient::connect_as(&server.ws_url(&format!("gameId={GAME}")), &token).await;
     let mut watcher = StompClient::connect(&server.ws_url("")).await;
     watcher.subscribe_ok("t", &topics::ticks(GAME)).await;
 

@@ -4,16 +4,16 @@
 //! [`MatchService`](super::MatchService) and shape the response. Reads are served from the
 //! published snapshot of a match — never from its actor.
 
-use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
 use axum::{
     Router,
     body::Bytes,
-    extract::{ConnectInfo, DefaultBodyLimit, FromRequest, FromRequestParts, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, Request, State},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use http::{StatusCode, request::Parts};
+use http::StatusCode;
 use serde::Deserialize;
 use serde_json::Value;
 use stellar_agent::prompt::SovereignDraft;
@@ -30,6 +30,7 @@ use crate::{
     auth::{MaybePrincipal, Principal, RequirePrincipal},
     error::ApiError,
     extract::{ApiJson, ApiPath, ApiQuery},
+    net::ClientIp,
 };
 
 /// Largest `POST /api/games` body.
@@ -78,22 +79,6 @@ pub fn routes() -> Router<AppState> {
         // carries the game id.
         .route("/galaxy/{gameSeed}/overlay", get(overlay))
         .route("/system/llm", get(super::llm::status))
-}
-
-/// The peer address of the connection, when the server was started with connect info.
-struct ClientAddr(Option<IpAddr>);
-
-impl<S: Send + Sync> FromRequestParts<S> for ClientAddr {
-    type Rejection = std::convert::Infallible;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        Ok(Self(
-            parts
-                .extensions
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|info| info.0.ip()),
-        ))
-    }
 }
 
 /// The raw request body; a body over the route's limit is a problem+json `413`.
@@ -153,11 +138,13 @@ struct CreateBody {
 async fn create(
     State(state): State<AppState>,
     MaybePrincipal(principal): MaybePrincipal,
-    ClientAddr(addr): ClientAddr,
+    client: ClientIp,
     RawBody(body): RawBody,
 ) -> Result<Response, ApiError> {
     let created_by = writer(&state, principal)?;
-    let key = match (&created_by, addr) {
+    // An anonymous creator is limited by its *resolved* client address (the TCP peer, or the
+    // forwarded address when the peer is a trusted proxy) — never by a header it controls.
+    let key = match (&created_by, client.key()) {
         (Some(name), _) => format!("user:{name}"),
         (None, Some(addr)) => format!("addr:{addr}"),
         (None, None) => "anonymous".to_owned(),
@@ -355,11 +342,25 @@ async fn replay_manifest(
 /// `GET /api/games/{gameId}/replay/{tick}`
 async fn replay_frame(
     State(state): State<AppState>,
+    MaybePrincipal(principal): MaybePrincipal,
+    client: ClientIp,
     ApiPath((game_id, tick)): ApiPath<(String, i64)>,
 ) -> Result<Response, ApiError> {
     let id = parse_game_id(&game_id)?;
-    let frame = state.matches.replay_frame(id, tick).await?;
-    Ok(ApiJson(&*frame).into_response())
+    // Fairness key: the principal when there is one, else the resolved client address.
+    let client = match (principal, client.key()) {
+        (Some(principal), _) => format!("user:{}", principal.name),
+        (None, Some(ip)) => format!("ip:{ip}"),
+        (None, None) => "anonymous".to_owned(),
+    };
+    match state.matches.replay_frame(id, tick, &client).await {
+        Ok(frame) => Ok(ApiJson(&*frame).into_response()),
+        Err(error @ ApiError::TooManyRequests(_)) => Ok(crate::http::with_retry_after(
+            error.into_response(),
+            Duration::from_secs(1),
+        )),
+        Err(error) => Err(error),
+    }
 }
 
 /// `GET /api/games/{gameId}/factions`

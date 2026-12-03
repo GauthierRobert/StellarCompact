@@ -16,6 +16,7 @@ mod postgres;
 use std::{fmt, sync::Arc};
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use stellar_engine::state::GameStatus;
 use uuid::Uuid;
@@ -225,6 +226,22 @@ pub trait MatchStore: Send + Sync + fmt::Debug {
         after: Option<Uuid>,
         limit: u32,
     ) -> StoreResult<Vec<GameSummary>>;
+
+    /// The unfinished matches (`CREATED`/`LOBBY`/`RUNNING`/`PAUSED`) created by `principal`
+    /// (quota accounting; `limit` is the cap plus one).
+    async fn unfinished_created_by(
+        &self,
+        principal: &str,
+        limit: u32,
+    ) -> StoreResult<Vec<GameSummary>>;
+
+    /// Matches that are not ticking (`CREATED`/`LOBBY`/`PAUSED`) and were last touched before
+    /// `before`, least recently touched first.
+    async fn list_idle(&self, before: DateTime<Utc>, limit: u32) -> StoreResult<Vec<GameSummary>>;
+
+    /// Deletes a match with everything it owns (a match that never resolved a tick has no
+    /// history worth archiving).
+    async fn delete_match(&self, id: Uuid) -> StoreResult<()>;
 
     /// Moves a match to `to` under an optimistic lock.
     async fn update_status(

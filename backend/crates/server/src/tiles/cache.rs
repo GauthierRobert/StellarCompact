@@ -23,7 +23,7 @@ use std::{
     hash::{BuildHasher, RandomState},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Instant,
 };
@@ -55,6 +55,9 @@ pub enum TileCacheError {
     /// The generation task was cancelled or panicked.
     #[error("the tile generation task did not complete")]
     Interrupted,
+    /// Too many generations are already pending; the caller should retry shortly.
+    #[error("too many tile generations are pending")]
+    Busy,
 }
 
 /// An encoded tile: the exact bytes served, in every content coding.
@@ -208,13 +211,31 @@ impl Shard {
 
 type Flight = Shared<BoxFuture<'static, Result<Arc<TileBody>, TileCacheError>>>;
 
+/// A pending generation and the number of callers currently waiting for it.
+struct Boarding {
+    flight: Flight,
+    waiters: Arc<AtomicUsize>,
+}
+
+/// One caller waiting on a flight. Counted under the `flights` lock, released on drop.
+struct Waiter(Arc<AtomicUsize>);
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct Inner {
     capacity: usize,
     shards: Box<[RwLock<Shard>]>,
     hasher: RandomState,
     /// Generations in progress, by key. An entry lives from just before its task is spawned
     /// until just after the task has inserted the result into its shard.
-    flights: Mutex<HashMap<TileKey, Flight>>,
+    flights: Mutex<HashMap<TileKey, Boarding>>,
+    /// Most generations that may be pending (queued or running) at once; a miss beyond it is
+    /// refused with [`TileCacheError::Busy`] instead of queueing without bound.
+    max_pending: usize,
     /// Bounds concurrent generations to the machine's parallelism.
     permits: Arc<Semaphore>,
     source: Box<TileSource>,
@@ -276,11 +297,15 @@ impl Inner {
 struct Landing {
     inner: Arc<Inner>,
     key: TileKey,
+    /// Cleared when the flight was already unregistered (an abandoned, never-started one).
+    armed: bool,
 }
 
 impl Drop for Landing {
     fn drop(&mut self) {
-        lock(&self.inner.flights).remove(&self.key);
+        if self.armed {
+            lock(&self.inner.flights).remove(&self.key);
+        }
     }
 }
 
@@ -332,10 +357,33 @@ impl TileCache {
                 shards,
                 hasher: RandomState::new(),
                 flights: Mutex::new(HashMap::new()),
+                max_pending: usize::MAX,
                 permits: Arc::new(Semaphore::new(parallelism)),
                 source: Box::new(source),
             }),
         }
+    }
+
+    /// Bounds the generations that may be pending at once (`tiles.max_pending_generations`);
+    /// zero is raised to one. Call before the cache is shared.
+    #[must_use]
+    pub fn with_max_pending(mut self, max_pending: usize) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.max_pending = max_pending.max(1);
+        }
+        self
+    }
+
+    /// The pending-generation bound.
+    #[must_use]
+    pub fn max_pending(&self) -> usize {
+        self.inner.max_pending
+    }
+
+    /// Generations pending right now (queued for a core or running).
+    #[must_use]
+    pub fn pending(&self) -> usize {
+        lock(&self.inner.flights).len()
     }
 
     /// The encoded small-galaxy tile at `(seed, address)`; see [`Self::get_in`].
@@ -358,6 +406,8 @@ impl TileCache {
     ///
     /// # Errors
     /// [`TileCacheError`] if generation failed; nothing is cached and a later call retries.
+    /// [`TileCacheError::Busy`] if the tile is not cached and the pending-generation bound is
+    /// reached.
     pub async fn get_in(
         &self,
         seed: GameSeed,
@@ -369,21 +419,32 @@ impl TileCache {
             metrics::counter!("tile_cache_hits_total").increment(1);
             return Ok(hit);
         }
-        let flight = {
+        let (flight, _waiter) = {
             let mut flights = lock(&self.inner.flights);
-            if let Some(flight) = flights.get(&key) {
-                flight.clone()
+            if let Some(boarding) = flights.get(&key) {
+                boarding.waiters.fetch_add(1, Ordering::SeqCst);
+                (boarding.flight.clone(), Waiter(boarding.waiters.clone()))
             } else if let Some(hit) = self.inner.lookup(&key) {
                 // A flight landed between the first lookup and taking the lock: it inserts
                 // into the shard *before* it leaves `flights`, so this re-check is exact.
                 metrics::counter!("tile_cache_hits_total").increment(1);
                 return Ok(hit);
+            } else if flights.len() >= self.inner.max_pending {
+                metrics::counter!("tile_cache_busy_total").increment(1);
+                return Err(TileCacheError::Busy);
             } else {
                 // Spawned and registered under the lock, so the task cannot land (and try to
                 // unregister) before it is registered.
-                let flight = self.take_off(key, seed, shape, address);
-                flights.insert(key, flight.clone());
-                flight
+                let waiters = Arc::new(AtomicUsize::new(1));
+                let flight = self.take_off(key, seed, shape, address, waiters.clone());
+                flights.insert(
+                    key,
+                    Boarding {
+                        flight: flight.clone(),
+                        waiters: waiters.clone(),
+                    },
+                );
+                (flight, Waiter(waiters))
             }
         };
         metrics::counter!("tile_cache_misses_total").increment(1);
@@ -396,12 +457,14 @@ impl TileCache {
         seed: GameSeed,
         shape: GalaxyShape,
         address: TileAddress,
+        waiters: Arc<AtomicUsize>,
     ) -> Flight {
         let inner = self.inner.clone();
         let task = tokio::spawn(async move {
-            let landing = Landing {
+            let mut landing = Landing {
                 inner: inner.clone(),
                 key,
+                armed: true,
             };
             let permit = inner
                 .permits
@@ -409,6 +472,18 @@ impl TileCache {
                 .acquire_owned()
                 .await
                 .map_err(|_| TileCacheError::Interrupted)?;
+            {
+                // Every caller left while this flight queued for a core: abandon it before
+                // paying for the generation. Waiters join under this lock, so the check and
+                // the unregistration are atomic and nobody can be waiting on the result.
+                let mut flights = lock(&inner.flights);
+                if waiters.load(Ordering::SeqCst) == 0 {
+                    flights.remove(&key);
+                    landing.armed = false;
+                    metrics::counter!("tile_generations_abandoned_total").increment(1);
+                    return Err(TileCacheError::Interrupted);
+                }
+            }
             tokio::task::spawn_blocking(move || {
                 // Declared first, so dropped last: the flight ends only after the insert.
                 let _landing = landing;
@@ -635,6 +710,73 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(cache.contains(seed(9), address(5, 1, 1)));
         assert!(lock(&cache.inner.flights).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn misses_beyond_the_pending_bound_are_refused_not_queued() {
+        let (cache, calls) = counting(64, Duration::from_millis(200));
+        let cache = cache.with_max_pending(2);
+        let first = tokio::spawn({
+            let cache = cache.clone();
+            async move { cache.get(seed(9), address(5, 1, 1)).await }
+        });
+        let second = tokio::spawn({
+            let cache = cache.clone();
+            async move { cache.get(seed(9), address(5, 2, 2)).await }
+        });
+        while cache.pending() < 2 {
+            tokio::task::yield_now().await;
+        }
+        // A third distinct miss is refused; joining a pending flight is still allowed.
+        assert_eq!(
+            cache.get(seed(9), address(5, 3, 3)).await,
+            Err(TileCacheError::Busy)
+        );
+        cache.get(seed(9), address(5, 1, 1)).await.expect("joined");
+        first.await.expect("task").expect("tile");
+        second.await.expect("task").expect("tile");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // Room again once the flights landed; hits never count against the bound.
+        cache.get(seed(9), address(5, 3, 3)).await.expect("tile");
+        assert_eq!(cache.pending(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_queued_flight_nobody_waits_for_is_never_generated() {
+        let (cache, calls) = counting(64, Duration::from_millis(100));
+        // Occupy every generation permit so further flights queue.
+        let cores = cache.inner.permits.available_permits();
+        let busy: Vec<_> = (0..cores as u64)
+            .map(|i| {
+                let cache = cache.clone();
+                tokio::spawn(async move { cache.get(seed(9), address(8, i, 0)).await })
+            })
+            .collect();
+        while cache.inner.permits.available_permits() > 0 {
+            tokio::task::yield_now().await;
+        }
+        let gone = tokio::time::timeout(
+            Duration::from_millis(5),
+            cache.get(seed(9), address(8, 200, 200)),
+        )
+        .await;
+        assert!(gone.is_err(), "the only caller gave up while queued");
+        for task in busy {
+            task.await.expect("task").expect("tile");
+        }
+        while cache.pending() > 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            cores,
+            "abandoned flight skipped"
+        );
+        assert!(!cache.contains(seed(9), address(8, 200, 200)));
+        cache
+            .get(seed(9), address(8, 200, 200))
+            .await
+            .expect("retried");
     }
 
     #[tokio::test]

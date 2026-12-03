@@ -17,6 +17,9 @@ const PROBE_TTL: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 static LAST: Mutex<Option<(Instant, String, bool)>> = Mutex::new(None);
+/// Serialises probes: concurrent requests on a cold cache share one TCP connect instead of
+/// each opening their own towards the provider.
+static PROBING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The probe result.
 #[derive(Debug, Serialize)]
@@ -51,10 +54,38 @@ fn authority(base_url: &str) -> Option<String> {
 }
 
 async fn probe(address: &str) -> bool {
+    PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     matches!(
         tokio::time::timeout(PROBE_TIMEOUT, tokio::net::TcpStream::connect(address)).await,
         Ok(Ok(_))
     )
+}
+
+/// Probes started since the process began (tests).
+static PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn cached(address: &str) -> Option<bool> {
+    LAST.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|(at, key, _)| key == address && at.elapsed() < PROBE_TTL)
+        .map(|(_, _, up)| *up)
+}
+
+/// Whether `address` accepts a TCP connection: the cached answer while it is fresh, else one
+/// probe shared by every caller waiting for it (single flight).
+async fn reachable(address: String) -> bool {
+    if let Some(up) = cached(&address) {
+        return up;
+    }
+    let _flight = PROBING.lock().await;
+    // Whoever held the lock before us has just refreshed the cache.
+    if let Some(up) = cached(&address) {
+        return up;
+    }
+    let up = probe(&address).await;
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), address, up));
+    up
 }
 
 pub(super) async fn status(
@@ -63,23 +94,7 @@ pub(super) async fn status(
     let agent = &state.settings.agent;
     let reachable = match authority(&agent.base_url) {
         None => false,
-        Some(address) => {
-            let cached = LAST
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .filter(|(at, key, _)| *key == address && at.elapsed() < PROBE_TTL)
-                .map(|(_, _, up)| *up);
-            match cached {
-                Some(up) => up,
-                None => {
-                    let up = probe(&address).await;
-                    *LAST.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some((Instant::now(), address, up));
-                    up
-                }
-            }
-        }
+        Some(address) => reachable(address).await,
     };
     Ok(ApiJson(LlmStatusDto {
         provider: format!("{:?}", agent.provider).to_ascii_uppercase(),
@@ -90,7 +105,23 @@ pub(super) async fn status(
 
 #[cfg(test)]
 mod tests {
-    use super::authority;
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrent_status_requests_share_one_probe() {
+        // A listener that accepts (so the probe succeeds) on a port nothing else probes.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let before = PROBES.load(std::sync::atomic::Ordering::Relaxed);
+        let callers: Vec<_> = (0..32)
+            .map(|_| tokio::spawn(reachable(address.clone())))
+            .collect();
+        for caller in callers {
+            assert!(caller.await.unwrap());
+        }
+        let probes = PROBES.load(std::sync::atomic::Ordering::Relaxed) - before;
+        assert_eq!(probes, 1, "32 concurrent callers, one TCP probe");
+    }
 
     #[test]
     fn authority_of_a_base_url() {

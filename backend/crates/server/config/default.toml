@@ -13,7 +13,9 @@
 # Optional keys are shown commented out.
 
 [server]
-bind = "0.0.0.0:8080"
+# Loopback by default. A deployment sets the public address (the container image sets
+# 0.0.0.0:8080).
+bind = "127.0.0.1:8080"
 # Exact origins allowed by CORS; ["*"] allows any origin; [] disables CORS (same-origin only).
 cors_allowed_origins = []
 # Directory of the built Angular app; served with SPA fallback when set.
@@ -21,14 +23,47 @@ cors_allowed_origins = []
 request_timeout = "30s"
 max_body_bytes = 1048576
 shutdown_grace = "10s"
+# Reverse proxies whose X-Forwarded-For is honoured (exact IPs or CIDR blocks). Empty: the
+# header is never read and the client address is always the TCP peer.
+trusted_proxies = []
+# Set when TLS is terminated in front of this server: enables Strict-Transport-Security.
+tls_terminated = false
+hsts_max_age = "365days"
+# Content-Security-Policy for the SPA (scripts/styles/fonts from its own origin only) and a
+# deny-all policy for every other response.
+csp_enabled = true
+# Extra connect-src sources (an API/WebSocket origin that is not the page's own).
+csp_connect_src = []
 
 [auth]
-# HS256 secret. REQUIRED (>= 32 bytes, not the dev placeholder) unless dev_login = true.
+# Signature algorithm of accepted tokens: "HS256" (shared secret; the server can mint) or
+# "RS256" | "ES256" | "EdDSA" (tokens issued by an external identity provider, verified with
+# its public key). The algorithm is fixed here; a token's own "alg" header never selects it.
+algorithm = "HS256"
+# HS256 secret. REQUIRED (>= 32 bytes, not the dev placeholder) unless dev_login = true or
+# the algorithm is asymmetric.
 # jwt_secret = "..."
+# Asymmetric algorithms: exactly one key source.
+# public_key_pem = """-----BEGIN PUBLIC KEY-----
+# ...
+# -----END PUBLIC KEY-----"""
+# public_key_file = "/etc/stellar/issuer.pub.pem"
+# jwks_file = "/etc/stellar/jwks.json"
+# jwks_url = "https://issuer.example/.well-known/jwks.json"
+jwks_refresh = "10m"
+# `iss` a token must carry (and the `iss` of minted HS256 tokens).
 issuer = "stellar-compact-dev"
+# `aud` a token must carry (checked only when set).
+# audience = "stellar-compact"
+# The claim naming the principal ("sub", or e.g. "preferred_username").
+principal_claim = "sub"
 ttl = "12h"
+# Principals with the operator role: tile prebake, lifecycle control of creator-less matches.
+admin_principals = []
 # Enables POST /api/auth/login (username only, no password) and the X-Owner-Token stand-in.
+# The server refuses to boot with it unless server.bind is loopback or the flag below is set.
 dev_login = false
+dev_login_allow_public = false
 # Mutating endpoints (create/start/pause/resume a match, attach/patch a Sovereign, prebake)
 # require an authenticated principal. Set to false only for local development.
 require_login_for_writes = true
@@ -43,6 +78,11 @@ interval = "5s"
 negotiation_timeout = "3s"
 action_timeout = "8s"
 negotiation_rounds = 1
+# Negotiation inbox bounds: messages per recipient, messages one sender may add to one
+# recipient per tick, and the text budget (characters) of one inbox, shared fairly per sender.
+inbox_max_messages = 64
+inbox_max_messages_per_sender = 4
+inbox_max_chars = 4000
 
 [agent]
 # "ollama" | "openai" (any OpenAI-compatible endpoint)
@@ -57,6 +97,9 @@ default_tier = "SMALL"
 connect_timeout = "5s"
 # Model calls in flight across all tiers and matches (a local Ollama serialises requests).
 max_concurrency = 4
+# Model calls one match may have in flight (<= max_concurrency), so one match cannot hold
+# every slot.
+max_concurrency_per_match = 2
 max_response_bytes = 1048576
 retry_backoff = "250ms"
 # Prompt budget in estimated tokens (0 disables it).
@@ -95,9 +138,40 @@ commit_backoff = "100ms"
 commit_backoff_max = "2s"
 replay_cache_frames = 512
 replay_concurrency = 2
+# Replay folds one client (principal, else address) may have queued or running.
+replay_folds_per_client = 1
+# Per-principal quotas (the creator of a match): matches RUNNING at once, unfinished matches,
+# and LLM seats across those unfinished matches.
+max_running_per_principal = 4
+max_unfinished_per_principal = 16
+max_llm_seats_per_principal = 16
+# CREATED/LOBBY/PAUSED matches untouched for this long are archived ("0s" = never).
+idle_archive_after = "7days"
 
 [tiles]
 cache_capacity = 4096
+# Tile generations queued or running at once; a miss beyond it is 503 + Retry-After.
+max_pending_generations = 256
+busy_retry_after = "1s"
+
+[rate_limit]
+# Per-client-address token buckets (the address is the TCP peer, or X-Forwarded-For when the
+# peer is one of server.trusted_proxies). Health probes and /metrics are exempt.
+enabled = true
+requests_per_second = 30
+burst = 120
+# Tiles, system details and static assets: many small cacheable requests per view.
+tile_requests_per_second = 300
+tile_burst = 1200
+# Addresses tracked at once; a full table recycles its least recently seen bucket.
+max_keys = 100000
+
+[metrics]
+# /metrics is NOT served unless one of these is set.
+# A separate listener serving only GET /metrics:
+# bind = "127.0.0.1:9464"
+# Or: serve it on the main listener to requests carrying "Authorization: Bearer <token>".
+# token = "..."
 
 [log]
 # "json" | "pretty"
@@ -115,3 +189,10 @@ session_queue_capacity = 256
 max_consecutive_drops = 256
 inbound_frames_per_second = 20
 inbound_burst = 100
+# A session that sends nothing (no frame, heart-beat or WebSocket pong) for this long is
+# closed, whatever heart-beat it negotiated.
+idle_timeout = "60s"
+max_sessions_per_ip = 32
+max_sessions_per_principal = 16
+# Anonymous spectators share a pool smaller than max_sessions.
+max_anonymous_sessions = 8000

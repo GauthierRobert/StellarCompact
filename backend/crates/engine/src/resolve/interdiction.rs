@@ -5,7 +5,9 @@ use std::borrow::Borrow;
 use crate::action::{Action, BlockadeTarget};
 use crate::config::BalanceProfile;
 use crate::rng::{SaltDomain, rng};
-use crate::state::{FactionId, GameState, PhysicalResource, ResourceBundle, RouteId, RouteStatus};
+use crate::state::{
+    FactionId, GameState, PhysicalResource, ResourceBundle, RouteId, RouteStatus, marks,
+};
 
 use super::SubmittedAction;
 use super::event::PublicEvent;
@@ -26,7 +28,8 @@ use super::routes;
 ///   cargo list; the roll is one draw seeded by `(gameSeed, tick, routeId)`.
 ///   The haul moves from the route's owner to the raider through the ledger,
 ///   capped at what the owner still has uncommitted this tick, and a
-///   [`PublicEvent::RouteRaided`] is emitted.
+///   [`PublicEvent::RouteRaided`] is emitted. A route raided less than
+///   `routes.raidCooldownTicks` ago is escorted: the raid does nothing.
 pub fn resolve(
     state: &mut GameState,
     slice: &[impl Borrow<SubmittedAction>],
@@ -105,7 +108,7 @@ fn resolve_blockade(
     reason = "one raid plus the shared step context"
 )]
 fn resolve_raid(
-    state: &GameState,
+    state: &mut GameState,
     actor: &FactionId,
     route_id: &RouteId,
     game_seed: i64,
@@ -128,6 +131,18 @@ fn resolve_raid(
     if max_fraction <= 0.0 || route.volume <= 0.0 || cargo.is_empty() {
         return;
     }
+    // A route that was just raided is escorted: no further raid lands on it
+    // for `routes.raidCooldownTicks`.
+    let cooldown = i64::from(profile.routes.raid_cooldown_ticks);
+    let mark = marks::raid(route_id);
+    if cooldown > 0
+        && state
+            .marks
+            .get(&mark)
+            .is_some_and(|last| tick.saturating_sub(*last) < cooldown)
+    {
+        return;
+    }
     let mut roll = rng(
         game_seed,
         tick,
@@ -147,10 +162,14 @@ fn resolve_raid(
         .factions
         .get(&route.owner)
         .map_or(ResourceBundle::ZERO, |f| f.stockpiles);
-    ledger.transfer(&route.owner, victim_stock, actor, haul);
+    let victim = route.owner.clone();
+    ledger.transfer(&victim, victim_stock, actor, haul);
+    if cooldown > 0 {
+        state.marks.insert(mark, tick);
+    }
     events.push(PublicEvent::RouteRaided {
         raider: actor.clone(),
-        victim: route.owner.clone(),
+        victim,
         tick,
     });
 }

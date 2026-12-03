@@ -173,24 +173,20 @@ impl AppStateBuilder {
     /// [`ConfigError`] when the settings do not validate.
     pub fn build(self) -> Result<AppState, ConfigError> {
         self.settings.validate()?;
-        let secret = self
-            .settings
-            .auth
-            .effective_secret()
-            .ok_or_else(|| ConfigError::Invalid("auth.jwt_secret is required".to_owned()))?;
         let clock = self.clock.unwrap_or_else(|| Arc::new(SystemClock));
-        let jwt = Arc::new(JwtService::new(
-            &secret,
-            self.settings.auth.issuer.clone(),
-            self.settings.auth.ttl,
+        let jwt = Arc::new(JwtService::from_settings(
+            &self.settings.auth,
             clock.clone(),
-        ));
+        )?);
         let stomp = &self.settings.stomp;
         let hub = Hub::new(HubConfig {
             session_queue_capacity: stomp.session_queue_capacity,
             max_consecutive_drops: stomp.max_consecutive_drops,
             max_sessions: stomp.max_sessions,
             max_subscriptions: stomp.max_subscriptions,
+            max_sessions_per_ip: stomp.max_sessions_per_ip,
+            max_sessions_per_principal: stomp.max_sessions_per_principal,
+            max_anonymous_sessions: stomp.max_anonymous_sessions,
         });
         let ownership = self
             .ownership
@@ -223,9 +219,10 @@ impl AppStateBuilder {
                 DefaultSubscriptionPolicy::new(lookup),
             ))
         });
-        let tiles = self
-            .tiles
-            .unwrap_or_else(|| TileCache::new(settings.tiles.cache_capacity));
+        let tiles = self.tiles.unwrap_or_else(|| {
+            TileCache::new(settings.tiles.cache_capacity)
+                .with_max_pending(settings.tiles.max_pending_generations)
+        });
         Ok(AppState {
             tiles,
             active_systems: self

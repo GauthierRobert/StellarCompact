@@ -167,18 +167,23 @@ export const DITHER_MIN_SPAN_CELLS = 40;
  * its lattice point, so the sample is visibly a grid. At that scale a pixel
  * spans hundreds of cells and a single star's position carries no information,
  * so each star is displaced by a stable, id-seeded offset of up to half a
- * lattice stride (kept inside the tile). Tiles at or below
- * DITHER_MIN_SPAN_CELLS are returned untouched: from there down every star is
- * drawn exactly where the catalog puts it, all the way to the star lists.
+ * lattice stride (kept inside the tile). Tiles whose lattice samples every
+ * cell (span ≤ REP_GRID: the last aggregate level) are returned untouched, and
+ * star lists never pass through here: there every star is exactly where the
+ * catalog puts it. Tiles wider than DITHER_MIN_SPAN_CELLS additionally get
+ * population styling (see below).
  */
 export function ditherRepresentatives(
   stars: readonly RenderStar[],
   bbox: TileBbox,
 ): readonly RenderStar[] {
   const side = bbox.maxX - bbox.minX;
-  if (stars.length === 0 || side / CATALOG_CONSTANTS.CELL_SIZE <= DITHER_MIN_SPAN_CELLS) {
-    return stars;
+  const spanCells = side / CATALOG_CONSTANTS.CELL_SIZE;
+  if (stars.length === 0 || spanCells <= REP_GRID) {
+    return stars; // every cell is sampled: nothing to de-grid
   }
+  // Population styling only where a point no longer stands for itself.
+  const styled = spanCells > DITHER_MIN_SPAN_CELLS;
   const stride = side / REP_GRID;
   const hi = side * (1 - 1e-9);
   const n = stars.length;
@@ -189,6 +194,12 @@ export function ditherRepresentatives(
     const w = (Math.imul(st.id ^ 0x2545f491, 0x27d4eb2f) >>> 0) / 4294967296;
     const dx = Math.min(hi, Math.max(0, st.x - bbox.minX + (u - 0.5) * stride));
     const dy = Math.min(hi, Math.max(0, st.y - bbox.minY + (v - 0.5) * stride));
+    if (!styled) {
+      // Two or three levels above the star lists the lattice skips only every
+      // second or third cell: nudge by at most half a stride (≤ 62 units) to
+      // break the cell columns, and keep the star's own attributes.
+      return { ...st, x: bbox.minX + dx, y: bbox.minY + dy };
+    }
     // Population styling. The tile lists its sample brightest-first, so every
     // representative is a near-identical luminous star and the field reads as
     // uniform white dots. Each drawn point stands for millions of stars here,

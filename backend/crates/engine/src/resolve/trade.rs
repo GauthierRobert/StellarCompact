@@ -231,7 +231,19 @@ pub fn accept(
     state.trade_offers.remove(offer_id);
     // Only an exchange earns standing; a one-sided gift is a tribute.
     if !jmath::is_zero_bundle(offer.give) && !jmath::is_zero_bundle(offer.receive) {
-        let (gain, cap) = (cfg.reputation_gain_per_trade, cfg.reputation_gain_cap);
+        // Standing follows the size of the deal: a trade whose smaller leg
+        // is under `reputationFullValue` earns in proportion, so reputation
+        // cannot be farmed with token exchanges.
+        let size = jmath::min(physical_total(offer.give), physical_total(offer.receive));
+        let share = if cfg.reputation_full_value > 0.0 {
+            jmath::min(1.0, size / cfg.reputation_full_value)
+        } else {
+            1.0
+        };
+        let (gain, cap) = (
+            cfg.reputation_gain_per_trade * share,
+            cfg.reputation_gain_cap,
+        );
         adjust_reputation(state, &offer.from, gain, cap);
         adjust_reputation(state, actor, gain, cap);
     }
@@ -393,6 +405,11 @@ pub fn place_order(
             status: OrderStatus::Open,
         },
     );
+}
+
+/// The physical units a bundle carries (Influence is not tradeable).
+fn physical_total(bundle: ResourceBundle) -> f64 {
+    bundle.energy + bundle.minerals + bundle.food + bundle.tech
 }
 
 fn adjust_reputation(state: &mut GameState, id: &FactionId, delta: f64, cap: f64) {

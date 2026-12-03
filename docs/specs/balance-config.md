@@ -144,6 +144,14 @@ balanceProfile:
 **Home placement (E2-04, + E10-05 starting-economy floor).** A pure function of `(gameSeed, lane graph, homePlacement config)` chooses one home system per faction such that (a) every pair of homes is at least `minSeparationHops` lane hops apart, and (b) the chosen homes' neighbourhood-quality scores — colonisable build capacity + habitable cradles + resource accessibility within `neighbourhoodHops` hops — all fall inside a band of width `qualityToleranceFraction × maxChosenQuality`, so no faction is gifted a runaway start. **E10-05 layers a starting-economy floor on the candidate set** (3-agent-sim F4: the sim dealt a 1-planet home against a 7-planet home — a 7× gap from the seed alone): before quality scoring, a cradle candidate is admitted only if its OWN system carries `>= minHomePlanetCount` planets AND its aggregate base biome yield (summed over its planets, across all four resources) is `>= minHomeBiomeYield`. A starved home is therefore filtered out of the pool, so it can be neither the high-quality anchor nor a band member — the floor bounds the *absolute* economic floor while `qualityToleranceFraction` continues to bound the *relative* spread. If the galaxy cannot satisfy the request (too few cradle candidates **clearing the floor**, or no separated+balanced set exists) placement fails deterministically rather than cramming factions together or dealing a starved start. The authoritative numbers live here; the framework-free `galaxy` module receives them via a mirror `HomePlacementConfig` (it cannot depend on the engine).
 
 ### Economic-victory reachability (E10-05 / 3-agent-sim F6)
+
+> **Superseded for `small-default` by the measured pass (game-design 08 §10).** Economic is now that
+> profile's *alternate* condition (`victory.alternate`), with `influenceTarget = 1500`,
+> `orTopForTicks = 100`, `orTopMinShare = 0.5`, and Influence weighted towards territory
+> (`perCapitalSystem = 2`, `perTradeVolume = 0.25`): a 10-system faction accrues about 25 / tick
+> (ceiling `25 / 0.02 = 1250`), so the target itself needs territory *and* a prestige economy, and
+> most Influence wins come from the lead (750 held as strict leader for 100 ticks). The numbers
+> below are the record of the earlier passes.
 The 3-agent sim observed all factions converging to Influence ≈ 49 against an `economic.influenceTarget` of 1000 — a ~20× gap, because a do-nothing 1-capital faction's Influence asymptotes at `perCapitalSystem / decayRate` (small-default: `1.0 / 0.02 = 50`). That is **by design**: ECONOMIC is the *prestige/specialist* win, not the idle baseline. The fix is to make the target the explicit **ceiling of a documented expansion+monument+trade build**, verified against the `A/d` identity (a steady per-tick accrual `A` against decay `d` converges to `A/d`).
 
 - **small-default** retuned to `influenceTarget = 700` (was 1000), `orTopForTicks` unchanged (40). Documented path that reaches it: a committed prestige faction holding ~5 owned systems (`5 × 1.0 = 5`), 2 active Monuments (`2 × 3.0 = 6`), ~6 units of owned active-route trade volume (`6 × 0.5 = 3`) and ~2 active treaties (`2 × 0.5 = 1`) accrues `A ≈ 15/tick`, ceiling `15 / 0.02 = 750 ≥ 700`. So a single-capital faction cannot reach it (its ceiling is 50), but an expansion-plus-monuments-plus-trade specialist clears it with headroom. Note `active = DOMINATION` on small-default, so 700 is the informational/alternative line, not the primary win — but it is now internally coherent (a number a competent agent can actually walk).
@@ -239,11 +247,16 @@ trade:                                      # ProposeTrade / PlaceOrder
   offerDefaultTicks, offerMaxTicks, maxOpenOffersPerFaction
   reputationGainPerTrade, reputationGainCap, reputationPenaltyFailedDelivery
   orderDefaultTicks, maxOpenOrdersPerFaction
+  reputationFullValue: >= 0                 # smaller leg (physical units) that earns the full gain; less earns in proportion; default 0 = always full
 routes:                                     # EstablishRoute
   yieldPerVolume, maxVolume
   baseRoutesPerFaction, routesPerMarketHub  # route slots
   setupCostPerVolume, upkeepPerVolume: ResourceBundle
   partnerShare: [0,1]                       # what the partner at a foreign end also receives
+  raidCooldownTicks: >= 0                   # a raided route cannot be raided again for this long; default 0
+war:                                        # white peace
+  whitePeaceQuietTicks: >= 0                # a war with no battle or raid between its parties this long ends; default 0 = never
+  whitePeaceCeasefireTicks: >= 0            # the Ceasefire a white peace leaves behind; default 0 = none
 colonisation:
   cost: ResourceBundle                      # the first colony
   costGrowthPerSystem: >= 0                 # cost x (1 + g x (owned systems - 1)); default 0
@@ -258,6 +271,7 @@ espionage.sabotageRepairTicks               # a sabotaged building returns after
 victory.domination.holdTicks, victory.diplomatic.holdTicks, victory.wonder.holdTicks,
 kardashev.ascensionHoldTicks                # the condition must be kept this long
 victory.economic.orTopForTicks, victory.economic.orTopMinShare   # the Influence-lead variant
+victory.alternate: <VictoryKind>            # a second condition that also wins (must differ from victory.active); default none
 ```
 
 The loader range-checks each (`backend/crates/engine/src/config/`); a broken range is a load error.

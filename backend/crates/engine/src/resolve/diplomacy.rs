@@ -6,13 +6,14 @@ use std::collections::BTreeMap;
 use crate::action::Action;
 use crate::config::BalanceProfile;
 use crate::state::{
-    FactionId, GameState, ResourceBundle, Treaty, TreatyId, TreatyStatus, TreatyType,
+    FactionId, GameState, ResourceBundle, Treaty, TreatyId, TreatyStatus, TreatyType, marks,
 };
 
 use super::SubmittedAction;
 use super::event::PublicEvent;
 use super::jmath;
 use super::ledger::SpendLedger;
+use super::victory;
 
 /// Resolves the ordered diplomatic-state slice; any other action is skipped.
 ///
@@ -33,7 +34,10 @@ use super::ledger::SpendLedger;
 ///   tick (or that is not a real amount, or names an unknown recipient) does
 ///   not happen.
 ///
-/// Before the slice, the treaty ledger is swept (see [`sweep_treaties`]).
+/// Before the slice, the treaty ledger is swept (see [`sweep_treaties`]): an
+/// `ACTIVE` treaty that reaches its expiry unbroken earns every signatory
+/// `diplomacy.reputation.gainHonourTreaty`. Then wars nobody has fought for
+/// `war.whitePeaceQuietTicks` end in a white peace (see [`white_peace`]).
 pub fn resolve(
     state: &mut GameState,
     slice: &[impl Borrow<SubmittedAction>],
@@ -42,7 +46,8 @@ pub fn resolve(
     ledger: &mut SpendLedger,
     events: &mut Vec<PublicEvent>,
 ) {
-    sweep_treaties(state, tick);
+    expire_treaties(state, tick, profile.diplomacy.reputation.gain_honour_treaty);
+    white_peace(state, tick, profile, events);
     for sa in slice {
         let sa = sa.borrow();
         let actor = &sa.actor;
@@ -284,13 +289,126 @@ fn tribute(
 /// * a `PROPOSED` or `ACTIVE` treaty whose `expiresTick` has passed
 ///   becomes `EXPIRED` (and is dropped by the next tick's sweep).
 pub fn sweep_treaties(state: &mut GameState, tick: i64) {
+    expire_treaties(state, tick, 0.0);
+}
+
+/// [`sweep_treaties`], awarding `honour_gain` reputation to every signatory
+/// of an `ACTIVE` treaty that lapses: it was kept, unbroken, to its natural
+/// expiry. A proposal that lapses unanswered earns nothing.
+fn expire_treaties(state: &mut GameState, tick: i64, honour_gain: f64) {
     state
         .treaties
         .retain(|_, treaty| !matches!(treaty.status, TreatyStatus::Expired | TreatyStatus::Broken));
+    let mut honoured: Vec<FactionId> = Vec::new();
     for treaty in state.treaties.values_mut() {
         if treaty.expires_tick < tick {
+            if treaty.status == TreatyStatus::Active {
+                honoured.extend(treaty.parties.iter().cloned());
+            }
             treaty.status = TreatyStatus::Expired;
         }
+    }
+    if honour_gain > 0.0 {
+        for party in &honoured {
+            adjust_reputation(state, party, honour_gain);
+        }
+    }
+}
+
+/// White peace (`war.whitePeaceQuietTicks`, 0: off). In war order (by pair):
+///
+/// * a war one of whose parties is out of the game is left as it is (there
+///   is nobody to make peace with);
+/// * any other war with no battle and no raid between its parties for
+///   `whitePeaceQuietTicks` ticks (counted from the declaration or the last
+///   such act, see [`marks::war`]) ends: the war is removed, an open Ceasefire
+///   proposal between the two lapses, and — unless an active Ceasefire already
+///   binds them — an `ACTIVE` Ceasefire of `war.whitePeaceCeasefireTicks`
+///   ticks is recorded (`treaty:<a>:<b>:ceasefire:<tick>:peace`) and announced
+///   with `TreatySigned`.
+///
+/// Marks of wars that are over are dropped.
+pub fn white_peace(
+    state: &mut GameState,
+    tick: i64,
+    profile: &BalanceProfile,
+    events: &mut Vec<PublicEvent>,
+) {
+    let quiet = i64::from(profile.war.white_peace_quiet_ticks);
+    if quiet > 0 {
+        let wars: Vec<(FactionId, FactionId, i64)> = state
+            .wars
+            .iter()
+            .map(|war| (war.a().clone(), war.b().clone(), war.since_tick()))
+            .collect();
+        for (a, b, since) in wars {
+            if victory::is_eliminated(state, &a) || victory::is_eliminated(state, &b) {
+                continue;
+            }
+            let last = state
+                .marks
+                .get(&marks::war(&a, &b))
+                .copied()
+                .map_or(since, |fought| fought.max(since));
+            if tick.saturating_sub(last) < quiet {
+                continue;
+            }
+            state.wars.retain(|war| !war.is_between(&a, &b));
+            let mut bound = false;
+            for treaty in state.treaties.values_mut().filter(|t| {
+                t.treaty_type == TreatyType::Ceasefire && t.involves(&a) && t.involves(&b)
+            }) {
+                match treaty.status {
+                    TreatyStatus::Active => bound = true,
+                    TreatyStatus::Proposed => treaty.status = TreatyStatus::Expired,
+                    TreatyStatus::Expired | TreatyStatus::Broken => {}
+                }
+            }
+            let lasts = i64::from(profile.war.white_peace_ceasefire_ticks);
+            if bound || lasts <= 0 {
+                continue;
+            }
+            let parties = vec![a.clone(), b.clone()];
+            state.put_treaty(Treaty {
+                id: TreatyId::new(format!(
+                    "treaty:{a}:{b}:{}:{tick}:peace",
+                    TreatyType::Ceasefire.config_key()
+                )),
+                treaty_type: TreatyType::Ceasefire,
+                parties: parties.clone(),
+                terms: BTreeMap::new(),
+                signed_tick: tick,
+                expires_tick: tick.saturating_add(lasts),
+                status: TreatyStatus::Active,
+            });
+            events.push(PublicEvent::TreatySigned {
+                signatories: parties,
+                tick,
+            });
+        }
+    }
+    let live: std::collections::BTreeSet<String> = state
+        .wars
+        .iter()
+        .map(|war| marks::war(war.a(), war.b()))
+        .collect();
+    state
+        .marks
+        .retain(|key, _| !key.starts_with("war:") || live.contains(key));
+}
+
+/// Records that `x` and `y`, at war, fought on `tick` (a battle or a raid):
+/// the clock of their white peace starts again. A no-op for a pair not at
+/// war, or with white peace off.
+pub fn note_hostility(
+    state: &mut GameState,
+    x: &FactionId,
+    y: &FactionId,
+    tick: i64,
+    profile: &BalanceProfile,
+) {
+    if profile.war.white_peace_quiet_ticks > 0 && x != y && state.at_war(x, y) {
+        state.marks.insert(marks::war(x, y), tick);
     }
 }
 

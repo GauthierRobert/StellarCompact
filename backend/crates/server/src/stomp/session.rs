@@ -20,10 +20,13 @@ use tokio_util::sync::CancellationToken;
 use super::{
     authz::{AppMessageHandler, Decision, SessionInfo, SubscriptionAuthorizer},
     frame::{Command, Decoded, Frame, Limits, decode},
-    hub::{HubSession, SubscribeError},
+    hub::{AdmissionError, HubSession, SubscribeError},
     topics::APP_PREFIX,
 };
-use crate::config::StompSettings;
+use crate::{
+    auth::{JwtError, JwtService},
+    config::StompSettings,
+};
 
 /// Server name advertised in CONNECTED.
 const SERVER_NAME: &str = "stellar-compact";
@@ -51,6 +54,7 @@ pub(crate) struct SessionDeps {
     pub(crate) authorizer: Arc<dyn SubscriptionAuthorizer>,
     pub(crate) app_messages: Arc<dyn AppMessageHandler>,
     pub(crate) shutdown: CancellationToken,
+    pub(crate) jwt: Arc<JwtService>,
 }
 
 /// Why the session loop ended.
@@ -68,6 +72,13 @@ enum End {
     ConnectTimeout,
     /// Negotiated client heart-beats stopped.
     HeartbeatTimeout,
+    /// Nothing was heard from the peer for `stomp.idle_timeout` (no heart-beats negotiated,
+    /// and the server's pings went unanswered).
+    IdleTimeout,
+    /// The CONNECT credentials did not verify.
+    Unauthorized(&'static str),
+    /// The client's session budget is spent (per principal / anonymous pool).
+    Refused(&'static str),
     /// A write did not complete within `write_timeout`.
     WriteTimeout,
     /// The server is shutting down.
@@ -85,6 +96,9 @@ impl End {
             Self::Policy(_) => "policy",
             Self::ConnectTimeout => "connect_timeout",
             Self::HeartbeatTimeout => "heartbeat_timeout",
+            Self::IdleTimeout => "idle_timeout",
+            Self::Unauthorized(_) => "unauthorized",
+            Self::Refused(_) => "refused",
             Self::WriteTimeout => "write_timeout",
             Self::Shutdown => "shutdown",
             Self::Kicked => "slow_consumer",
@@ -176,6 +190,9 @@ struct Session {
     client_heartbeat: Option<Duration>,
     read_deadline: Option<Instant>,
     server_heartbeat: Option<Interval>,
+    /// WebSocket pings sent when the client's own heart-beats do not prove liveness within
+    /// `stomp.idle_timeout`.
+    keepalive: Option<Interval>,
     wrote_since_tick: bool,
 }
 
@@ -206,6 +223,7 @@ pub(crate) async fn run(
         client_heartbeat: None,
         read_deadline: None,
         server_heartbeat: None,
+        keepalive: None,
         wrote_since_tick: false,
     };
     tracing::debug!("live-stream session opened");
@@ -238,7 +256,16 @@ impl Session {
                     return End::ConnectTimeout;
                 }
                 () = sleep_until_opt(read_deadline), if read_deadline.is_some() => {
-                    return End::HeartbeatTimeout;
+                    return if self.keepalive.is_some() {
+                        End::IdleTimeout
+                    } else {
+                        End::HeartbeatTimeout
+                    };
+                }
+                () = tick_opt(&mut self.keepalive), if self.keepalive.is_some() => {
+                    if let Err(end) = self.write_ping().await {
+                        return end;
+                    }
                 }
                 () = tick_opt(&mut self.server_heartbeat), if self.server_heartbeat.is_some() => {
                     if !self.wrote_since_tick && let Err(end) = self.write_text("\n".to_owned()).await {
@@ -276,17 +303,114 @@ impl Session {
         }
     }
 
+    /// A WebSocket ping: every conforming peer (browsers included) answers with a pong, which
+    /// counts as activity. A peer that is gone, or holds the socket without servicing it,
+    /// does not — and runs into the idle deadline.
+    async fn write_ping(&mut self) -> Result<(), End> {
+        let send = self.socket.send(Message::Ping(Bytes::new()));
+        match tokio::time::timeout(self.deps.settings.write_timeout, send).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(End::PeerGone),
+            Err(_) => Err(End::WriteTimeout),
+        }
+    }
+
     async fn write_frame(&mut self, frame: &Frame) -> Result<(), End> {
         // Server frames carry text bodies only; lossy conversion is a no-op for them.
         let text = String::from_utf8_lossy(&frame.encode()).into_owned();
         self.write_text(text).await
     }
 
-    fn touch_read(&mut self) {
-        if let Some(interval) = self.client_heartbeat {
-            // Tolerate one missed beat (2x), as the spec's "margin of error" suggests.
-            self.read_deadline = Some(Instant::now() + interval * 2);
+    /// The longest the peer may stay silent: twice its negotiated heart-beat (one missed
+    /// beat is tolerated, as the spec's "margin of error" suggests) when that proves liveness
+    /// within `stomp.idle_timeout`, else the idle timeout itself.
+    fn read_window(&self) -> (Duration, bool) {
+        let idle = self.deps.settings.idle_timeout;
+        match self.client_heartbeat {
+            Some(interval) if interval * 2 <= idle => (interval * 2, false),
+            _ => (idle, true),
         }
+    }
+
+    fn touch_read(&mut self) {
+        if self.connected {
+            self.read_deadline = Some(Instant::now() + self.read_window().0);
+        }
+    }
+
+    /// The token a CONNECT frame presents: `Authorization: Bearer <jwt>` (what the Angular
+    /// client sends) or `passcode: <jwt>` (plain STOMP clients).
+    fn connect_token(frame: &Frame) -> Result<Option<&str>, End> {
+        let bearer = frame
+            .get("Authorization")
+            .or_else(|| frame.get("authorization"));
+        if let Some(value) = bearer {
+            let token = value
+                .split_once(' ')
+                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+                .map(|(_, token)| token.trim())
+                .filter(|token| !token.is_empty())
+                .ok_or(End::Unauthorized("malformed Authorization header"))?;
+            return Ok(Some(token));
+        }
+        Ok(frame
+            .get("passcode")
+            .map(str::trim)
+            .filter(|token| !token.is_empty()))
+    }
+
+    /// Pins the session identity from the CONNECT frame (or confirms the one pinned at the
+    /// handshake) and charges the matching session budget. A presented token that does not
+    /// verify ends the session: never a silent downgrade to anonymous.
+    fn authenticate(&mut self, frame: &Frame) -> Result<(), End> {
+        let presented = match Self::connect_token(frame)? {
+            Some(token) => Some(self.deps.jwt.verify(token).map_err(|error| {
+                tracing::warn!(%error, "rejecting CONNECT: token did not verify");
+                metrics::counter!("stomp_handshakes_rejected_total", "reason" => "bad_token")
+                    .increment(1);
+                match error {
+                    JwtError::Expired => End::Unauthorized("the access token has expired"),
+                    JwtError::Invalid | JwtError::Signing => {
+                        End::Unauthorized("the access token is invalid")
+                    }
+                }
+            })?),
+            None => None,
+        };
+        let principal = match (presented, self.info.principal.take()) {
+            (Some(claims), Some(pinned)) if claims.sub != pinned => {
+                return Err(End::Unauthorized(
+                    "the CONNECT token does not match the handshake identity",
+                ));
+            }
+            (Some(claims), _) => Some(claims.sub),
+            (None, pinned) => pinned,
+        };
+        self.registration
+            .authenticate(principal.as_deref())
+            .map_err(|error| {
+                let reason = match error {
+                    AdmissionError::PerPrincipal => "per_principal",
+                    AdmissionError::AnonymousFull => "anonymous_pool",
+                    AdmissionError::Full | AdmissionError::PerIp => "capacity",
+                    AdmissionError::IdentityConflict => "identity",
+                };
+                metrics::counter!("stomp_handshakes_rejected_total", "reason" => reason)
+                    .increment(1);
+                match error {
+                    AdmissionError::PerPrincipal => {
+                        End::Refused("too many live-stream sessions for this account")
+                    }
+                    AdmissionError::AnonymousFull
+                    | AdmissionError::Full
+                    | AdmissionError::PerIp => {
+                        End::Refused("the live stream is at capacity; sign in or retry shortly")
+                    }
+                    AdmissionError::IdentityConflict => End::Unauthorized("conflicting identities"),
+                }
+            })?;
+        self.info.principal = principal;
+        Ok(())
     }
 
     async fn on_ws_message(&mut self, message: Message) -> Result<(), End> {
@@ -356,6 +480,7 @@ impl Session {
                 .ok_or_else(|| End::Protocol("malformed heart-beat header".to_owned()))?,
             None => (0, 0),
         };
+        self.authenticate(frame)?;
         let server_ms =
             u64::try_from(self.deps.settings.heartbeat.as_millis()).unwrap_or(MAX_HEARTBEAT_MS);
         let send_interval = negotiate_interval(server_ms, client_wants);
@@ -373,6 +498,13 @@ impl Session {
 
         self.connected = true;
         self.touch_read();
+        let (window, needs_ping) = self.read_window();
+        self.keepalive = needs_ping.then(|| {
+            let period = (window / 3).max(Duration::from_millis(1));
+            let mut interval = tokio::time::interval_at(Instant::now() + period, period);
+            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            interval
+        });
         self.server_heartbeat = send_interval.map(|period| {
             let mut interval = tokio::time::interval_at(Instant::now() + period, period);
             interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -515,6 +647,11 @@ impl Session {
             )),
             End::HeartbeatTimeout => {
                 Some((Some("heart-beat timeout".to_owned()), close_code::POLICY))
+            }
+            End::IdleTimeout => Some((Some("idle timeout".to_owned()), close_code::POLICY)),
+            End::Unauthorized(message) => Some((Some((*message).to_owned()), close_code::POLICY)),
+            End::Refused(message) => {
+                Some((Some((*message).to_owned()), close_code::TRY_AGAIN_LATER))
             }
             End::Shutdown => Some((
                 Some("server shutting down".to_owned()),

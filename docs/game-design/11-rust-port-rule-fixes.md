@@ -153,13 +153,12 @@ These were examined and deliberately not changed — they are design decisions, 
 |---|---|
 | `FirstContact` is per system, not per faction pair | Event semantics, harmless |
 | A terraformer has no `buildTimes` entry (`terraformerStep` is used) | By design (E1-08) |
-| `gainHonourTreaty` is validated but never awarded | 08 §3.2: needs a designer's rule for *when* a treaty counts as honoured |
 | `DemandTribute` only announces itself; paying is the target's free choice (`Tribute`) | A demand is diplomacy, not a rule |
 | A route's `kind` is recorded but all kinds pay the same | No per-kind rule is specified |
 
 Everything else this table used to list (ship building, trading, routes, terraforming, hold
 timers, the sole survivor, the break-penalty cap, lifting blockades and sabotage, colony cost and
-growth, attrition rounding) is now implemented — §6.
+growth, attrition rounding, the honoured-treaty reward) is now implemented — §6.
 
 ## 6. Mechanics completed in Rust
 
@@ -180,15 +179,31 @@ mechanics"). Tests: `backend/crates/engine/tests/resolve_mechanics.rs` (rule by 
 | **Colonies** | `Colonize` needs the fleet in the system and `colonisation.cost x (1 + costGrowthPerSystem x (owned systems - 1))`. The colony starts with `colonisation.starterPopulation` and every planet of a fed system grows by at least `colonisation.minGrowthPerTick` until its cap. Every owned system yields `colonisation.systemBaseYield` whatever is built there; Energy, Minerals and Food *production* stops at `colonisation.storagePerSystem x owned systems` (trade, tribute and plunder are never capped). |
 | **Capture** | Winning an assault takes the system only if the fleet's attack power reaches `combat.captureMinAttackPower` (scouts and freighters cannot conquer). An owned system's population defends it: `population x combat.militiaDefensePerPop x combat.terrainDefenseMod` is added to its defence. |
 | **Treaties** | The break penalty is `penaltyBreakTreaty x enforcement weight x min(ticks remaining, diplomacy.reputation.breakPenaltyMaxTicks)`, so an open-ended treaty is no longer infinitely costly. Accepting a `CEASEFIRE` **ends the war** between its parties. |
+| **Alternate victory** | `victory.alternate` names a second condition that also wins, evaluated after the primary with its own hold (`ALTERNATE`); absent, only the primary counts. With Economic as either condition both of its rules run: the Influence target and the timed lead. See 07 §1. |
+| **Honoured treaties** | An `ACTIVE` treaty that reaches its `expiresTick` unbroken gives every signatory `diplomacy.reputation.gainHonourTreaty`, once, on the tick it lapses. A proposal that lapses unanswered, a declined one and a broken treaty give nothing. (An open-ended treaty never expires, so it is never "honoured to term".) |
+| **White peace** | A war in which neither side has fought the other — no battle, no raid — for `war.whitePeaceQuietTicks` ticks (counted from the declaration or the last such act; 0: never) ends by itself at the start of the diplomatic step: the war is removed, an open Ceasefire proposal between the two lapses, and unless an active Ceasefire already binds them one is recorded for `war.whitePeaceCeasefireTicks` ticks (`treaty:<a>:<b>:ceasefire:<tick>:peace`) and announced with `TreatySigned`. It binds like any Ceasefire (no `DeclareWar` until it is broken or lapses) and, kept to its end, is an honoured treaty. A war with an eliminated faction is left alone. |
+| **Raid escorts** | A raid that lands puts the route under escort: further raids on that route do nothing for `routes.raidCooldownTicks` ticks (0: a route can be raided every tick). One raid, one `RouteRaided`. |
+| **Standing from trade** | The reputation a completed directed trade earns is `trade.reputationGainPerTrade x min(1, smaller leg / trade.reputationFullValue)`, the legs measured in summed physical units (0: the full gain whatever the size). Token exchanges no longer farm reputation. |
 | **Sabotage** | A sabotaged building is back in service after `espionage.sabotageRepairTicks` ticks (0: never). |
 | **Attrition** | A stack loses `floor(count x deficitAttritionRate)` ships per deficit tick, and the fractional remainder is a seeded roll (gameSeed, tick, fleet) — a one-ship fleet no longer dies on the first deficit tick. |
 | **Elimination** | A faction with no system is eliminated when it has just lost its last one (its fleets are disbanded) or when it has no fleet left either: a nomad faction that never settled plays on while it has ships. |
 
 New `PublicEvent` kinds: `RouteBlockaded`, `TradeCompleted`, `PlanetTerraformed`,
 `VictoryImminent`. New action: `PlaceOrder`. New `GameState` fields are `#[serde(default)]`: a state
-recorded before them loads unchanged.
+recorded before them loads unchanged. The last five rows of the table (alternate victory to
+standing from trade) added no event kind, no action and no view field; they added the profile keys
+they name, the hold key `ALTERNATE`, and one state field, `marks` — the last tick two factions at
+war fought (`war:<a>|<b>`) and the last tick a route was raided (`raid:<routeId>`), swept every
+tick, omitted from the JSON form and the canonical hash while empty. A profile without the new
+keys plays as before (no alternate, no white peace, no escort, flat trade standing); only the
+honoured-treaty reward applies to every profile, because `gainHonourTreaty` was always there.
 
 ## 7. Effect on the recorded fixtures
+
+The honoured-treaty reward moved the four differential fixtures from the first tick a treaty lapses
+(their embedded profiles carry `gainHonourTreaty`); the balance pass of 08 §10 moved everything
+played on the shipped profiles. All of it was re-blessed into the Rust-golden sidecars; no JVM
+recording was touched.
 
 The Java-recorded fixtures are kept as **inputs**; where the fixed engine produces different
 outputs, the expected outputs now live in Rust-golden sidecars. See

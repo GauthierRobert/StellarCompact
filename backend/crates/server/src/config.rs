@@ -96,13 +96,18 @@ pub struct Settings {
     pub stomp: StompSettings,
     /// Match service limits (running cap, creation rate, tick-interval bounds, retries).
     pub matches: MatchSettings,
+    /// Per-client HTTP request rate limits.
+    pub rate_limit: RateLimitSettings,
+    /// Where (and whether) `/metrics` is served.
+    pub metrics: MetricsSettings,
 }
 
 /// `server.*`
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerSettings {
-    /// Listen address.
+    /// Listen address. Loopback by default; a deployment sets it (the container image sets
+    /// `0.0.0.0:8080`).
     pub bind: SocketAddr,
     /// Exact origins allowed by CORS; `"*"` allows any origin; empty disables CORS.
     pub cors_allowed_origins: Vec<String>,
@@ -116,18 +121,65 @@ pub struct ServerSettings {
     /// How long shutdown waits for in-flight requests and live sessions to drain.
     #[serde(with = "humantime_serde")]
     pub shutdown_grace: Duration,
+    /// Reverse proxies whose `X-Forwarded-For` is honoured: exact IPs or CIDR blocks
+    /// (`10.0.0.0/8`). Empty (the default) ⇒ the header is never read and the client address
+    /// is always the TCP peer.
+    pub trusted_proxies: Vec<String>,
+    /// Set when TLS is terminated in front of this server (a proxy or load balancer): enables
+    /// `Strict-Transport-Security`. Never sent otherwise.
+    pub tls_terminated: bool,
+    /// `max-age` of `Strict-Transport-Security` (only with `tls_terminated`).
+    #[serde(with = "humantime_serde")]
+    pub hsts_max_age: Duration,
+    /// Sends a `Content-Security-Policy` with the SPA and every other response.
+    pub csp_enabled: bool,
+    /// Extra `connect-src` sources of the SPA policy (e.g. an API or WebSocket origin that is
+    /// not the page's own). The page's own origin, `ws://` and `wss://` forms included, is
+    /// always allowed.
+    pub csp_connect_src: Vec<String>,
 }
 
 impl Default for ServerSettings {
     fn default() -> Self {
         Self {
-            bind: SocketAddr::from(([0, 0, 0, 0], 8080)),
+            bind: SocketAddr::from(([127, 0, 0, 1], 8080)),
             cors_allowed_origins: Vec::new(),
             static_dir: None,
             request_timeout: Duration::from_secs(30),
             max_body_bytes: 1024 * 1024,
             shutdown_grace: Duration::from_secs(10),
+            trusted_proxies: Vec::new(),
+            tls_terminated: false,
+            hsts_max_age: Duration::from_secs(365 * 24 * 60 * 60),
+            csp_enabled: true,
+            csp_connect_src: Vec::new(),
         }
+    }
+}
+
+/// The signature algorithm access tokens must carry. It is selected by configuration only:
+/// a token's own `alg` header never chooses the verification path (no algorithm confusion).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum JwtAlgorithm {
+    /// HMAC-SHA256 with the shared `auth.jwt_secret` (the default; the server can mint).
+    #[serde(rename = "HS256", alias = "hs256")]
+    Hs256,
+    /// RSA PKCS#1 v1.5 with SHA-256, verified with a configured public key / JWKS.
+    #[serde(rename = "RS256", alias = "rs256")]
+    Rs256,
+    /// ECDSA P-256 with SHA-256, verified with a configured public key / JWKS.
+    #[serde(rename = "ES256", alias = "es256")]
+    Es256,
+    /// Ed25519, verified with a configured public key / JWKS.
+    #[serde(rename = "EdDSA", alias = "eddsa", alias = "EDDSA")]
+    EdDsa,
+}
+
+impl JwtAlgorithm {
+    /// Whether tokens are verified with a public key (issued by an external identity provider).
+    #[must_use]
+    pub const fn is_asymmetric(self) -> bool {
+        !matches!(self, Self::Hs256)
     }
 }
 
@@ -135,8 +187,32 @@ impl Default for ServerSettings {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AuthSettings {
-    /// HS256 signing secret. Required (≥ 32 bytes, not the dev placeholder) unless `dev_login`.
+    /// HS256 signing secret. Required (≥ 32 bytes, not the dev placeholder) unless `dev_login`
+    /// or an asymmetric `algorithm`.
     pub jwt_secret: Option<Secret>,
+    /// Signature algorithm of accepted tokens: `HS256` (default), `RS256`, `ES256`, `EdDSA`.
+    pub algorithm: JwtAlgorithm,
+    /// PEM public key (SPKI `BEGIN PUBLIC KEY`) verifying externally issued tokens.
+    pub public_key_pem: Option<String>,
+    /// Path of a PEM public key file (read once at boot).
+    pub public_key_file: Option<PathBuf>,
+    /// Path of a JWKS document (the issuer's published key set, read once at boot).
+    pub jwks_file: Option<PathBuf>,
+    /// URL of the issuer's JWKS document (fetched at boot and every `jwks_refresh`).
+    pub jwks_url: Option<String>,
+    /// How often `jwks_url` is fetched again.
+    #[serde(with = "humantime_serde")]
+    pub jwks_refresh: Duration,
+    /// `aud` a token must carry (checked only when set).
+    pub audience: Option<String>,
+    /// The claim that names the principal (`sub` by default; e.g. `preferred_username`).
+    pub principal_claim: String,
+    /// Principals with the operator role: may prebake tiles and control matches that have no
+    /// creator (the demo match). Only a verified token grants it.
+    pub admin_principals: Vec<String>,
+    /// Allows `dev_login` on a listener that is not loopback-only. Off by default: the server
+    /// refuses to boot with the password-less login reachable from other hosts.
+    pub dev_login_allow_public: bool,
     /// `iss` claim minted and required.
     pub issuer: String,
     /// Token lifetime.
@@ -155,6 +231,16 @@ impl Default for AuthSettings {
     fn default() -> Self {
         Self {
             jwt_secret: None,
+            algorithm: JwtAlgorithm::Hs256,
+            public_key_pem: None,
+            public_key_file: None,
+            jwks_file: None,
+            jwks_url: None,
+            jwks_refresh: Duration::from_secs(600),
+            audience: None,
+            principal_claim: "sub".to_owned(),
+            admin_principals: Vec::new(),
+            dev_login_allow_public: false,
             issuer: "stellar-compact-dev".to_owned(),
             ttl: Duration::from_secs(12 * 60 * 60),
             dev_login: false,
@@ -164,9 +250,13 @@ impl Default for AuthSettings {
 }
 
 impl AuthSettings {
-    /// The secret actually used for signing: the configured one, or the dev placeholder when
-    /// dev login is on. `None` means the configuration is not bootable (see
-    /// [`Settings::validate`]).
+    /// Whether `principal` holds the operator role (`auth.admin_principals`).
+    #[must_use]
+    pub fn is_admin(&self, principal: &str) -> bool {
+        self.admin_principals.iter().any(|admin| admin == principal)
+    }
+
+    /// The secret actually used for signing (HS256 only); see the type docs.
     #[must_use]
     pub fn effective_secret(&self) -> Option<Secret> {
         match &self.jwt_secret {
@@ -211,6 +301,13 @@ pub struct TickSettings {
     pub action_timeout: Duration,
     /// Negotiation rounds per tick.
     pub negotiation_rounds: u32,
+    /// Most negotiation messages one recipient's inbox holds.
+    pub inbox_max_messages: usize,
+    /// Most messages one sender may put into one recipient's inbox per tick.
+    pub inbox_max_messages_per_sender: usize,
+    /// Total text budget of one recipient's inbox, in characters (UTF-16 units). When the
+    /// senders together exceed it, each sender is trimmed to a fair share.
+    pub inbox_max_chars: usize,
 }
 
 impl Default for TickSettings {
@@ -220,6 +317,9 @@ impl Default for TickSettings {
             negotiation_timeout: Duration::from_secs(3),
             action_timeout: Duration::from_secs(8),
             negotiation_rounds: 1,
+            inbox_max_messages: 64,
+            inbox_max_messages_per_sender: 4,
+            inbox_max_chars: 4000,
         }
     }
 }
@@ -282,6 +382,9 @@ pub struct AgentSettings {
     pub connect_timeout: Duration,
     /// Maximum model calls in flight across all tiers and matches.
     pub max_concurrency: usize,
+    /// Maximum model calls one match may have in flight, so a single match can never hold
+    /// every slot of `max_concurrency`.
+    pub max_concurrency_per_match: usize,
     /// Upper bound on one provider response body, in bytes.
     pub max_response_bytes: usize,
     /// Base delay before the transport's single retry.
@@ -306,6 +409,7 @@ impl Default for AgentSettings {
             default_tier: "SMALL".to_owned(),
             connect_timeout: Duration::from_secs(5),
             max_concurrency: 4,
+            max_concurrency_per_match: 2,
             max_response_bytes: 1024 * 1024,
             retry_backoff: Duration::from_millis(250),
             prompt_max_tokens: 8192,
@@ -394,6 +498,18 @@ pub struct MatchSettings {
     pub replay_cache_frames: usize,
     /// Replay folds allowed to run at once.
     pub replay_concurrency: usize,
+    /// Replay folds one client (principal, else client address) may have queued or running.
+    pub replay_folds_per_client: usize,
+    /// Matches one principal may have `RUNNING` at once (start/resume beyond it → `429`).
+    pub max_running_per_principal: usize,
+    /// Unfinished matches (`CREATED`…`PAUSED`) one principal may have created.
+    pub max_unfinished_per_principal: usize,
+    /// `LLM` seats across the unfinished matches one principal created.
+    pub max_llm_seats_per_principal: usize,
+    /// A match that never started (`CREATED`/`LOBBY`) or sits `PAUSED` is archived after this
+    /// long without any change (`0s` = never).
+    #[serde(with = "humantime_serde")]
+    pub idle_archive_after: Duration,
 }
 
 impl Default for MatchSettings {
@@ -411,6 +527,11 @@ impl Default for MatchSettings {
             commit_backoff_max: Duration::from_secs(2),
             replay_cache_frames: 512,
             replay_concurrency: 2,
+            replay_folds_per_client: 1,
+            max_running_per_principal: 4,
+            max_unfinished_per_principal: 16,
+            max_llm_seats_per_principal: 16,
+            idle_archive_after: Duration::from_secs(7 * 24 * 60 * 60),
         }
     }
 }
@@ -450,14 +571,66 @@ impl Default for DemoSettings {
 pub struct TileSettings {
     /// Maximum cached tiles (memory is `O(capacity)`, never `O(catalog)`).
     pub cache_capacity: usize,
+    /// Most tile generations queued or running at once; a miss beyond it is `503` with
+    /// `Retry-After` instead of an unbounded backlog.
+    pub max_pending_generations: usize,
+    /// The `Retry-After` of that `503`.
+    #[serde(with = "humantime_serde")]
+    pub busy_retry_after: Duration,
 }
 
 impl Default for TileSettings {
     fn default() -> Self {
         Self {
             cache_capacity: 4096,
+            max_pending_generations: 256,
+            busy_retry_after: Duration::from_secs(1),
         }
     }
+}
+
+/// `rate_limit.*` — per-client-address token buckets in front of every route.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RateLimitSettings {
+    /// Turns the limiter on.
+    pub enabled: bool,
+    /// Sustained requests per second per client address (everything but tiles).
+    pub requests_per_second: u32,
+    /// Burst allowance per client address.
+    pub burst: u32,
+    /// Sustained tile / system-detail requests per second per client address (a map viewport
+    /// is many small cacheable requests, so this budget is much larger).
+    pub tile_requests_per_second: u32,
+    /// Tile burst allowance per client address.
+    pub tile_burst: u32,
+    /// Distinct client addresses tracked at once. Beyond it, the least recently seen bucket
+    /// is recycled — the limiter never locks everyone out because its table is full.
+    pub max_keys: usize,
+}
+
+impl Default for RateLimitSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            requests_per_second: 30,
+            burst: 120,
+            tile_requests_per_second: 300,
+            tile_burst: 1200,
+            max_keys: 100_000,
+        }
+    }
+}
+
+/// `metrics.*` — `/metrics` is **not** served unless one of these is set.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MetricsSettings {
+    /// A separate listener that serves only `GET /metrics` (e.g. `127.0.0.1:9464`).
+    pub bind: Option<SocketAddr>,
+    /// When set, `GET /metrics` on the main listener answers requests carrying
+    /// `Authorization: Bearer <token>` (and `404` for everyone else).
+    pub token: Option<Secret>,
 }
 
 /// Log output format.
@@ -517,6 +690,18 @@ pub struct StompSettings {
     pub inbound_frames_per_second: u32,
     /// Inbound frame burst allowance per session.
     pub inbound_burst: u32,
+    /// A session that sends nothing at all (no frame, heart-beat or WebSocket pong) for this
+    /// long is closed — whatever heart-beat it negotiated, `0,0` included. The server pings
+    /// sessions without client heart-beats so a live but quiet client stays connected.
+    #[serde(with = "humantime_serde")]
+    pub idle_timeout: Duration,
+    /// Maximum concurrent sessions from one client address.
+    pub max_sessions_per_ip: usize,
+    /// Maximum concurrent sessions of one authenticated principal.
+    pub max_sessions_per_principal: usize,
+    /// Maximum concurrent anonymous (spectator) sessions — a pool smaller than
+    /// `max_sessions`, so anonymous connections can never crowd out authenticated owners.
+    pub max_anonymous_sessions: usize,
 }
 
 impl Default for StompSettings {
@@ -532,6 +717,10 @@ impl Default for StompSettings {
             max_consecutive_drops: 256,
             inbound_frames_per_second: 20,
             inbound_burst: 100,
+            idle_timeout: Duration::from_secs(60),
+            max_sessions_per_ip: 32,
+            max_sessions_per_principal: 16,
+            max_anonymous_sessions: 8000,
         }
     }
 }
@@ -611,7 +800,77 @@ impl Settings {
     pub fn validate(&self) -> Result<(), ConfigError> {
         let invalid = |msg: &str| Err(ConfigError::Invalid(msg.to_owned()));
 
-        if !self.auth.dev_login {
+        if self.auth.dev_login
+            && !self.server.bind.ip().is_loopback()
+            && !self.auth.dev_login_allow_public
+        {
+            return invalid(
+                "auth.dev_login is on but server.bind is not a loopback address: anyone who can \
+                 reach the port could log in as any user. Bind to 127.0.0.1, or set \
+                 STELLAR_AUTH__DEV_LOGIN_ALLOW_PUBLIC=true if the port is not publicly reachable",
+            );
+        }
+        if self.auth.algorithm.is_asymmetric() {
+            if self.auth.dev_login {
+                return invalid(
+                    "auth.dev_login mints HS256 tokens and cannot be combined with an asymmetric \
+                     auth.algorithm",
+                );
+            }
+            let sources = [
+                self.auth.public_key_pem.is_some(),
+                self.auth.public_key_file.is_some(),
+                self.auth.jwks_file.is_some(),
+                self.auth.jwks_url.is_some(),
+            ]
+            .iter()
+            .filter(|set| **set)
+            .count();
+            if sources != 1 {
+                return invalid(
+                    "an asymmetric auth.algorithm needs exactly one key source: \
+                     auth.public_key_pem, auth.public_key_file, auth.jwks_file or auth.jwks_url",
+                );
+            }
+            if let Some(url) = &self.auth.jwks_url
+                && !(url.starts_with("https://") || url.starts_with("http://"))
+            {
+                return invalid("auth.jwks_url must be an http(s) URL");
+            }
+            if self.auth.jwks_refresh < Duration::from_secs(10) {
+                return invalid("auth.jwks_refresh must be at least 10s");
+            }
+        } else if self.auth.public_key_pem.is_some()
+            || self.auth.public_key_file.is_some()
+            || self.auth.jwks_file.is_some()
+            || self.auth.jwks_url.is_some()
+        {
+            return invalid(
+                "auth.public_key_* / auth.jwks_* are set but auth.algorithm is HS256; set \
+                 auth.algorithm to RS256, ES256 or EdDSA to verify externally issued tokens",
+            );
+        }
+        if self.auth.principal_claim.trim().is_empty() {
+            return invalid("auth.principal_claim must not be blank");
+        }
+        if self
+            .auth
+            .audience
+            .as_deref()
+            .is_some_and(|a| a.trim().is_empty())
+        {
+            return invalid("auth.audience must not be blank when set");
+        }
+        if self
+            .auth
+            .admin_principals
+            .iter()
+            .any(|p| p.trim().is_empty())
+        {
+            return invalid("auth.admin_principals must not contain a blank name");
+        }
+
+        if !self.auth.dev_login && !self.auth.algorithm.is_asymmetric() {
             let secret = self
                 .auth
                 .jwt_secret
@@ -646,6 +905,45 @@ impl Settings {
         }
         if self.server.max_body_bytes == 0 {
             return invalid("server.max_body_bytes must be greater than zero");
+        }
+        if let Some(bad) = self
+            .server
+            .trusted_proxies
+            .iter()
+            .find(|entry| entry.parse::<crate::net::IpNet>().is_err())
+        {
+            return Err(ConfigError::Invalid(format!(
+                "server.trusted_proxies: '{bad}' is not an IP address or CIDR block"
+            )));
+        }
+        if self.server.tls_terminated && self.server.hsts_max_age.is_zero() {
+            return invalid("server.hsts_max_age must be greater than zero");
+        }
+        if self.server.csp_connect_src.iter().any(|source| {
+            source.is_empty()
+                || source.bytes().any(|b| {
+                    b.is_ascii_whitespace() || b.is_ascii_control() || matches!(b, b';' | b',')
+                })
+        }) {
+            return invalid("server.csp_connect_src entries must be single CSP source expressions");
+        }
+        if self
+            .metrics
+            .token
+            .as_ref()
+            .is_some_and(|t| t.expose().len() < 16)
+        {
+            return invalid("metrics.token must be at least 16 characters long");
+        }
+        let r = &self.rate_limit;
+        if r.enabled
+            && (r.requests_per_second == 0
+                || r.burst == 0
+                || r.tile_requests_per_second == 0
+                || r.tile_burst == 0
+                || r.max_keys == 0)
+        {
+            return invalid("rate_limit.* values must all be at least 1 when rate_limit.enabled");
         }
         if self
             .server
@@ -683,6 +981,19 @@ impl Settings {
         {
             return invalid("agent.default_tier must be SMALL, MEDIUM or LARGE");
         }
+        if self.agent.max_concurrency_per_match == 0
+            || self.agent.max_concurrency_per_match > self.agent.max_concurrency
+        {
+            return invalid(
+                "agent.max_concurrency_per_match must be within 1..=agent.max_concurrency",
+            );
+        }
+        if self.tick.inbox_max_messages == 0
+            || self.tick.inbox_max_messages_per_sender == 0
+            || self.tick.inbox_max_chars == 0
+        {
+            return invalid("tick.inbox_* limits must all be at least 1");
+        }
         if self.agent.max_concurrency == 0
             || self.agent.max_response_bytes == 0
             || self.agent.max_output_tokens == 0
@@ -701,10 +1012,15 @@ impl Settings {
             || m.commit_attempts == 0
             || m.replay_cache_frames == 0
             || m.replay_concurrency == 0
+            || m.replay_folds_per_client == 0
+            || m.max_running_per_principal == 0
+            || m.max_unfinished_per_principal == 0
+            || m.max_llm_seats_per_principal == 0
         {
             return invalid(
                 "matches.max_running, create_per_minute, memory_store_max_games, \
-                 commit_attempts, replay_cache_frames and replay_concurrency must be at least 1",
+                 commit_attempts, replay_cache_frames, replay_concurrency, \
+                 replay_folds_per_client and the per-principal caps must be at least 1",
             );
         }
         if m.min_tick_interval.is_zero() || m.min_tick_interval > m.max_tick_interval {
@@ -713,8 +1029,10 @@ impl Settings {
                  matches.max_tick_interval",
             );
         }
-        if self.tiles.cache_capacity == 0 {
-            return invalid("tiles.cache_capacity must be at least 1");
+        if self.tiles.cache_capacity == 0 || self.tiles.max_pending_generations == 0 {
+            return invalid(
+                "tiles.cache_capacity and tiles.max_pending_generations must be at least 1",
+            );
         }
         let s = &self.stomp;
         if s.max_frame_bytes < 1024 {
@@ -726,12 +1044,16 @@ impl Settings {
             || s.max_consecutive_drops == 0
             || s.inbound_frames_per_second == 0
             || s.inbound_burst == 0
+            || s.max_sessions_per_ip == 0
+            || s.max_sessions_per_principal == 0
+            || s.max_anonymous_sessions == 0
         {
             return invalid("stomp.* limits must all be at least 1");
         }
-        if s.connect_timeout.is_zero() || s.write_timeout.is_zero() {
+        if s.connect_timeout.is_zero() || s.write_timeout.is_zero() || s.idle_timeout.is_zero() {
             return invalid(
-                "stomp.connect_timeout and stomp.write_timeout must be greater than zero",
+                "stomp.connect_timeout, stomp.write_timeout and stomp.idle_timeout must be \
+                 greater than zero",
             );
         }
         Ok(())
@@ -753,7 +1075,7 @@ mod tests {
     #[test]
     fn defaults_are_as_documented() {
         let s = Settings::default();
-        assert_eq!(s.server.bind.to_string(), "0.0.0.0:8080");
+        assert_eq!(s.server.bind.to_string(), "127.0.0.1:8080");
         assert!(s.server.cors_allowed_origins.is_empty());
         assert_eq!(s.auth.ttl, Duration::from_secs(12 * 3600));
         assert!(!s.auth.dev_login);
@@ -825,6 +1147,7 @@ mod tests {
 
     fn with_auth(dev_login: bool, secret: Option<&str>) -> Settings {
         let mut s = Settings::default();
+        s.server.bind = SocketAddr::from(([127, 0, 0, 1], 8080));
         s.auth.dev_login = dev_login;
         s.auth.jwt_secret = secret.map(Secret::new);
         s

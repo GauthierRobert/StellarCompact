@@ -20,8 +20,9 @@
 use std::{
     collections::HashMap,
     fmt,
+    net::IpAddr,
     sync::{
-        Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicU32, AtomicU64, Ordering},
     },
 };
@@ -43,6 +44,13 @@ pub struct HubConfig {
     pub max_sessions: usize,
     /// Maximum subscriptions per session.
     pub max_subscriptions: usize,
+    /// Maximum concurrent sessions per client address (IPv6: per /64).
+    pub max_sessions_per_ip: usize,
+    /// Maximum concurrent sessions per verified principal.
+    pub max_sessions_per_principal: usize,
+    /// Maximum concurrent anonymous sessions (a pool smaller than `max_sessions`, so
+    /// anonymous spectators can never crowd out signed-in players).
+    pub max_anonymous_sessions: usize,
 }
 
 impl Default for HubConfig {
@@ -52,6 +60,9 @@ impl Default for HubConfig {
             max_consecutive_drops: 256,
             max_sessions: 10_000,
             max_subscriptions: 64,
+            max_sessions_per_ip: usize::MAX,
+            max_sessions_per_principal: usize::MAX,
+            max_anonymous_sessions: usize::MAX,
         }
     }
 }
@@ -122,15 +133,34 @@ impl Outbound {
     }
 }
 
+/// Who a session turned out to be; fixed once, at the handshake or at STOMP CONNECT.
+#[derive(Debug)]
+enum Identity {
+    Anonymous,
+    Principal(Arc<str>),
+}
+
 struct SessionShared {
     id: u64,
-    principal: Option<Arc<str>>,
+    /// Unset until the session is admitted as someone ([`HubSession::authenticate`]).
+    identity: OnceLock<Identity>,
+    /// The accounted client address, if the session came over a real connection.
+    ip: Option<IpAddr>,
     tx: mpsc::Sender<Outbound>,
     consecutive_drops: AtomicU32,
     kick: CancellationToken,
     kick_reason: OnceLock<KickReason>,
     /// The match the session was opened for; scopes user-queue delivery.
     scope: Option<Arc<str>>,
+}
+
+impl SessionShared {
+    fn principal(&self) -> Option<&str> {
+        match self.identity.get() {
+            Some(Identity::Principal(name)) => Some(name),
+            Some(Identity::Anonymous) | None => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -148,8 +178,17 @@ struct Routes {
     users: HashMap<String, HashMap<String, Vec<Subscriber>>>,
 }
 
+/// Per-client session accounting (admission control).
+#[derive(Default)]
+struct Accounts {
+    per_ip: HashMap<IpAddr, usize>,
+    per_principal: HashMap<Arc<str>, usize>,
+    anonymous: usize,
+}
+
 struct Inner {
     config: HubConfig,
+    accounts: Mutex<Accounts>,
     routes: RwLock<Routes>,
     next_session_id: AtomicU64,
     next_message_id: AtomicU64,
@@ -180,6 +219,26 @@ impl fmt::Debug for Hub {
 #[error("the live-stream session limit is reached")]
 pub struct HubFull;
 
+/// A session was refused admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AdmissionError {
+    /// `max_sessions` sessions are already registered.
+    #[error("the live-stream session limit is reached")]
+    Full,
+    /// The client address already holds `max_sessions_per_ip` sessions.
+    #[error("too many live-stream sessions from this address")]
+    PerIp,
+    /// The principal already holds `max_sessions_per_principal` sessions.
+    #[error("too many live-stream sessions for this account")]
+    PerPrincipal,
+    /// The anonymous pool (`max_anonymous_sessions`) is full.
+    #[error("the anonymous live-stream pool is full")]
+    AnonymousFull,
+    /// The session already has a different identity.
+    #[error("the session is already authenticated as someone else")]
+    IdentityConflict,
+}
+
 /// A subscription could not be created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SubscribeError {
@@ -201,6 +260,7 @@ impl Hub {
         Self {
             inner: Arc::new(Inner {
                 config,
+                accounts: Mutex::new(Accounts::default()),
                 routes: RwLock::new(Routes::default()),
                 next_session_id: AtomicU64::new(1),
                 next_message_id: AtomicU64::new(1),
@@ -250,18 +310,61 @@ impl Hub {
         principal: Option<&str>,
         scope: Option<&str>,
     ) -> Result<HubSession, HubFull> {
-        let max = self.inner.config.max_sessions as u64;
+        let session = self.admit(None, scope).map_err(|_| HubFull)?;
+        session.authenticate(principal).map_err(|_| HubFull)?;
+        Ok(session)
+    }
+
+    fn accounts(&self) -> std::sync::MutexGuard<'_, Accounts> {
         self.inner
+            .accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Admits a connection that has not said who it is yet (the WebSocket is up, STOMP
+    /// CONNECT is still to come). It counts against `max_sessions` and, when `ip` is known,
+    /// against `max_sessions_per_ip`; [`HubSession::authenticate`] then places it in the
+    /// principal's or the anonymous budget. Until then it cannot subscribe to a user queue.
+    ///
+    /// # Errors
+    /// [`AdmissionError::Full`] or [`AdmissionError::PerIp`].
+    pub fn admit(
+        &self,
+        ip: Option<IpAddr>,
+        scope: Option<&str>,
+    ) -> Result<HubSession, AdmissionError> {
+        let max = self.inner.config.max_sessions as u64;
+        if let Some(ip) = ip {
+            let mut accounts = self.accounts();
+            let held = accounts.per_ip.entry(ip).or_insert(0);
+            if *held >= self.inner.config.max_sessions_per_ip {
+                if *held == 0 {
+                    accounts.per_ip.remove(&ip);
+                }
+                return Err(AdmissionError::PerIp);
+            }
+            *held += 1;
+        }
+        if self
+            .inner
             .sessions
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < max).then_some(n + 1)
             })
-            .map_err(|_| HubFull)?;
+            .is_err()
+        {
+            if let Some(ip) = ip {
+                release(&mut self.accounts().per_ip, &ip);
+            }
+            return Err(AdmissionError::Full);
+        }
         self.publish_gauges();
         let (tx, rx) = mpsc::channel(self.inner.config.session_queue_capacity.max(1));
         let shared = Arc::new(SessionShared {
             id: self.inner.next_session_id.fetch_add(1, Ordering::Relaxed),
-            principal: principal.map(Arc::from),
+            identity: OnceLock::new(),
+            ip,
             tx,
             consecutive_drops: AtomicU32::new(0),
             kick: CancellationToken::new(),
@@ -475,6 +578,17 @@ impl Hub {
     }
 }
 
+/// Decrements a per-key session count, dropping the entry at zero (the table stays bounded
+/// by the live sessions).
+fn release<K: std::hash::Hash + Eq>(table: &mut HashMap<K, usize>, key: &K) {
+    if let Some(count) = table.get_mut(key) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            table.remove(key);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Route {
     Topic(String),
@@ -495,7 +609,7 @@ impl fmt::Debug for HubSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HubSession")
             .field("id", &self.shared.id)
-            .field("principal", &self.shared.principal)
+            .field("principal", &self.shared.principal())
             .field("subscriptions", &self.subscriptions.len())
             .finish()
     }
@@ -508,10 +622,59 @@ impl HubSession {
         self.shared.id
     }
 
-    /// The verified principal this session was registered with.
+    /// The verified principal of this session (`None` while unauthenticated or anonymous).
     #[must_use]
     pub fn principal(&self) -> Option<&str> {
-        self.shared.principal.as_deref()
+        self.shared.principal()
+    }
+
+    /// Whether the session has been admitted as a principal or as an anonymous spectator.
+    #[must_use]
+    pub fn is_authenticated(&self) -> bool {
+        self.shared.identity.get().is_some()
+    }
+
+    /// Fixes who this session is — `principal` MUST be a verified identity, `None` an
+    /// anonymous spectator — and charges the matching budget. Idempotent for the same
+    /// identity; the identity can never change afterwards.
+    ///
+    /// # Errors
+    /// [`AdmissionError::PerPrincipal`] / [`AdmissionError::AnonymousFull`] when the budget is
+    /// spent; [`AdmissionError::IdentityConflict`] when the session already is someone else.
+    pub fn authenticate(&self, principal: Option<&str>) -> Result<(), AdmissionError> {
+        let config = self.hub.inner.config;
+        let mut accounts = self.hub.accounts();
+        if let Some(current) = self.shared.identity.get() {
+            return match (current, principal) {
+                (Identity::Anonymous, None) => Ok(()),
+                (Identity::Principal(name), Some(wanted)) if &**name == wanted => Ok(()),
+                _ => Err(AdmissionError::IdentityConflict),
+            };
+        }
+        let identity = match principal {
+            Some(name) => {
+                let name: Arc<str> = Arc::from(name);
+                let held = accounts.per_principal.entry(name.clone()).or_insert(0);
+                if *held >= config.max_sessions_per_principal {
+                    if *held == 0 {
+                        accounts.per_principal.remove(&name);
+                    }
+                    return Err(AdmissionError::PerPrincipal);
+                }
+                *held += 1;
+                Identity::Principal(name)
+            }
+            None => {
+                if accounts.anonymous >= config.max_anonymous_sessions {
+                    return Err(AdmissionError::AnonymousFull);
+                }
+                accounts.anonymous += 1;
+                Identity::Anonymous
+            }
+        };
+        // Set under the accounts lock: exactly one caller charges and sets.
+        let _ = self.shared.identity.set(identity);
+        Ok(())
     }
 
     /// Number of live subscriptions.
@@ -544,11 +707,7 @@ impl HubSession {
             .filter(|rest| rest.starts_with('/'));
         let route = match user_relative {
             Some(relative) => {
-                let principal = self
-                    .shared
-                    .principal
-                    .as_deref()
-                    .ok_or(SubscribeError::NoPrincipal)?;
+                let principal = self.shared.principal().ok_or(SubscribeError::NoPrincipal)?;
                 self.hub
                     .routes_mut()
                     .users
@@ -606,7 +765,7 @@ impl HubSession {
                 }
             }
             Route::User(relative) => {
-                let Some(principal) = self.shared.principal.as_deref() else {
+                let Some(principal) = self.shared.principal() else {
                     return;
                 };
                 if let Some(destinations) = routes.users.get_mut(principal) {
@@ -656,6 +815,19 @@ impl Drop for HubSession {
             .subscriptions
             .fetch_sub(count, Ordering::Relaxed);
         self.hub.inner.sessions.fetch_sub(1, Ordering::Relaxed);
+        {
+            let mut accounts = self.hub.accounts();
+            if let Some(ip) = &self.shared.ip {
+                release(&mut accounts.per_ip, ip);
+            }
+            match self.shared.identity.get() {
+                Some(Identity::Principal(name)) => release(&mut accounts.per_principal, name),
+                Some(Identity::Anonymous) => {
+                    accounts.anonymous = accounts.anonymous.saturating_sub(1);
+                }
+                None => {}
+            }
+        }
         self.hub.publish_gauges();
     }
 }
@@ -670,6 +842,7 @@ mod tests {
             max_consecutive_drops: max_drops,
             max_sessions: 4,
             max_subscriptions: 3,
+            ..HubConfig::default()
         })
     }
 
@@ -870,6 +1043,99 @@ mod tests {
             Err(SubscribeError::LimitReached)
         );
         assert_eq!(a.subscription_count(), 3);
+    }
+
+    #[test]
+    fn admission_is_bounded_per_address_per_principal_and_for_anonymous_sessions() {
+        let hub = Hub::new(HubConfig {
+            max_sessions: 100,
+            max_sessions_per_ip: 2,
+            max_sessions_per_principal: 2,
+            max_anonymous_sessions: 3,
+            ..HubConfig::default()
+        });
+        let ip = |last: u8| Some(IpAddr::from([203, 0, 113, last]));
+
+        // One address cannot hold more than its share, authenticated or not.
+        let a1 = hub.admit(ip(1), None).unwrap();
+        let _a2 = hub.admit(ip(1), None).unwrap();
+        assert_eq!(hub.admit(ip(1), None).err(), Some(AdmissionError::PerIp));
+        assert!(
+            hub.admit(ip(2), None).is_ok(),
+            "other addresses are unaffected"
+        );
+        drop(a1);
+        let a3 = hub.admit(ip(1), None).expect("the share returns on drop");
+
+        // One principal cannot hold more than its share, whatever the address.
+        let alice: Vec<_> = (10..12)
+            .map(|i| {
+                let session = hub.admit(ip(i), None).unwrap();
+                session.authenticate(Some("alice")).unwrap();
+                session
+            })
+            .collect();
+        let third = hub.admit(ip(12), None).unwrap();
+        assert_eq!(
+            third.authenticate(Some("alice")),
+            Err(AdmissionError::PerPrincipal)
+        );
+        assert!(!third.is_authenticated());
+        third.authenticate(Some("bob")).expect("another principal");
+
+        // The anonymous pool is separate and smaller: filling it never blocks a sign-in.
+        let anonymous: Vec<_> = (20..23)
+            .map(|i| {
+                let session = hub.admit(ip(i), None).unwrap();
+                session.authenticate(None).unwrap();
+                session
+            })
+            .collect();
+        let overflow = hub.admit(ip(23), None).unwrap();
+        assert_eq!(
+            overflow.authenticate(None),
+            Err(AdmissionError::AnonymousFull)
+        );
+        overflow
+            .authenticate(Some("carol"))
+            .expect("signed-in still fits");
+        drop(anonymous);
+        a3.authenticate(None).expect("the pool drains on drop");
+
+        // An identity is fixed once.
+        assert_eq!(alice[0].authenticate(Some("alice")), Ok(()));
+        assert_eq!(
+            alice[0].authenticate(Some("mallory")),
+            Err(AdmissionError::IdentityConflict)
+        );
+        assert_eq!(
+            alice[0].authenticate(None),
+            Err(AdmissionError::IdentityConflict)
+        );
+        assert_eq!(alice[0].principal(), Some("alice"));
+
+        drop((alice, third, overflow, a3, _a2));
+        let accounts = hub.accounts();
+        assert_eq!(accounts.anonymous, 0);
+        assert!(
+            accounts.per_principal.is_empty(),
+            "no entry outlives its sessions"
+        );
+    }
+
+    #[test]
+    fn an_unauthenticated_session_cannot_reach_a_user_queue() {
+        let hub = hub(8, 4);
+        let mut pending = hub.admit(None, Some("g")).unwrap();
+        assert_eq!(
+            pending.subscribe("1", "/user/queue/faction/f/view"),
+            Err(SubscribeError::NoPrincipal)
+        );
+        pending.authenticate(Some("alice")).unwrap();
+        pending
+            .subscribe("1", "/user/queue/faction/f/view")
+            .unwrap();
+        assert!(hub.has_user_subscriber("alice", "/queue/faction/f/view"));
     }
 
     #[test]

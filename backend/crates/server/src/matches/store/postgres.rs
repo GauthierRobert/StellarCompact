@@ -1,6 +1,7 @@
 //! [`MatchStore`] over PostgreSQL (the `stellar-persistence` repositories).
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use stellar_engine::state::GameStatus;
 use stellar_persistence::{
     Conflict, Database, Error as DbError, FactionConfigRepository, FactionConfigUpsert,
@@ -164,6 +165,25 @@ impl MatchStore for PostgresStore {
         limit: u32,
     ) -> StoreResult<Vec<GameSummary>> {
         self.games.list_resumable(after, limit).await.map_err(map)
+    }
+
+    async fn unfinished_created_by(
+        &self,
+        principal: &str,
+        limit: u32,
+    ) -> StoreResult<Vec<GameSummary>> {
+        self.games
+            .list_unfinished_by_creator(principal, limit)
+            .await
+            .map_err(map)
+    }
+
+    async fn list_idle(&self, before: DateTime<Utc>, limit: u32) -> StoreResult<Vec<GameSummary>> {
+        self.games.list_idle(before, limit).await.map_err(map)
+    }
+
+    async fn delete_match(&self, id: Uuid) -> StoreResult<()> {
+        self.games.delete(id).await.map_err(map)
     }
 
     async fn update_status(

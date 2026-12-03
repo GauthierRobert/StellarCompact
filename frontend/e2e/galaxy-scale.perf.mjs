@@ -19,6 +19,7 @@
  *   zoom-out            back out to the whole galaxy (placeholder path)
  *   zoom-core           whole galaxy -> one star near the core
  *   pan-core-stars      long pan through the dense core at star-list zoom
+ *   zoom-home           whole galaxy -> the match's home system (fog lifted there)
  *   pan-aggregate       long pan at an aggregate-only zoom
  *
  * Recorded: frame time p50/p95/p99/max per phase (requestAnimationFrame
@@ -287,7 +288,7 @@ async function flyThrough(shapeName) {
    * zoom with the cursor on the point until star lists resolve, re-aim at the
    * nearest REAL star seen in the tiles, then zoom to the deepest level on it.
    */
-  async function diveTo(label, wx, wy) {
+  async function diveTo(label, wx, wy, fixedStar = null) {
     let c = await cam();
     let at = toScreen(c, wx, wy);
     at = { x: at.x + canvasBox.x, y: at.y + canvasBox.y };
@@ -312,7 +313,7 @@ async function flyThrough(shapeName) {
     // 2) re-aim at the nearest real star and finish the dive on it.
     c = await cam();
     const here = { x: c.x + (at.x - canvasBox.x - c.cssWidth / 2) / c.scale, y: c.y + (at.y - canvasBox.y - c.cssHeight / 2) / c.scale };
-    const star = nearestStar(here.x, here.y);
+    const star = fixedStar ?? nearestStar(here.x, here.y);
     if (!star) throw new Error(`${label}: no star seen near the target`);
     // Cursor-anchored zoom eases, so the anchor is good to a few pixels per
     // step — at the deepest zoom the whole screen is a fraction of a world
@@ -374,6 +375,15 @@ async function flyThrough(shapeName) {
   await pan(-520, 140, 6);
   await shot('core-star-list-after-pan');
 
+  // The playable region: the only place the fog-of-war veil is lifted at system
+  // zoom, so this is the dive that shows a resolved, lit system at max zoom.
+  await phase('zoom-home');
+  await zoomTo(0, centre);
+  await centreOn(0, 0);
+  const overlay = await api(`/api/galaxy/${game.gameId}/overlay?bbox=${-geo.rMax},${-geo.rMax},${geo.rMax},${geo.rMax}&sinceTick=0`);
+  const homeSys = overlay.systems.find((x) => x.owner) ?? overlay.systems[0];
+  const home = await diveTo('home', homeSys.x, homeSys.y, { x: homeSys.x, y: homeSys.y });
+
   await phase('pan-aggregate');
   await zoomTo(Math.max(1, Math.min(zStars - 3, zMax * 0.25)), centre);
   await pan(480, -120, 6);
@@ -412,6 +422,7 @@ async function flyThrough(shapeName) {
     seconds: r1((Date.now() - t0) / 1000),
     rim,
     core,
+    home,
     shots,
     errors,
     series,
@@ -426,7 +437,7 @@ async function flyThrough(shapeName) {
   if (net.maxOpen > MAX_IN_FLIGHT) fail.push(`${net.maxOpen} tile requests in flight`);
   if (net.tileFailed > 0) fail.push(`${net.tileFailed} tile requests failed`);
   // The star the dive was anchored on must still be under the cursor at max zoom.
-  for (const [n, d] of [['rim', rim], ['core', core]]) {
+  for (const [n, d] of [['rim', rim], ['core', core], ['home', home]]) {
     if (Math.hypot(d.starScreen.x - d.cursor.x, d.starScreen.y - d.cursor.y) > 24) fail.push(`${n}: star drifted off the zoom anchor`);
   }
   result.violations = fail;

@@ -92,15 +92,57 @@ pub struct ReplayCache {
     lru: Mutex<Lru>,
     capacity: usize,
     folds: Semaphore,
+    /// Folds one client may have queued or running at once (`matches.replay_folds_per_client`).
+    per_client: usize,
+    in_flight: Mutex<HashMap<String, usize>>,
+}
+
+/// One client's claim on a fold; released on drop.
+struct FoldSlot<'a> {
+    cache: &'a ReplayCache,
+    client: String,
+}
+
+impl Drop for FoldSlot<'_> {
+    fn drop(&mut self) {
+        let mut in_flight = self
+            .cache
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = in_flight.get_mut(&self.client) {
+            *count -= 1;
+            if *count == 0 {
+                in_flight.remove(&self.client);
+            }
+        }
+    }
 }
 
 impl ReplayCache {
-    pub(super) fn new(capacity: usize, concurrency: usize) -> Self {
+    pub(super) fn new(capacity: usize, concurrency: usize, per_client: usize) -> Self {
         Self {
             lru: Mutex::new(Lru::default()),
             capacity: capacity.max(1),
             folds: Semaphore::new(concurrency.max(1)),
+            per_client: per_client.max(1),
+            in_flight: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Claims a fold for `client`, or `None` when it already holds its share: one client can
+    /// then never occupy every fold permit (or the whole queue for them).
+    fn claim(&self, client: &str) -> Option<FoldSlot<'_>> {
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        let count = in_flight.entry(client.to_owned()).or_insert(0);
+        if *count >= self.per_client {
+            return None;
+        }
+        *count += 1;
+        Some(FoldSlot {
+            cache: self,
+            client: client.to_owned(),
+        })
     }
 
     fn get(&self, key: (Uuid, i64)) -> Option<Arc<ReplayFrameDto>> {
@@ -229,8 +271,15 @@ impl MatchService {
     ///
     /// # Errors
     /// `404` for an unknown match or an empty timeline; `503` when the fold would exceed
-    /// [`MAX_FOLD_TICKS`] or the store is unavailable; `500` when the log does not reproduce.
-    pub async fn replay_frame(&self, id: Uuid, tick: i64) -> Result<Arc<ReplayFrameDto>, ApiError> {
+    /// [`MAX_FOLD_TICKS`] or the store is unavailable; `500` when the log does not reproduce;
+    /// `429` when `client` (a principal or a client address) already has its share of
+    /// uncached folds in flight.
+    pub async fn replay_frame(
+        &self,
+        id: Uuid,
+        tick: i64,
+        client: &str,
+    ) -> Result<Arc<ReplayFrameDto>, ApiError> {
         let live = self.entry(id).await?;
         let head = self.store().get(id).await.map_err(store_error)?;
         if head.committed_ticks == 0 {
@@ -243,6 +292,11 @@ impl MatchService {
         if let Some(frame) = cache.get((id, target)) {
             return Ok(frame);
         }
+        let _slot = cache.claim(client).ok_or_else(|| {
+            ApiError::too_many_requests(
+                "too many replay frames are being computed for this client; retry shortly",
+            )
+        })?;
         let _permit = cache
             .folds
             .acquire()
@@ -342,5 +396,22 @@ impl MatchService {
                 "game {id}: tick {target} is missing from the tick log"
             )))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_client_cannot_hold_every_fold() {
+        let cache = ReplayCache::new(8, 4, 1);
+        let held = cache.claim("ip:203.0.113.9").expect("first fold");
+        assert!(cache.claim("ip:203.0.113.9").is_none(), "over its share");
+        // Another client is unaffected, and the share returns when the fold ends.
+        assert!(cache.claim("user:alice").is_some());
+        drop(held);
+        assert!(cache.claim("ip:203.0.113.9").is_some());
+        assert!(cache.in_flight.lock().expect("lock").is_empty());
     }
 }

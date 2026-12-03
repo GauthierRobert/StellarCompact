@@ -81,6 +81,9 @@ the engine itself applies a floor of consequence so that even a careless agent p
 
 ### 3.2 `gainHonourTreaty` validated but never awarded (ENGINE GAP — not config)
 
+> **Closed.** An `ACTIVE` treaty that reaches its `expiresTick` unbroken now gives every signatory
+> `gainHonourTreaty` (11 §6, "Honoured treaties"). The text below is the original finding.
+
 `diplomacy.reputation.gainHonourTreaty` (5.0 in both profiles) is required `> 0` by the
 loader and documented as "awarded for honouring a treaty **to term** (on expiry)". No
 resolver applies it: `DiplomacyResolution` only ever flips treaties to `EXPIRED` on a
@@ -99,6 +102,9 @@ ACTIVE treaty reaching `expiresTick` and credits the honour reward.
 - **No config change.**
 
 ### 3.3 `warExhaustionPerLoss` validated but not accrued (KNOWN-DEFERRED — not config)
+
+> **Partly addressed.** Exhaustion per loss is still not accrued, but a war nobody fights now ends
+> by itself (white peace, `war.whitePeaceQuietTicks`; 11 §6). The text below is the original finding.
 
 `combat.warExhaustionPerLoss` (1.0) is validated `> 0` and the `BalanceProfile.Combat`
 doc explicitly says "later cards surface it for war termination". `CombatResolution`
@@ -494,138 +500,167 @@ conservation through the audit, and a bot asked twice gives the same answer.
 | Domination fired on the first qualifying tick of a tiny map | `victory.domination` 0.55 held 20 ticks (small), 0.65 held 60 (large) |
 | Peaceful matches ran to tick 600 with nothing left to decide | `victory.hardTickLimit` 400 (small) |
 | Wars never ended | accepting a Ceasefire ends the war (rule, 11 §6) |
+| 24 of 40 small matches ran to the hard limit; peaceful and all-aggressor lineups always did | `victory.alternate` ECONOMIC (rule, 07 §1): 1,500 Influence, or the strict lead with at least 750 (`orTopMinShare` 0.5) for `orTopForTicks` 100 |
+| With the alternate, builders won on Influence while a conqueror held most of the map | Influence follows territory: `influence.perCapitalSystem` 1 → 2, `influence.perTradeVolume` 0.5 → 0.25 (small) |
+| Mixed small matches ended before tick 100 (corvette rushes, early allied blocs) | `combat.militiaDefensePerPop` 0.35 → 0.5 (small); `victory.domination.holdTicks` 20 → 50 (small) |
+| An aggressor at war stopped expanding and stalled just under the domination share | the aggressive bot keeps settling neutral systems with its non-combat fleets while at war |
+| A scripted bot proposed an `Explore` from a fleet under way (one rejection) | first contact only counts parked fleets as reach |
+| Wars only ended by Ceasefire or elimination | white peace: `war.whitePeaceQuietTicks` 40 / `whitePeaceCeasefireTicks` 30 (small), 400 / 200 (large) (rule, 11 §6) |
+| `RouteRaided` flooded the large profile's event stream (1,476 in 6 matches) | raid escorts: `routes.raidCooldownTicks` 12 (small), 40 (large) (rule, 11 §6) |
+| Reputation could be farmed with token trades | `trade.reputationFullValue` 30: standing in proportion to the smaller leg (rule, 11 §6) |
+| `gainHonourTreaty` was never awarded (§3.2) | a treaty kept to its expiry gives it to every signatory (rule, 11 §6) |
 
 ### 10.2 `small-default` — 8 lineups x 5 seeds (40 matches, 4–6 bots)
 
-| match | ticks | ended by | winner(s) | eliminated | wealth/faction | peak stockpile | rejected/proposed |
-|---|---|---|---|---|---|---|---|
-| small-default SASA seed 7 | 401 | victory | S | 1 | 12336 | 7333 | 0/2160 |
-| small-default SASA seed 99 | 143 | victory | A | 2 | 19350 | 8975 | 0/835 |
-| small-default SASA seed 20260517 | 401 | victory | A | 1 | 9434 | 5400 | 0/2291 |
-| small-default SASA seed 31337 | 98 | victory | A | 2 | 17848 | 8982 | 0/574 |
-| small-default SASA seed 424242 | 243 | victory | A | 2 | 20677 | 8979 | 0/1308 |
-| small-default ASAS seed 7 | 131 | victory | A | 2 | 22812 | 10778 | 0/768 |
-| small-default ASAS seed 99 | 401 | victory | A | 1 | 10396 | 6600 | 0/2538 |
-| small-default ASAS seed 20260517 | 312 | victory | A | 2 | 18186 | 9000 | 0/1777 |
-| small-default ASAS seed 31337 | 92 | victory | S | 1 | 7781 | 4553 | 0/563 |
-| small-default ASAS seed 424242 | 122 | victory | SS | 0 | 8909 | 4787 | 0/688 |
-| small-default SSSS seed 7 | 401 | victory | S | 0 | 12402 | 6941 | 0/1793 |
-| small-default SSSS seed 99 | 401 | victory | S | 0 | 10527 | 6922 | 0/1759 |
-| small-default SSSS seed 20260517 | 401 | victory | S | 0 | 12293 | 8052 | 0/1750 |
-| small-default SSSS seed 31337 | 401 | victory | S | 0 | 9391 | 6878 | 0/1767 |
-| small-default SSSS seed 424242 | 401 | victory | S | 0 | 12507 | 6409 | 0/1776 |
-| small-default AAAA seed 7 | 401 | victory | A | 2 | 11592 | 10818 | 0/1872 |
-| small-default AAAA seed 99 | 401 | victory | A | 1 | 7311 | 4800 | 0/1984 |
-| small-default AAAA seed 20260517 | 401 | victory | A | 2 | 15962 | 7140 | 0/2407 |
-| small-default AAAA seed 31337 | 401 | victory | A | 2 | 10603 | 7883 | 0/1903 |
-| small-default AAAA seed 424242 | 401 | victory | A | 2 | 12741 | 7229 | 0/2056 |
-| small-default SSAA seed 7 | 401 | victory | A | 0 | 8896 | 6000 | 0/2002 |
-| small-default SSAA seed 99 | 98 | victory | A | 3 | 18467 | 7153 | 0/586 |
-| small-default SSAA seed 20260517 | 401 | victory | S | 0 | 9154 | 6888 | 0/1867 |
-| small-default SSAA seed 31337 | 96 | victory | A | 2 | 12607 | 7072 | 0/581 |
-| small-default SSAA seed 424242 | 116 | victory | A | 1 | 8910 | 5882 | 0/676 |
-| small-default SASAS seed 7 | 401 | victory | S | 1 | 11620 | 7629 | 0/2632 |
-| small-default SASAS seed 99 | 102 | victory | SSS | 0 | 5932 | 3737 | 0/736 |
-| small-default SASAS seed 20260517 | 129 | victory | A | 3 | 16767 | 10176 | 0/970 |
-| small-default SASAS seed 31337 | 106 | victory | A | 3 | 19282 | 10632 | 0/776 |
-| small-default SASAS seed 424242 | 401 | victory | A | 2 | 17234 | 10511 | 0/2487 |
-| small-default AASSA seed 7 | 401 | victory | A | 2 | 14991 | 8827 | 0/2733 |
-| small-default AASSA seed 99 | 401 | victory | S | 0 | 6442 | 6595 | 0/2261 |
-| small-default AASSA seed 20260517 | 401 | victory | A | 2 | 12775 | 7474 | 0/2358 |
-| small-default AASSA seed 31337 | 401 | victory | A | 2 | 14275 | 6613 | 0/2774 |
-| small-default AASSA seed 424242 | 103 | victory | SS | 0 | 6217 | 4787 | 0/730 |
-| small-default SASASA seed 7 | 401 | victory | S | 1 | 9337 | 7218 | 0/3109 |
-| small-default SASASA seed 99 | 102 | victory | SSS | 0 | 4653 | 3597 | 0/858 |
-| small-default SASASA seed 20260517 | 401 | victory | A | 1 | 6839 | 8207 | 0/3236 |
-| small-default SASASA seed 31337 | 304 | victory | A | 3 | 16894 | 11982 | 0/2631 |
-| small-default SASASA seed 424242 | 401 | victory | S | 2 | 12983 | 8636 | 0/3129 |
+"Ended by": `domination` (the primary condition, held for its 50 ticks), `prestige` (the alternate
+Economic condition: the Influence target or the 100-tick lead), `last standing`, or `hard limit`
+(tick 400, decided on score). "Systems held" is each seat's count at the end, then the active
+systems of the map.
 
-- **Match length:** min 92 / p25 122 / median 401 / p75 401 / max 401. 16 of 40 matches end by
-  domination or last-one-standing between ticks 92 and 312; 24 run to the hard limit (tick 400) and
-  are decided on score. Every match concludes inside the 150–450 target window or earlier; the
-  early endings (ticks 92–143) are aggressor rushes on small maps and allied blocs of `S` bots
-  reaching the shared domination share.
-- **Win share by bot kind** (a shared alliance win counts once per winner): `A` 24, `S` 22.
-  All-`S` and all-`A` lineups are decided on score at the limit; in mixed lineups either kind wins.
-- **Economy:** mean final wealth per faction 4,650–22,800; peak single stockpile 3,600–12,000. It
-  grows through the match and is bounded by storage (no runaway).
-- **Wars** are sustainable and costly: 4,400 battles and 3,219 captures over 40 matches against
-  9,241 hulls ordered; 51 eliminations.
+| match | ticks | ended by | winner(s) | eliminated | systems held / active | wealth/faction | peak stockpile | rejected/proposed |
+|---|---|---|---|---|---|---|---|---|
+| small-default SASA seed 7 | 129 | domination | A | 2 | S0 A20 S2 A0/22 | 18377 | 11976 | 0/768 |
+| small-default SASA seed 99 | 188 | domination | A | 2 | S0 A15 S4 A0/19 | 18945 | 9000 | 0/1008 |
+| small-default SASA seed 20260517 | 261 | domination | A | 1 | S0 A5 S2 A12/19 | 12254 | 7800 | 0/1546 |
+| small-default SASA seed 31337 | 207 | prestige | S | 1 | S0 A5 S7 A6/18 | 11105 | 4288 | 0/1157 |
+| small-default SASA seed 424242 | 228 | prestige | A | 1 | S0 A12 S5 A7/24 | 14733 | 7789 | 0/1405 |
+| small-default ASAS seed 7 | 245 | prestige | A | 0 | A2 S1 A12 S7/22 | 10339 | 7179 | 0/1227 |
+| small-default ASAS seed 99 | 377 | domination | A | 1 | A4 S0 A11 S4/19 | 13240 | 6600 | 0/2003 |
+| small-default ASAS seed 20260517 | 326 | prestige | A | 1 | A0 S3 A10 S6/19 | 12319 | 6000 | 0/1561 |
+| small-default ASAS seed 31337 | 230 | prestige | S | 1 | A5 S0 A7 S6/18 | 11495 | 4800 | 0/1312 |
+| small-default ASAS seed 424242 | 240 | domination | A | 1 | A0 S1 A16 S7/24 | 15542 | 9581 | 0/1262 |
+| small-default SSSS seed 7 | 210 | prestige | S | 0 | S6 S7 S3 S6/22 | 10325 | 4458 | 0/1029 |
+| small-default SSSS seed 99 | 217 | prestige | S | 0 | S5 S5 S6 S3/19 | 9251 | 4530 | 0/1023 |
+| small-default SSSS seed 20260517 | 211 | prestige | S | 0 | S2 S7 S4 S6/19 | 9763 | 4992 | 0/980 |
+| small-default SSSS seed 31337 | 209 | prestige | S | 0 | S7 S2 S5 S4/18 | 8395 | 4718 | 0/999 |
+| small-default SSSS seed 424242 | 306 | prestige | S | 0 | S2 S8 S7 S7/24 | 11890 | 5744 | 0/1396 |
+| small-default AAAA seed 7 | 136 | domination | A | 0 | A3 A1 A14 A4/22 | 8673 | 8383 | 0/799 |
+| small-default AAAA seed 99 | 217 | domination | A | 1 | A5 A0 A12 A2/19 | 10968 | 7785 | 0/1295 |
+| small-default AAAA seed 20260517 | 401 | hard limit | A | 0 | A6 A4 A4 A5/19 | 8918 | 4186 | 0/2475 |
+| small-default AAAA seed 31337 | 169 | domination | A | 2 | A0 A0 A11 A7/18 | 16675 | 6600 | 0/1082 |
+| small-default AAAA seed 424242 | 174 | domination | A | 1 | A5 A0 A2 A17/24 | 15260 | 11152 | 0/1036 |
+| small-default SSAA seed 7 | 227 | prestige | A | 1 | S3 S0 A12 A6/22 | 12470 | 7192 | 0/1331 |
+| small-default SSAA seed 99 | 123 | domination | A | 2 | S1 S0 A18 A0/19 | 17486 | 10775 | 0/725 |
+| small-default SSAA seed 20260517 | 213 | prestige | S | 0 | S3 S7 A6 A3/19 | 9228 | 4914 | 0/1175 |
+| small-default SSAA seed 31337 | 131 | domination | A | 2 | S0 S0 A12 A6/18 | 16694 | 7179 | 0/862 |
+| small-default SSAA seed 424242 | 246 | prestige | A | 0 | S2 S9 A1 A12/24 | 10972 | 7200 | 0/1398 |
+| small-default SASAS seed 7 | 131 | domination | A | 2 | S0 A18 S1 A0 S6/25 | 15169 | 10776 | 0/948 |
+| small-default SASAS seed 99 | 132 | domination | SSS | 0 | S3 A4 S5 A1 S6/19 | 6125 | 4117 | 0/924 |
+| small-default SASAS seed 20260517 | 153 | domination | A | 1 | S2 A4 S0 A13 S2/21 | 9411 | 7786 | 0/1181 |
+| small-default SASAS seed 31337 | 215 | prestige | S | 1 | S0 A6 S6 A5 S4/21 | 9594 | 4096 | 0/1474 |
+| small-default SASAS seed 424242 | 197 | prestige | S | 1 | S0 A10 S5 A3 S10/29 | 12969 | 6000 | 0/1434 |
+| small-default AASSA seed 7 | 232 | prestige | A | 0 | A2 A7 S2 S4 A10/25 | 9041 | 6308 | 0/1800 |
+| small-default AASSA seed 99 | 190 | prestige | S | 1 | A1 A0 S9 S2 A7/19 | 8163 | 5397 | 0/1235 |
+| small-default AASSA seed 20260517 | 249 | prestige | S | 0 | A5 A3 S4 S5 A4/21 | 7885 | 4212 | 0/1776 |
+| small-default AASSA seed 31337 | 209 | domination | A | 2 | A4 A0 S0 S5 A12/21 | 13563 | 7200 | 0/1454 |
+| small-default AASSA seed 424242 | 206 | domination | A | 1 | A17 A0 S3 S8 A1/29 | 13417 | 10200 | 0/1396 |
+| small-default SASASA seed 7 | 206 | prestige | S | 1 | S0 A7 S3 A2 S8 A6/26 | 9284 | 4797 | 0/1750 |
+| small-default SASASA seed 99 | 132 | domination | SSS | 0 | S4 A3 S5 A1 S4 A2/19 | 4879 | 3002 | 0/1173 |
+| small-default SASASA seed 20260517 | 218 | prestige | A | 2 | S0 A7 S3 A0 S2 A13/25 | 12560 | 9330 | 0/1935 |
+| small-default SASASA seed 31337 | 401 | hard limit | A | 2 | S0 A0 S5 A9 S4 A7/25 | 11182 | 6000 | 0/3370 |
+| small-default SASASA seed 424242 | 214 | prestige | S | 0 | S2 A7 S3 A9 S6 A5/32 | 9994 | 5400 | 0/1986 |
+
+- **How matches end:** 38 of 40 (95 %) by a victory condition — 17 by domination, 21 on prestige —
+  and 2 at the hard limit (an all-`A` map split four ways, and a six-seat map where two aggressors
+  hold each other off). Before this pass it was 16 of 40, with 24 at the limit.
+- **Match length:** min 123 / p25 174 / median 211 / p75 232 / max 401. No match ends before tick
+  120: a domination share has to be held for 50 ticks, and a home's militia stops the first
+  corvette rush. The peaceful all-`S` lineups end on prestige between ticks 209 and 306.
+- **Win share by bot kind** (a shared alliance win counts once per winner): `A` 24, `S` 20 (55 % /
+  45 %). All-`S` lineups are won on Influence, all-`A` lineups by domination (one of five runs to the
+  limit); in mixed lineups
+  either kind wins, by either condition.
+- **Economy:** mean final wealth per faction 4,879–18,945; peak single stockpile
+  3,002–11,976. It grows through the match and is bounded by storage (no runaway).
+- **Wars** are sustainable and costly: 3,057 battles and 2,395 captures over 40 matches against
+  7,509 hulls ordered; 34 eliminations. A war nobody fights ends in a white peace after 40
+  quiet ticks.
 - **Rejections:** 0 of all proposed actions — the bots read the price list and never nag.
 
 ### 10.3 `large-persistent` — first 2,000 ticks of 6 matches
 
-| match | ticks | ended by | winner(s) | eliminated | wealth/faction | peak stockpile | rejected/proposed |
-|---|---|---|---|---|---|---|---|
-| large-persistent SASA seed 7 | 2000 | tick budget |  | 0 | 23117 | 49393 | 0/8861 |
-| large-persistent SASA seed 99 | 2000 | tick budget |  | 1 | 30944 | 59076 | 0/8399 |
-| large-persistent SSAA seed 7 | 2000 | tick budget |  | 0 | 23158 | 39085 | 0/8765 |
-| large-persistent SSAA seed 99 | 2000 | tick budget |  | 2 | 46913 | 43165 | 0/9019 |
-| large-persistent SASASA seed 7 | 2000 | tick budget |  | 0 | 21748 | 47320 | 0/14203 |
-| large-persistent SASASA seed 99 | 2000 | tick budget |  | 1 | 18386 | 79787 | 0/13575 |
+| match | ticks | ended by | winner(s) | eliminated | systems held / active | wealth/faction | peak stockpile | rejected/proposed |
+|---|---|---|---|---|---|---|---|---|
+| large-persistent SASA seed 7 | 2000 | tick budget |  | 0 | S3 A8 S5 A6/22 | 23117 | 49393 | 0/8861 |
+| large-persistent SASA seed 99 | 2000 | tick budget |  | 1 | S0 A2 S6 A11/19 | 30944 | 59076 | 0/8400 |
+| large-persistent SSAA seed 7 | 2000 | tick budget |  | 0 | S3 S7 A11 A1/22 | 28383 | 55423 | 0/8817 |
+| large-persistent SSAA seed 99 | 2000 | tick budget |  | 1 | S0 S2 A5 A12/19 | 31409 | 44986 | 0/8982 |
+| large-persistent SASASA seed 7 | 2000 | tick budget |  | 0 | S4 A5 S6 A6 S4 A1/26 | 21748 | 47320 | 0/14203 |
+| large-persistent SASASA seed 99 | 2000 | tick budget |  | 1 | S1 A9 S4 A3 S2 A0/19 | 18517 | 79802 | 0/13463 |
 
-None concludes in the window: the profile plays Survival to tick 5,000 by design. Wealth per
-faction stays in the tens of thousands (storage 1,500 per system), wars are rarer and slower
-(hulls take 8–30 ticks).
+None concludes in the window: the profile plays Survival to tick 5,000 by design, with no
+alternate condition. Wealth per faction stays in the tens of thousands (storage 1,500 per system),
+wars are rarer and slower (hulls take 8–30 ticks) and a war nobody fights for 400 ticks ends in a
+200-tick ceasefire.
 
 ### 10.4 Event and action histograms
 
 | Event | small (40 matches) | large (6 x 2,000 ticks) |
 |---|---|---|
 | `AllianceFormed` | 26 | 7 |
-| `BattleResolved` | 4400 | 529 |
-| `ColonyFounded` | 599 | 99 |
-| `FactionEliminated` | 51 | 4 |
-| `FirstContact` | 258 | 46 |
-| `PlanetTerraformed` | 210 | 43 |
-| `RouteBlockaded` | 109 | 23 |
-| `RouteEstablished` | 234 | 39 |
-| `RouteRaided` | 189 | 1476 |
-| `SystemCaptured` | 3219 | 442 |
-| `TechUnlocked` | 1262 | 270 |
-| `TradeCompleted` | 149 | 574 |
-| `TreatyBroken` | 14 | 0 |
-| `TreatySigned` | 252 | 49 |
-| `VictoryAchieved` | 46 | 0 |
-| `VictoryImminent` | 91 | 0 |
-| `WarDeclared` | 120 | 17 |
+| `BattleResolved` | 3057 | 487 |
+| `ColonyFounded` | 685 | 99 |
+| `FactionEliminated` | 34 | 3 |
+| `FirstContact` | 266 | 46 |
+| `PlanetTerraformed` | 221 | 43 |
+| `RouteBlockaded` | 77 | 24 |
+| `RouteEstablished` | 237 | 39 |
+| `RouteRaided` | 168 | 218 |
+| `SystemCaptured` | 2395 | 394 |
+| `TechUnlocked` | 1254 | 270 |
+| `TradeCompleted` | 128 | 271 |
+| `TreatyBroken` | 17 | 8 |
+| `TreatySigned` | 287 | 62 |
+| `VictoryAchieved` | 44 | 0 |
+| `VictoryImminent` | 49 | 0 |
+| `WarDeclared` | 123 | 26 |
 
 | Action accepted | small | large |
 |---|---|---|
-| `AcceptTrade` | 149 | 574 |
-| `AcceptTreaty` | 252 | 49 |
-| `Attack` | 4205 | 526 |
-| `Blockade` | 159 | 38 |
-| `BreakTreaty` | 14 | 0 |
-| `Build` | 14430 | 2786 |
-| `BuildFleet` | 9241 | 1324 |
-| `Colonize` | 646 | 106 |
-| `DeclareWar` | 129 | 18 |
-| `DeclineTrade` | 432 | 24 |
-| `DeclineTreaty` | 1724 | 2983 |
-| `DemandTribute` | 390 | 700 |
-| `Espionage` | 929 | 899 |
-| `EstablishRoute` | 242 | 41 |
-| `Explore` | 258 | 46 |
-| `Hold` | 27942 | 45385 |
-| `MoveFleet` | 3321 | 481 |
-| `PlaceOrder` | 72 | 28 |
-| `ProposeTrade` | 581 | 598 |
-| `ProposeTreaty` | 2152 | 3047 |
-| `Raid` | 208 | 1476 |
-| `Research` | 1323 | 279 |
-| `SendMessage` | 263 | 48 |
-| `Terraform` | 213 | 46 |
-| `Tribute` | 426 | 1320 |
+| `AcceptTrade` | 128 | 271 |
+| `AcceptTreaty` | 265 | 51 |
+| `Attack` | 2956 | 484 |
+| `Blockade` | 94 | 38 |
+| `BreakTreaty` | 17 | 8 |
+| `Build` | 16517 | 2786 |
+| `BuildFleet` | 7509 | 1258 |
+| `Colonize` | 753 | 106 |
+| `DeclareWar` | 130 | 27 |
+| `DeclineTrade` | 310 | 57 |
+| `DeclineTreaty` | 1409 | 2908 |
+| `DemandTribute` | 392 | 643 |
+| `Espionage` | 704 | 922 |
+| `EstablishRoute` | 240 | 41 |
+| `Explore` | 266 | 46 |
+| `Hold` | 15480 | 45736 |
+| `MoveFleet` | 2767 | 683 |
+| `PlaceOrder` | 41 | 32 |
+| `ProposeTrade` | 438 | 328 |
+| `ProposeTreaty` | 1796 | 2974 |
+| `Raid` | 370 | 1633 |
+| `Research` | 1313 | 280 |
+| `SendMessage` | 275 | 48 |
+| `Terraform` | 222 | 46 |
+| `Tribute` | 298 | 1320 |
 
 All 17 event kinds occur. 25 of the 26 action types occur; the exception is `WithdrawTrade`: the
 bots answer every offer on the tick after it is made, so none lingers to be withdrawn (the action
-is covered by the engine tests).
+is covered by the engine tests). `RouteRaided` in the large profile fell from 1,476 to 218: a
+raided route is escorted for `routes.raidCooldownTicks`, so the raids a parked raider keeps
+ordering mostly find nothing to take (the bots cannot see the escort and still order them).
 
 ### 10.5 Open balance questions
 
-- 60 % of small matches are decided on score at the hard limit; peaceful lineups never reach
-  Domination. A lower share, or an economic condition, would end them earlier.
-- Mixed small maps can still end before tick 100 when an aggressor's neighbour is weak.
-- Reputation can be farmed by many small trades up to `trade.reputationGainCap`.
-- `RouteRaided` dominates the large profile's event stream (a parked raider raids every 6 ticks).
+- Prestige decides more small matches than domination (21 against 17). The Influence rates were
+  re-weighted towards territory for this (`perCapitalSystem` 2, `perTradeVolume` 0.25) so that a
+  conqueror is also a prestige contender; a longer lead (`orTopForTicks`) would shift the balance
+  further towards domination at the cost of longer peaceful matches.
+- The scripted bots do not know about the alternate condition (the view's `rules.victoryCondition`
+  names the primary only) and do not react to a rival's `VictoryImminent` or Influence lead. A bot
+  — or a model — that denies the leader would make endings later and more contested.
+- The two matches that still reach the hard limit are aggressor stand-offs: every side holds too
+  little to dominate and none leads on Influence for 100 ticks running.
+- `combat.warExhaustionPerLoss` is still not accrued (§3.3); white peace is the only way a war
+  ends without a Ceasefire or an elimination.
+- The large profile was left on its numbers apart from the new rules (white peace, raid escorts,
+  trade standing by size): its Influence rates and militia are the pre-pass ones.

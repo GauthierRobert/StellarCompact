@@ -61,7 +61,7 @@ pub struct GameState {
     /// Active wars.
     #[serde(default, deserialize_with = "null_as_default")]
     pub wars: BTreeSet<WarState>,
-    /// Ships under construction, by order id. Empty collections of the three
+    /// Ships under construction, by order id. Empty collections of the
     /// fields below are omitted from the JSON form and from the canonical
     /// hash, so earlier snapshots load and hash unchanged.
     #[serde(
@@ -84,6 +84,16 @@ pub struct GameState {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub victory_holds: BTreeMap<String, VictoryHold>,
+    /// Last-occurrence ticks the rules keep, by [`marks`](super::marks) key:
+    /// the last tick two factions at war fought (`war:<a>|<b>`) and the last
+    /// tick a route was raided (`raid:<routeId>`). Swept every tick, so it is
+    /// bounded by the wars and routes in play.
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub marks: BTreeMap<String, i64>,
 }
 
 validated_serde!(GameState);
@@ -113,6 +123,9 @@ impl crate::hash::Canonical for GameState {
         }
         if !self.victory_holds.is_empty() {
             record = record.field("victoryHolds", &self.victory_holds);
+        }
+        if !self.marks.is_empty() {
+            record = record.field("marks", &self.marks);
         }
         record.finish();
     }
@@ -144,6 +157,7 @@ impl GameState {
             ship_builds: BTreeMap::new(),
             trade_offers: BTreeMap::new(),
             victory_holds: BTreeMap::new(),
+            marks: BTreeMap::new(),
         }
     }
 

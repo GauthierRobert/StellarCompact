@@ -7,17 +7,33 @@ actor in `crates/server/src/matches`.
 ## Handshake & identity
 
 The STOMP endpoint is `/ws` (raw WebSocket; subprotocols `v12.stomp`/`v11.stomp`/`v10.stomp`).
-The session identity is pinned **at the HTTP handshake**, never per-frame, and is trusted
-thereafter:
+The session identity is pinned **once per connection** — in the STOMP `CONNECT` frame (browsers)
+or at the HTTP handshake (non-browser clients) — never per later frame, and is trusted thereafter:
 
 ```
-ws://…/ws?access_token={jwt}&gameId={gameId}
+ws://…/ws?gameId={gameId}
+
+CONNECT
+accept-version:1.2
+heart-beat:10000,10000
+Authorization:Bearer {jwt}
 ```
 
-- `access_token` → a JWT from `POST /api/auth/login` (see `rest-api.md`). When present it MUST
-                verify (signature, issuer, expiry) or the upgrade is refused with **401**; its
-                `sub` becomes the session principal (owner-view routing/authorization).
-                Non-browser clients may send `Authorization: Bearer <jwt>` instead.
+- `Authorization: Bearer {jwt}` **CONNECT header** → a JWT from `POST /api/auth/login` or an
+                externally issued one (see `rest-api.md` — *Auth*). `passcode: {jwt}` is accepted
+                as an equivalent for plain STOMP clients (`login` is ignored). When present the
+                token MUST verify (signature, issuer, expiry, audience when configured) or the
+                CONNECT is answered with an `ERROR` frame and the socket is closed (`1008`) —
+                never a silent downgrade to anonymous. Its principal becomes the session
+                principal (owner-view routing/authorization) and is echoed as `user-name` in
+                `CONNECTED`.
+- `Authorization: Bearer {jwt}` **HTTP header on the upgrade** → the same, for non-browser
+                clients; a token that does not verify refuses the upgrade with **401**. If the
+                CONNECT frame then also carries a token it must name the same principal.
+- `?access_token=` → **refused with 400**. A token in the URL ends up in access logs, proxy
+                logs and browser history; it is not accepted any more (it was, in the first
+                Rust server). Nothing weaker replaces it: a token is verified exactly as before,
+                only its carrier changed.
 - no token   → anonymous spectator (public topics only).
 - `principal` → **ignored**. (It was the unauthenticated stand-in of the first implementation;
                 clients may still send it, it never grants identity.)
@@ -25,6 +41,27 @@ ws://…/ws?access_token={jwt}&gameId={gameId}
                 faction-1 in game A ≠ faction-1 in game B: a session receives owner views of
                 the match it was opened for and of no other. Must be 1–64 chars of
                 `[A-Za-z0-9_.-]` (else 400).
+
+### Admission and liveness (server config `stomp.*`)
+
+| limit | key (default) | when it is hit |
+| --- | --- | --- |
+| all sessions | `stomp.max_sessions` (10000) | upgrade refused, **503** |
+| sessions per client address (IPv6: per /64) | `stomp.max_sessions_per_ip` (32) | upgrade refused, **429** |
+| sessions per principal | `stomp.max_sessions_per_principal` (16) | `ERROR` at CONNECT, close `1013` (HTTP-header auth: upgrade refused, **429**) |
+| anonymous sessions (a pool smaller than the total, so spectators never crowd out players) | `stomp.max_anonymous_sessions` (8000) | `ERROR` at CONNECT, close `1013` |
+| no CONNECT yet | `stomp.connect_timeout` (10 s) | `ERROR`, close `1008` |
+| silence | `stomp.idle_timeout` (60 s) | `ERROR` (`idle timeout`), close `1008` |
+
+The client address is the TCP peer, or the address forwarded by a proxy listed in
+`server.trusted_proxies` (`rest-api.md` — *Client address*).
+
+**Every session has a read deadline**, heart-beats or not. A client that negotiated heart-beats
+no slower than `idle_timeout / 2` is held to twice its negotiated interval (below). Any other
+client — `heart-beat:0,0` included — is held to `stomp.idle_timeout`: the server sends a
+WebSocket **ping** every `idle_timeout / 3` and any inbound frame, heart-beat or pong counts as
+activity. Browsers and every conforming WebSocket library answer pings on their own, so a live
+client needs to do nothing; a dead, half-open or deliberately parked connection is closed.
 
 Server behaviour (Rust server, `crates/server/src/stomp`): STOMP 1.2 subset — CONNECT/STOMP,
 SUBSCRIBE, UNSUBSCRIBE, SEND (to `/app/**` only), DISCONNECT, `receipt` headers, heart-beats

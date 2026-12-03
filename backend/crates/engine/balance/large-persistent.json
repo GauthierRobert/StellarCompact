@@ -288,7 +288,8 @@
     "reputationGainCap": 25.0,
     "reputationPenaltyFailedDelivery": 3.0,
     "orderDefaultTicks": 50,
-    "maxOpenOrdersPerFaction": 8
+    "maxOpenOrdersPerFaction": 8,
+    "reputationFullValue": 30.0
   },
   "routes": {
     "yieldPerVolume": 0.5,
@@ -297,7 +298,8 @@
     "routesPerMarketHub": 2,
     "setupCostPerVolume": { "energy": 3.0, "minerals": 9.0, "food": 0.0, "tech": 0.0, "influence": 0.0 },
     "upkeepPerVolume": { "energy": 0.15, "minerals": 0.0, "food": 0.0, "tech": 0.0, "influence": 0.0 },
-    "partnerShare": 0.5
+    "partnerShare": 0.5,
+    "raidCooldownTicks": 40
   },
   "colonisation": {
     "cost": { "energy": 30.0, "minerals": 60.0, "food": 30.0, "tech": 0.0, "influence": 0.0 },
@@ -306,5 +308,9 @@
     "systemBaseYield": { "energy": 2.0, "minerals": 2.0, "food": 2.0, "tech": 0.5, "influence": 0.0 },
     "storagePerSystem": 1500.0,
     "costGrowthPerSystem": 0.25
+  },
+  "war": {
+    "whitePeaceQuietTicks": 400,
+    "whitePeaceCeasefireTicks": 200
   }
 }

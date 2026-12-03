@@ -28,6 +28,23 @@ use stellar_server::{
 use tower::ServiceExt;
 
 const NOW: u64 = 1_800_000_000;
+const METRICS_TOKEN: &str = "metrics-token-0123456789abcdef";
+
+fn with_metrics_token(settings: &mut Settings) {
+    settings.metrics.token = Some(Secret::new(METRICS_TOKEN));
+}
+
+/// A request as it arrives over a real connection from `peer` (the per-client edge only
+/// accounts requests that have a peer address).
+fn from_peer(peer: [u8; 4], request: http::request::Builder) -> Request<Body> {
+    let mut request = request.body(Body::empty()).unwrap();
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            peer, 40_000,
+        ))));
+    request
+}
 
 struct App {
     router: Router,
@@ -558,13 +575,13 @@ async fn healthz_and_readyz() {
 
 #[tokio::test]
 async fn metrics_expose_http_and_stomp_series() {
-    let app = app_with(|_| {}, extra_routes());
+    let app = app_with(with_metrics_token, extra_routes());
     app.login("alice").await;
     app.get("/api/items/41?limit=1").await;
     app.get("/api/definitely/not/here").await;
     let _session = app.state.hub.register(None).unwrap();
 
-    let metrics = app.get("/metrics").await;
+    let metrics = app.get_bearer("/metrics", METRICS_TOKEN).await;
     assert_eq!(metrics.status, StatusCode::OK);
     assert!(
         metrics
@@ -748,7 +765,7 @@ async fn cors_wildcard_and_disabled() {
 
 #[tokio::test]
 async fn responses_are_compressed_on_request() {
-    let app = app_with(|_| {}, extra_routes());
+    let app = app_with(with_metrics_token, extra_routes());
     for _ in 0..5 {
         app.get("/api/whoami").await;
     }
@@ -756,6 +773,7 @@ async fn responses_are_compressed_on_request() {
         let reply = app
             .send(
                 Request::get("/metrics")
+                    .header(header::AUTHORIZATION, format!("Bearer {METRICS_TOKEN}"))
                     .header(header::ACCEPT_ENCODING, encoding)
                     .body(Body::empty())
                     .unwrap(),
@@ -763,10 +781,256 @@ async fn responses_are_compressed_on_request() {
             .await;
         assert_eq!(reply.header("content-encoding"), Some(encoding));
     }
-    assert_eq!(app.get("/metrics").await.header("content-encoding"), None);
+    assert_eq!(
+        app.get_bearer("/metrics", METRICS_TOKEN)
+            .await
+            .header("content-encoding"),
+        None
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
+// Security review regressions (findings 8 and 9): metrics exposure, request ids, CSP/HSTS,
+// per-client request budgets.
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn metrics_are_not_public_by_default_and_take_a_token_when_configured() {
+    // Default: no token and no separate bind ⇒ the public listener has no /metrics at all.
+    let closed = app();
+    closed.get("/metrics").await.problem(StatusCode::NOT_FOUND);
+    closed
+        .get_bearer("/metrics", METRICS_TOKEN)
+        .await
+        .problem(StatusCode::NOT_FOUND);
+
+    let guarded = app_with(with_metrics_token, Router::new());
+    guarded.get("/metrics").await.problem(StatusCode::NOT_FOUND);
+    guarded
+        .get_bearer("/metrics", "metrics-token-0123456789abcdeX")
+        .await
+        .problem(StatusCode::NOT_FOUND);
+    // A user JWT is not the scrape token.
+    let user = guarded.login("alice").await.json()["token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
+    guarded
+        .get_bearer("/metrics", &user)
+        .await
+        .problem(StatusCode::NOT_FOUND);
+    assert_eq!(
+        guarded.get_bearer("/metrics", METRICS_TOKEN).await.status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn a_hostile_request_id_is_replaced_not_echoed() {
+    let app = app();
+    let long = "a".repeat(65);
+    for hostile in [
+        "has space",
+        "new\tline",
+        "<script>",
+        "semi;colon",
+        long.as_str(),
+        "",
+    ] {
+        let reply = app
+            .send(
+                Request::get("/healthz")
+                    .header("x-request-id", hostile)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        let id = reply.header("x-request-id").expect("an id");
+        assert_ne!(id, hostile);
+        assert_eq!(id.len(), 36, "replaced by a generated UUID: {hostile:?}");
+    }
+    let ok = "A-ok_id.42";
+    let reply = app
+        .send(
+            Request::get("/healthz")
+                .header("x-request-id", ok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(reply.header("x-request-id"), Some(ok));
+}
+
+#[tokio::test]
+async fn csp_and_hsts_follow_the_configuration() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("csp-site-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("index.html"), "<html>stellar</html>").unwrap();
+
+    let plain = app_with(|s| s.server.static_dir = Some(dir.clone()), Router::new());
+    let api = plain.get("/api/auth/me").await;
+    assert_eq!(
+        api.header("content-security-policy"),
+        Some("default-src 'none'; frame-ancestors 'none'")
+    );
+    assert_eq!(
+        api.header("strict-transport-security"),
+        None,
+        "no HSTS unless the deployment says TLS is terminated in front"
+    );
+    let page = plain
+        .send(
+            Request::get("/")
+                .header(header::HOST, "play.example.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    let csp = page.header("content-security-policy").expect("SPA policy");
+    for directive in [
+        "default-src 'self'",
+        "script-src 'self'",
+        "object-src 'none'",
+        "frame-ancestors 'none'",
+        "base-uri 'self'",
+    ] {
+        assert!(csp.contains(directive), "{directive} missing from {csp}");
+    }
+    assert!(!csp.contains("script-src 'self' 'unsafe"), "{csp}");
+    assert!(csp.contains("connect-src 'self'"), "{csp}");
+
+    let tls = app_with(
+        |s| {
+            s.server.tls_terminated = true;
+            s.server.hsts_max_age = Duration::from_secs(600);
+            s.server.csp_connect_src = vec!["https://llm.example.test".to_owned()];
+            s.server.static_dir = Some(dir.clone());
+        },
+        Router::new(),
+    );
+    assert_eq!(
+        tls.get("/healthz")
+            .await
+            .header("strict-transport-security"),
+        Some("max-age=600; includeSubDomains")
+    );
+    assert!(
+        tls.get("/")
+            .await
+            .header("content-security-policy")
+            .unwrap()
+            .contains("https://llm.example.test")
+    );
+
+    let off = app_with(
+        |s| {
+            s.server.csp_enabled = false;
+            s.server.static_dir = Some(dir.clone());
+        },
+        Router::new(),
+    );
+    assert_eq!(off.get("/").await.header("content-security-policy"), None);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn a_client_over_its_request_budget_gets_429_with_retry_after() {
+    let app = app_with(
+        |s| {
+            s.rate_limit.requests_per_second = 1;
+            s.rate_limit.burst = 3;
+            s.rate_limit.tile_requests_per_second = 100;
+            s.rate_limit.tile_burst = 100;
+        },
+        extra_routes(),
+    );
+    let noisy = [203, 0, 113, 7];
+    for _ in 0..3 {
+        let reply = app
+            .send(from_peer(noisy, Request::get("/api/whoami")))
+            .await;
+        assert_eq!(reply.status, StatusCode::OK);
+    }
+    let limited = app
+        .send(from_peer(noisy, Request::get("/api/whoami")))
+        .await;
+    limited.problem(StatusCode::TOO_MANY_REQUESTS);
+    let wait: u64 = limited.header("retry-after").unwrap().parse().unwrap();
+    assert!((1..=2).contains(&wait), "{wait}");
+
+    // Another client is unaffected; probes are exempt; tiles have their own, larger budget.
+    let quiet = app
+        .send(from_peer([203, 0, 113, 8], Request::get("/api/whoami")))
+        .await;
+    assert_eq!(quiet.status, StatusCode::OK);
+    for _ in 0..20 {
+        let probe = app.send(from_peer(noisy, Request::get("/healthz"))).await;
+        assert_eq!(probe.status, StatusCode::OK);
+        let tile = app
+            .send(from_peer(noisy, Request::get("/api/galaxy/1/tile/0/0/0")))
+            .await;
+        assert_eq!(tile.status, StatusCode::OK);
+    }
+
+    let disabled = app_with(|s| s.rate_limit.enabled = false, extra_routes());
+    for _ in 0..500 {
+        let reply = disabled
+            .send(from_peer(noisy, Request::get("/api/whoami")))
+            .await;
+        assert_eq!(reply.status, StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn forwarded_for_is_only_honoured_from_a_trusted_proxy() {
+    let limits = |s: &mut Settings| {
+        s.rate_limit.requests_per_second = 1;
+        s.rate_limit.burst = 2;
+    };
+    let spoof = |peer: [u8; 4], claimed: &str| {
+        from_peer(
+            peer,
+            Request::get("/api/whoami").header("x-forwarded-for", claimed),
+        )
+    };
+
+    // Not configured: the header is ignored, so rotating it buys no extra budget.
+    let direct = app_with(limits, extra_routes());
+    let mut statuses = Vec::new();
+    for i in 0..4 {
+        let reply = direct
+            .send(spoof([198, 51, 100, 1], &format!("10.9.9.{i}")))
+            .await;
+        statuses.push(reply.status);
+    }
+    assert_eq!(statuses[3], StatusCode::TOO_MANY_REQUESTS, "{statuses:?}");
+
+    // Configured: clients behind the proxy are told apart by the forwarded address…
+    let proxied = app_with(
+        |s| {
+            limits(s);
+            s.server.trusted_proxies = vec!["198.51.100.0/24".to_owned()];
+        },
+        extra_routes(),
+    );
+    for i in 0..4 {
+        let reply = proxied
+            .send(spoof([198, 51, 100, 1], &format!("203.0.113.{i}")))
+            .await;
+        assert_eq!(reply.status, StatusCode::OK);
+    }
+    // …and a peer outside the trusted range still cannot speak for anyone else.
+    let mut statuses = Vec::new();
+    for i in 0..4 {
+        let reply = proxied
+            .send(spoof([192, 0, 2, 50], &format!("203.0.113.{i}")))
+            .await;
+        statuses.push(reply.status);
+    }
+    assert_eq!(statuses[3], StatusCode::TOO_MANY_REQUESTS, "{statuses:?}");
+}
+
 // Static site with SPA fallback
 // ---------------------------------------------------------------------------------------------
 

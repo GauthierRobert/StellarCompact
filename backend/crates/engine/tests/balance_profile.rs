@@ -58,15 +58,15 @@ fn parsed_profiles_hash_like_the_reference() {
     };
     assert_eq!(
         with_jvm_key(small()),
-        "cdd68f6391418ecd4e8fbae0bc643d9a56e1cc3d8a76196d0a0f50ee261421f0"
+        "70e838aea0f4e96a7b74396cbd3639c894293ae9454a1f32275c6868d2ea437f"
     );
     assert_eq!(
         with_jvm_key(large()),
-        "349f5183f590f865e6929134f8fe93631e2a38da1b0bbc0943b4bc363134a460"
+        "d7447366c00219bccea5efb022ddb47d1c545923d201806f1c385f25d1d15038"
     );
     assert_eq!(
         sha256_hex(&small()),
-        "43dc340213635d2e0cf9a2868bd16df9ab84d47251b78cf5454ee977e5314bae"
+        "8aa6b3b2c009fc087000f645e4478a5256be35bbc1768a7a9f9f942871a8206b"
     );
 }
 
@@ -83,12 +83,17 @@ fn profiles_round_trip_through_json() {
 }
 
 #[test]
-fn profiles_load_from_a_path() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/balance/small-default.json");
-    assert_eq!(BalanceProfile::from_path(path).unwrap(), small());
-    let missing =
-        BalanceProfile::from_path(concat!(env!("CARGO_MANIFEST_DIR"), "/balance/nope.json"));
-    assert!(matches!(missing, Err(BalanceError::Io { .. })));
+fn profiles_load_from_bytes_without_the_engine_touching_the_filesystem() {
+    let bytes = include_bytes!("../balance/small-default.json");
+    assert_eq!(BalanceProfile::from_bytes(bytes).unwrap(), small());
+    assert!(matches!(
+        BalanceProfile::from_bytes(&[0xff, 0xfe, b'{']),
+        Err(BalanceError::Parse(_))
+    ));
+    assert!(matches!(
+        BalanceProfile::from_bytes(b"  "),
+        Err(BalanceError::Blank)
+    ));
 }
 
 #[test]

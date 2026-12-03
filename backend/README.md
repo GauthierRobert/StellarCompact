@@ -17,6 +17,13 @@ cargo test --workspace                      # set STELLAR_TEST_DATABASE_URL to i
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+Container image: the repository-root `Dockerfile` builds this workspace with the pinned
+toolchain (`rust-toolchain.toml`, also named in the Dockerfile's `RUST_VERSION` and in CI) into
+a distroless, non-root image together with the Angular client. Migrations
+(`crates/persistence/migrations`) are embedded in the binary; `config/default.toml` is not
+shipped because it only mirrors the built-in defaults. Build, run and production settings are
+in the "Deploy" section of `../README.md`.
+
 Test fixtures under `crates/*/tests/fixtures` include reference output recorded from the
 original Java engine; each directory's README explains their provenance.
 

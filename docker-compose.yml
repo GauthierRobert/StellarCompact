@@ -1,26 +1,28 @@
-# Stellar Compact — local stack.
+# Stellar Compact — LOCAL DEVELOPMENT stack. Not a production deployment (see README "Deploy").
 #
-#   docker compose up -d db          # just PostgreSQL (host port 5433) for `cargo run`
-#   docker compose up --build        # PostgreSQL + the server image (UI + API on :8080)
+#   docker compose up -d db                     # just PostgreSQL (host port 5433) for `cargo run`
+#   docker compose --profile app up --build     # PostgreSQL + the server image (UI + API on :8080)
 #
-# The `app` service runs in DEV mode (username-only login, demo match autostarted), so it
-# is published on the host's LOOPBACK only (127.0.0.1:8080). Dev login lets anyone who can
-# reach the port be any user: the server refuses to boot with it on a non-loopback bind
-# unless STELLAR_AUTH__DEV_LOGIN_ALLOW_PUBLIC=true — set here only because the container
-# binds 0.0.0.0 internally while the published port below stays loopback-only.
-# For a real deployment drop both DEV_LOGIN variables and either set
-# STELLAR_AUTH__JWT_SECRET (>= 32 random bytes) or configure an external issuer
-# (STELLAR_AUTH__ALGORITHM + STELLAR_AUTH__JWKS_URL, see backend/README.md).
+# The `app` service runs in DEV mode (username-only login, demo match autostarted). Dev login
+# lets anyone who can reach the port be any user, so both services are published on the host's
+# LOOPBACK only (127.0.0.1). Inside its container the server has to bind 0.0.0.0 (the image
+# default) for the published port to reach it, and the server refuses to boot with dev login
+# on a non-loopback bind unless STELLAR_AUTH__DEV_LOGIN_ALLOW_PUBLIC=true — set here only
+# because the port mapping below keeps the listener loopback-only on the host. Do not change
+# the "127.0.0.1:" prefix of the port mappings without also removing the DEV_LOGIN variables.
+#
+# Host ports can be moved with STELLAR_HTTP_PORT / STELLAR_DB_PORT (e.g. in a .env file).
+name: stellar-compact
+
 services:
   db:
     image: postgres:16-alpine
-    container_name: stellar-db
     environment:
       POSTGRES_USER: stellar
-      POSTGRES_PASSWORD: stellar
+      POSTGRES_PASSWORD: stellar # local development only
       POSTGRES_DB: stellar
     ports:
-      - "127.0.0.1:5433:5432"
+      - "127.0.0.1:${STELLAR_DB_PORT:-5433}:5432"
     volumes:
       - stellar-db-data:/var/lib/postgresql/data
     healthcheck:
@@ -32,19 +34,35 @@ services:
 
   app:
     build: .
+    image: stellar-compact:local
     profiles: ["app"]
     depends_on:
       db:
         condition: service_healthy
     environment:
+      STELLAR_SERVER__BIND: 0.0.0.0:8080
       STELLAR_DATABASE__URL: postgres://stellar:stellar@db:5432/stellar
       STELLAR_AUTH__DEV_LOGIN: "true"
       STELLAR_AUTH__DEV_LOGIN_ALLOW_PUBLIC: "true"
       STELLAR_DEMO__AUTOSTART: "true"
       # Point at an Ollama (or any OpenAI-compatible) endpoint to enable LLM seats.
       STELLAR_AGENT__BASE_URL: ${STELLAR_AGENT__BASE_URL:-http://host.docker.internal:11434}
+    extra_hosts:
+      - "host.docker.internal:host-gateway" # Linux; Docker Desktop provides it already
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${STELLAR_HTTP_PORT:-8080}:8080"
+    # The image is distroless and runs as nonroot (65532); it needs no writable filesystem.
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 15s
+    # The image's HEALTHCHECK (GET /readyz) is tightened here so `up --wait` returns quickly.
+    healthcheck:
+      test: ["CMD", "/app/healthcheck", "/readyz"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
 
 volumes:
   stellar-db-data:

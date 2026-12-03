@@ -420,7 +420,10 @@ impl Sweep {
             .map(|list| list.split(',').map(|n| n.parse().unwrap()).collect());
         let mut setups = Vec::new();
         for n in seats {
-            if only_seats.as_ref().is_some_and(|wanted| !wanted.contains(&n)) {
+            if only_seats
+                .as_ref()
+                .is_some_and(|wanted| !wanted.contains(&n))
+            {
                 continue;
             }
             for lineup in lineups(n) {
@@ -462,14 +465,11 @@ impl Sweep {
                 .collect()
         });
         played.sort_by_key(|(i, _)| *i);
-        self.matches.extend(
-            played
-                .into_iter()
-                .map(|(i, stats)| Played {
-                    setup: setups[i],
-                    stats,
-                }),
-        );
+        self.matches
+            .extend(played.into_iter().map(|(i, stats)| Played {
+                setup: setups[i],
+                stats,
+            }));
     }
 
     fn of_seats(&self, seats: usize) -> Vec<&Played> {

@@ -150,6 +150,15 @@ pub mod marks {
         format!("war:{a}|{b}")
     }
 
+    /// The ships `x` and `y` have lost to each other in their current war
+    /// (either order gives the same key): the war's exhaustion, before
+    /// `combat.warExhaustionPerLoss`.
+    #[must_use]
+    pub fn exhaustion(x: &FactionId, y: &FactionId) -> String {
+        let (a, b) = if x > y { (y, x) } else { (x, y) };
+        format!("exhaustion:{a}|{b}")
+    }
+
     /// The last tick `route` was raided.
     #[must_use]
     pub fn raid(route: &RouteId) -> String {

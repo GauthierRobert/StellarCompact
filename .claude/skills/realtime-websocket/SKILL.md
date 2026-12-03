@@ -23,6 +23,7 @@ The socket is the live spine of spectating and per-Sovereign perception. It must
 4. Scope overlay deltas to the spectator's camera bbox when provided (`/app/games/{gameId}/spectate { cameraBbox }`) to bound payload at scale.
 5. Backpressure never reaches the tick loop: a lagging client loses coalescible messages (ticks, overlay pointers, per-tick views — `Delivery::BestEffort`, the next one supersedes it); events are never silently dropped (they're the public record) — a subscriber that cannot take one (`Delivery::Reliable`) is disconnected and resyncs over REST.
 6. A tick is published only after it is committed to the match store.
+7. **Spectator delay (`spectator.delay_ticks`).** Public topics and public REST reads are served from the match's *public* snapshot (`LiveMatch::public()`), which lags the authoritative one (`authoritative()`, crate-private) by N ticks while the match is unfinished; committed ticks wait in `matches::spectator`'s queue and are released in order (`publish_released`), all at once on conclusion. Only owner-only views read the authoritative snapshot. A new public surface must read `public()` — never the store head or the authoritative snapshot — and be added to the per-surface checks in `crates/server/tests/spectator_delay.rs`.
 
 ## References
 - `docs/specs/websocket-protocol.md`, `docs/architecture/04-rust-backend.md` §4

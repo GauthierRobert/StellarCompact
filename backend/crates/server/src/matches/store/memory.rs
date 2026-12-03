@@ -23,9 +23,9 @@ use uuid::Uuid;
 
 use super::{
     CommitOutcome, EventsPage, FactionConfig, GameSummary, LoadedSnapshot, MAX_EVENTS_PAGE,
-    MAX_GAMES_PAGE, MAX_SEATS_PAGE, MAX_TICK_LOG_PAGE, MatchStore, NewMatch, ReplayBase, SeatRef,
-    SeatName, SeatWrite, SnapshotKind, StateSnapshot, StoreConflict, StoreError, StoreResult, StoredEvent,
-    TickCommitRequest, TickLogEntry,
+    MAX_GAMES_PAGE, MAX_SEATS_PAGE, MAX_TICK_LOG_PAGE, MatchStore, NewMatch, ReplayBase, SeatName,
+    SeatRef, SeatWrite, SnapshotKind, StateSnapshot, StoreConflict, StoreError, StoreResult,
+    StoredEvent, TickCommitRequest, TickLogEntry,
 };
 
 /// Most ticks one match may commit to the in-memory store. A match reaching it can no longer

@@ -460,7 +460,11 @@ async fn attach(
         None => NameChange::Keep,
         Some(Value::Null) => NameChange::Clear,
         Some(Value::String(name)) => NameChange::Set(name),
-        Some(_) => return Err(ApiError::bad_request("displayName: must be a string or null")),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "displayName: must be a string or null",
+            ));
+        }
     };
     let draft: SovereignDraft = serde_json::from_value(body).map_err(|_| invalid_body())?;
     let attached = state

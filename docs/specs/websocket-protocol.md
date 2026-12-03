@@ -108,6 +108,31 @@ match store — a tick that could not be committed is never visible on any topic
    changed in this tick (may be empty). Coalescible.
 4. the owner views — see *Security*.
 
+### Spectator delay (`spectator.delay_ticks`)
+
+With a delay of `N > 0` (server config; default `0`; `rest-api.md` — *Spectator delay*) the three
+public topics carry the match **as it was N resolved ticks ago**; the owner views do not:
+
+- A committed tick is queued instead of published. Once `N` newer ticks are committed it is
+  released, as steps 1–3 above, unchanged: its heartbeat (with the `tick` and `startedAt` it was
+  resolved with), its events in `(tick, seq)` order, its overlay pointer. The stream is therefore
+  the same stream, later — same order, same identities, no gap — and `GET …/events`, the overlay
+  and every other public REST read are at the same delayed head, so the REST back-fill of a
+  reconnecting client and the topics always agree. A subscriber that connects mid-match starts at
+  the delayed head like everyone else; there is no retained "latest" frame.
+- **Step 4 is not delayed**: an owner's `WorldView` is published right after the commit of each
+  tick, for their own seat only. Their `tick` is the authoritative one; a client that holds both an
+  owner view and the public topics must expect the public ones to be `N` ticks older.
+- Status-change heartbeats (`start`, `pause`, `resume`) are sent at once — the lifecycle is not
+  hidden — and repeat the **public** tick. A pause releases nothing.
+- **Conclusion flushes.** When the match concludes, every queued tick is released in order (each
+  with its `RUNNING` heartbeat, events and overlay pointer), ending with the concluding tick whose
+  heartbeat says `CONCLUDED`. Nothing stays hidden after the end. The same happens when an
+  unfinished match is retired (`ARCHIVED`).
+- After a restart the queue is rebuilt from the stored log before anything is served or published
+  (`startedAt` of a rebuilt heartbeat is `0`); the first frames a spectator of the new process
+  receives continue right after the public head the old process had reached.
+
 ## Messages (client → server)
 
 ```

@@ -7,7 +7,8 @@
  *   VIEWPORT=390x844 SHOTS=/tmp/shots node e2e/smoke.mjs   # also save screenshots
  *
  * Flow: lobby -> sign in -> create an invite-only match (join code shown) ->
- * brief a Sovereign (claim a seat) -> a guest claims a seat with the join code
+ * brief and name a Sovereign (claim a seat; the name shows in the standings) ->
+ * a guest claims a seat with the join code (and cannot take the same name)
  * and is offered no match controls -> start -> spectate live as the owner (ticks + public events arrive, owner
  * WorldView renders) -> empire pages -> anonymous spectator (public data only)
  * -> replay -> demo -> 404. Exits non-zero on the first failed expectation, on
@@ -25,6 +26,8 @@ const [W, H] = (process.env.VIEWPORT ?? '1440x900').split('x').map(Number);
 const SHOTS = process.env.SHOTS ?? '';
 const TAG = `${W}x${H}`;
 const USER = `smoke-${Date.now().toString(36)}`;
+/** The display name the owner gives their Sovereign (valid: letters, space, apostrophe). */
+const SOVEREIGN_NAME = "Iron Vanguard o'Vega";
 
 let step = 0;
 let lastOk = '(start)';
@@ -139,11 +142,24 @@ try {
   await shot(page, 'config-picker');
   await go(page, `/config/${gameId}`);
   await page.getByRole('radio', { name: /Warlord/ }).click();
-  await page.locator('.sc-input').first().fill('Hold the richest mineral systems in reach');
+  await page.locator('.entries .sc-input').first().fill('Hold the richest mineral systems in reach');
+  // Name the Sovereign: a bad name is refused inline, before anything is sent.
+  const nameInput = page.locator('.name-input');
+  await nameInput.fill('<b>Iron</b>');
+  await page.locator('[data-testid="name-error"]').waitFor({ timeout: 5000 });
+  expect(
+    /Only letters/.test(await page.locator('[data-testid="name-error"]').textContent()),
+    'an invalid display name is explained next to the field',
+  );
+  await shot(page, 'config-name-invalid');
+  await nameInput.fill(`  ${SOVEREIGN_NAME}  `);
+  expect((await page.locator('[data-testid="name-error"]').count()) === 0, 'a valid display name raises no error');
   await shot(page, 'config-editing');
   await page.locator('form button[type=submit]').click();
   await page.locator('.sc-notice--good').first().waitFor({ timeout: 8000 });
   expect(true, 'brief saved and seat claimed');
+  await page.locator('.side .sc-list').getByText(SOVEREIGN_NAME, { exact: true }).first().waitFor({ timeout: 8000 });
+  expect((await nameInput.inputValue()) === SOVEREIGN_NAME, 'the name is stored trimmed and shown in the seat list');
   expect((await page.locator('.code-input').count()) === 0, 'the creator is never asked for the join code');
   await noHScroll(page, 'config');
   await shot(page, 'config-saved');
@@ -162,6 +178,15 @@ try {
   expect(true, 'a wrong join code is refused with a clear message');
   await shot(guest, 'config-guest-bad-code');
   await guest.locator('.code-input').fill(joinCode);
+  // The owner's name is taken — whatever the case or the separators.
+  await guest.locator('.name-input').fill(SOVEREIGN_NAME.toUpperCase().replace(/ /g, '-'));
+  await guest.locator('[data-testid="name-error"]').waitFor({ timeout: 5000 });
+  expect(
+    /already has that name/.test(await guest.locator('[data-testid="name-error"]').textContent()),
+    'a display name another seat holds is refused',
+  );
+  await shot(guest, 'config-guest-name-taken');
+  await guest.locator('.name-input').fill('');
   await guest.locator('form button[type=submit]').click();
   await guest.locator('.sc-notice--good').first().waitFor({ timeout: 8000 });
   expect(true, 'the join code lets a guest claim a seat');
@@ -198,6 +223,24 @@ try {
   await page.locator('app-match-strip .res').first().waitFor({ state: 'attached', timeout: 15000 });
   expect(true, 'owner resource bar renders from the live WorldView');
   expect((await page.locator('app-standings-panel li').count()) === 6, 'standings list all six Sovereigns');
+  await page.locator('app-standings-panel').getByText(SOVEREIGN_NAME, { exact: true }).first().waitFor({ state: 'attached', timeout: 15000 });
+  expect(true, 'the standings show the Sovereign under its display name');
+  expect(
+    (await page.locator('app-standings-panel').getByText(/^Sovereign-\d+$/).count()) === 5,
+    'unnamed seats keep their default Sovereign-N name',
+  );
+  // The spectator-delay hint follows what the server reports for this match.
+  const delay = await page.evaluate(
+    (id) => fetch(`/api/games/${id}`).then((r) => r.json()).then((g) => Number(g.spectatorDelayTicks ?? 0)),
+    gameId,
+  );
+  const delayChip = page.locator('[data-testid="spectator-delay"]');
+  if (delay > 0) {
+    await delayChip.waitFor({ timeout: 8000 });
+    expect((await delayChip.textContent()).includes(`Delayed ${delay} tick`), `the HUD says the view is delayed ${delay} ticks`);
+  } else {
+    expect((await delayChip.count()) === 0, 'no delay hint on a live match');
+  }
   const canvasOk = await page.evaluate(() => {
     const c = document.querySelector('app-galaxy canvas');
     return c !== null && c.width > 0 && c.height > 0;
@@ -277,6 +320,8 @@ try {
   expect((await anon.locator('app-match-strip .res').count()) === 0, 'anonymous spectator sees no owner resources');
   expect((await anon.locator('app-owner-rail').count()) === 0, 'anonymous spectator sees no owner rail');
   expect(privateCalls === 0, 'anonymous spectator makes no owner-scoped requests');
+  await anon.locator('app-standings-panel').getByText(SOVEREIGN_NAME, { exact: true }).first().waitFor({ state: 'attached', timeout: 15000 });
+  expect(true, 'an anonymous spectator sees the display name in the standings');
   await anon.waitForTimeout(1500);
   await shot(anon, 'spectate-public');
   // Select a system: inspector fills from the public catalog + overlay.

@@ -13,6 +13,7 @@ use crate::state::{
 };
 
 use super::SubmittedAction;
+use super::diplomacy;
 use super::event::PublicEvent;
 use super::jmath;
 use super::movement::PendingBattle;
@@ -122,7 +123,7 @@ pub fn resolve_interception(
         battle.battle_id,
         game_seed,
         tick,
-        &profile.combat,
+        profile,
     );
     events.push(PublicEvent::BattleResolved {
         attacker: attacker_owner,
@@ -167,7 +168,7 @@ fn resolve_attack(
                 battle_id,
                 game_seed,
                 tick,
-                &profile.combat,
+                profile,
             );
             events.push(PublicEvent::BattleResolved {
                 attacker: attacker_owner,
@@ -183,7 +184,8 @@ fn resolve_attack(
 }
 
 /// One fleet-versus-fleet battle: decide the winner, then apply the winner and
-/// loser loss fractions. Both fleets must exist.
+/// loser loss fractions. Both fleets must exist. The ships the two sides lose
+/// count towards their war's exhaustion.
 fn fleet_engagement(
     state: &mut GameState,
     attacker_id: &FleetId,
@@ -191,8 +193,9 @@ fn fleet_engagement(
     battle_id: i64,
     game_seed: i64,
     tick: i64,
-    c: &Combat,
+    profile: &BalanceProfile,
 ) {
+    let c = &profile.combat;
     let (Some(attacker), Some(defender)) =
         (state.fleets.get(attacker_id), state.fleets.get(defender_id))
     else {
@@ -205,8 +208,21 @@ fn fleet_engagement(
     // Both outcomes are computed from the pre-battle fleets, attacker written first.
     let new_attacker = surviving_ships(attacker, attacker_loss);
     let new_defender = surviving_ships(defender, defender_loss);
+    let (attacker_owner, defender_owner) = (attacker.owner.clone(), defender.owner.clone());
+    let lost = ships_lost(attacker, new_attacker.as_deref())
+        .saturating_add(ships_lost(defender, new_defender.as_deref()));
     set_ships(&mut state.fleets, attacker_id, new_attacker);
     set_ships(&mut state.fleets, defender_id, new_defender);
+    diplomacy::note_losses(state, &attacker_owner, &defender_owner, lost, profile);
+}
+
+/// How many ships `fleet` loses when its ship list becomes `survivors`
+/// (`None`: it loses nothing).
+fn ships_lost(fleet: &Fleet, survivors: Option<&[Ship]>) -> i64 {
+    let count = |ships: &[Ship]| -> i64 { ships.iter().map(|s| i64::from(s.count.max(0))).sum() };
+    survivors.map_or(0, |left| {
+        count(&fleet.ships).saturating_sub(count(left)).max(0)
+    })
 }
 
 fn resolve_system_assault(
@@ -262,9 +278,24 @@ fn resolve_system_assault(
         .iter()
         .map(|g| (g.id.clone(), surviving_ships(g, defender_loss)))
         .collect();
+    // War exhaustion: the attacker's losses weigh on its war with the
+    // system's owner, each garrison fleet's on its owner's war with the
+    // attacker.
+    let attacker_lost = ships_lost(attacker, new_attacker.as_deref());
+    let mut losses: Vec<(FactionId, i64)> = garrison
+        .iter()
+        .zip(&new_garrison)
+        .map(|(g, (_, ships))| (g.owner.clone(), ships_lost(g, ships.as_deref())))
+        .collect();
+    if let Some(defender) = &defender_owner {
+        losses.push((defender.clone(), attacker_lost));
+    }
     set_ships(&mut state.fleets, attacker_id, new_attacker);
     for (id, ships) in new_garrison {
         set_ships(&mut state.fleets, &id, ships);
+    }
+    for (other, lost) in losses {
+        diplomacy::note_losses(state, &attacker_owner, &other, lost, profile);
     }
 
     if let Some(defender) = &defender_owner {

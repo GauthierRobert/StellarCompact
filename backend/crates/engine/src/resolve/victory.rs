@@ -272,10 +272,7 @@ pub fn thresholds_for(
 ) -> BTreeMap<&'static str, f64> {
     let mut thresholds = thresholds(profile, kind);
     if kind == VictoryKind::Domination {
-        thresholds.insert(
-            "systemPct",
-            profile.victory.domination.share_for(factions),
-        );
+        thresholds.insert("systemPct", profile.victory.domination.share_for(factions));
     }
     thresholds
 }

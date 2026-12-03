@@ -302,13 +302,23 @@ mod tests {
         assert_eq!(name("星際聯邦"), "星際聯邦");
         assert_eq!(name("Мир и Труд"), "Мир и Труд");
         assert_eq!(name("ａｂｃ"), "abc", "full-width forms fold (NFKC)");
-        assert_eq!(name("Red\u{00A0}Fleet"), "Red Fleet", "a no-break space is a space");
+        assert_eq!(
+            name("Red\u{00A0}Fleet"),
+            "Red Fleet",
+            "a no-break space is a space"
+        );
     }
 
     #[test]
     fn length_is_counted_in_characters_after_normalisation() {
         assert_eq!(check("ab"), Err(NameError::TooShort));
-        assert_eq!(check(" a  b "), Ok(Some(ValidName { name: "a b".into(), key: "ab".into() })));
+        assert_eq!(
+            check(" a  b "),
+            Ok(Some(ValidName {
+                name: "a b".into(),
+                key: "ab".into()
+            }))
+        );
         assert_eq!(check(""), Err(NameError::TooShort));
         assert_eq!(check("   "), Err(NameError::TooShort));
         let longest = "é".repeat(MAX_CHARS);
@@ -371,12 +381,22 @@ mod tests {
 
     #[test]
     fn reserved_words_match_whole_words_and_the_squashed_name() {
-        for hostile in ["Admin", "The ADMIN", "sys-tem", "S Y S T E M", "ａｄｍｉｎ", "аdmin"] {
+        for hostile in [
+            "Admin",
+            "The ADMIN",
+            "sys-tem",
+            "S Y S T E M",
+            "ａｄｍｉｎ",
+            "аdmin",
+        ] {
             assert_eq!(check(hostile), Err(NameError::Reserved), "{hostile:?}");
         }
         assert_eq!(name("Badminton"), "Badminton");
         assert_eq!(name("Ecosystems"), "Ecosystems");
-        assert!(validate("Admin", 1, &[]).is_ok(), "the list is configuration");
+        assert!(
+            validate("Admin", 1, &[]).is_ok(),
+            "the list is configuration"
+        );
     }
 
     #[test]
@@ -395,10 +415,18 @@ mod tests {
             "Faction 1",
             "sovereign-1 ",
         ] {
-            assert_eq!(check(hostile), Err(NameError::ImitatesDefault), "{hostile:?}");
+            assert_eq!(
+                check(hostile),
+                Err(NameError::ImitatesDefault),
+                "{hostile:?}"
+            );
         }
         // The exact own default is the only accepted spelling, and means "no custom name".
-        assert_eq!(check("Sovereign-1"), Ok(None), "a seat's own default clears the name");
+        assert_eq!(
+            check("Sovereign-1"),
+            Ok(None),
+            "a seat's own default clears the name"
+        );
         assert_eq!(validate("Sovereign-2", 2, &reserved()), Ok(None));
         assert_eq!(name("Sovereignty"), "Sovereignty");
         assert_eq!(name("Sovereign Stars"), "Sovereign Stars");

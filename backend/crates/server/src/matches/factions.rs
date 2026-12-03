@@ -384,9 +384,10 @@ impl MatchService {
         Ok(AttachedDto {
             faction_id: handle(&live.meta.game_id, &written.seat_id),
             game_id: live.meta.game_id.clone(),
-            name: written.display_name.clone().unwrap_or_else(|| {
-                names::default_name(seat_number(&live.meta, &written.seat_id))
-            }),
+            name: written
+                .display_name
+                .clone()
+                .unwrap_or_else(|| names::default_name(seat_number(&live.meta, &written.seat_id))),
             display_name: written.display_name,
             seat_id: written.seat_id,
         })
@@ -537,7 +538,12 @@ impl MatchService {
             .upsert_seat(write_of(&row, &config))
             .await
             .map_err(store_error)?;
-        Ok(view(&live.meta, &written, self.default_tier(), Some(requester)))
+        Ok(view(
+            &live.meta,
+            &written,
+            self.default_tier(),
+            Some(requester),
+        ))
     }
 
     /// The games `principal` owns a seat in, ascending by game id.

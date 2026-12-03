@@ -97,6 +97,13 @@ In this mode `POST /api/auth/login` is 404; clients present the issuer's token a
 | `STELLAR_TICK__INBOX_MAX_MESSAGES_PER_SENDER` | `4` | Messages one sender may deliver to one recipient per tick. |
 | `STELLAR_TICK__INBOX_MAX_CHARS` | `4000` | Character budget per inbox, shared fairly between senders. |
 
+### Spectators and display names (`spectator`, `names`)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `STELLAR_SPECTATOR__DELAY_TICKS` | `0` | Spectator delay: everything public about an unfinished match (summary tick, `/state`, leaderboard, factions, overlay, events, replay, the public STOMP topics) shows the match as it was this many resolved ticks ago; owner-only `WorldView`s stay live. `0` = live. Flushed when a match concludes. At most `1024`. Not persisted: after a restart the delayed view is rebuilt from the stored log, so a larger value costs up to that many re-resolved ticks per match load. Reported to clients as `GameSummary.spectatorDelayTicks`. |
+| `STELLAR_NAMES__RESERVED_WORDS` | `[admin, administrator, moderator, operator, official, system, server, engine, referee, spectator, stellar]` | Words a Sovereign display name may not contain as a whole word (or be, with separators removed); compared case-insensitively. At most 256 entries. As an environment variable: a bracketed list, e.g. `[root,staff]`. The other name rules (3–24 characters, letters/digits/space/`-`/`'`, no invisible or bidirectional characters, unique per match, no imitation of `Sovereign-N`) are fixed by the contract in `docs/specs/rest-api.md`. |
+
 ### Tiles (`tiles`) and the live stream (`stomp`)
 
 | Variable | Default | Meaning |

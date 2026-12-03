@@ -49,6 +49,11 @@ export interface GameSummary {
   readonly isCreator?: boolean;
   /** The caller may start/pause/resume it: its creator or an operator. */
   readonly canControl?: boolean;
+  /**
+   * Ticks by which everything public about this match lags its authoritative
+   * state (server `spectator.delay_ticks`); `0`/absent when it is live or over.
+   */
+  readonly spectatorDelayTicks?: number;
 }
 
 /** Per-match seat policy, fixed at creation. */

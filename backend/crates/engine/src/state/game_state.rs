@@ -84,9 +84,10 @@ pub struct GameState {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub victory_holds: BTreeMap<String, VictoryHold>,
-    /// Last-occurrence ticks the rules keep, by [`marks`](super::marks) key:
-    /// the last tick two factions at war fought (`war:<a>|<b>`) and the last
-    /// tick a route was raided (`raid:<routeId>`). Swept every tick, so it is
+    /// Small counters the rules keep, by [`marks`](super::marks) key: the last
+    /// tick two factions at war fought (`war:<a>|<b>`), the last tick a route
+    /// was raided (`raid:<routeId>`) and the ships two factions at war have
+    /// lost to each other (`exhaustion:<a>|<b>`). Swept every tick, so it is
     /// bounded by the wars and routes in play.
     #[serde(
         default,

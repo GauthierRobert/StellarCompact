@@ -64,7 +64,17 @@ async fn migration_applies_cleanly_and_is_idempotent() {
         .fetch_one(t.db.pool())
         .await
         .unwrap();
-    assert_eq!(applied, 1);
+    // 0001 (the schema) and 0002 (Sovereign display names).
+    assert_eq!(applied, 2);
+    let name_columns: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name::text FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND table_name = 'faction_config' \
+           AND column_name LIKE 'display_name%' ORDER BY 1",
+    )
+    .fetch_all(t.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(name_columns, ["display_name", "display_name_key"]);
 
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT table_name::text FROM information_schema.tables \
@@ -1858,4 +1868,151 @@ async fn seat_claims_are_atomic_and_sticky() {
         .unwrap_err();
     assert!(matches!(unknown, Error::NotFound(Entity::Game(_))));
     t.finish().await;
+}
+
+// ---- display names ----------------------------------------------------------------------
+
+#[tokio::test]
+async fn display_names_are_unique_per_game_and_survive_config_upserts() {
+    let t = test_db!();
+    let (game, _) = t.running_game().await;
+    let (other_game, _) = t.running_game().await;
+    let empty = json!([]);
+    let upsert = |game_id: Uuid, seat_id: &'static str, persona: &'static str| {
+        let seats = t.seats.clone();
+        let empty = empty.clone();
+        async move {
+            seats
+                .upsert(FactionConfigUpsert {
+                    game_id,
+                    seat_id,
+                    persona,
+                    goals: &empty,
+                    hard_constraints: &empty,
+                    model_tier: "SMALL",
+                    seat_type: "SCRIPTED",
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let seat = upsert(game.id, "faction-1", "first").await;
+    assert_eq!(seat.display_name, None, "a new seat has no display name");
+    upsert(game.id, "faction-2", "second").await;
+    upsert(other_game.id, "faction-1", "elsewhere").await;
+
+    // Set: the name as shown, the key decides uniqueness.
+    let named = t
+        .seats
+        .set_display_name(game.id, "faction-1", Some(("Red Fleet", "redfleet")))
+        .await
+        .unwrap();
+    assert_eq!(named.display_name.as_deref(), Some("Red Fleet"));
+    assert_eq!(named.persona, "first", "the configuration is untouched");
+    let taken = t
+        .seats
+        .set_display_name(game.id, "faction-2", Some(("RED-FLEET", "redfleet")))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&taken, Error::Conflict(Conflict::DisplayNameTaken { game_id }) if *game_id == game.id),
+        "{taken:?}"
+    );
+    assert_eq!(
+        t.seats
+            .get(game.id, "faction-2")
+            .await
+            .unwrap()
+            .unwrap()
+            .display_name,
+        None
+    );
+    // The same key is free in another game, and for the seat that holds it.
+    t.seats
+        .set_display_name(other_game.id, "faction-1", Some(("Red Fleet", "redfleet")))
+        .await
+        .unwrap();
+    t.seats
+        .set_display_name(game.id, "faction-1", Some(("red fleet", "redfleet")))
+        .await
+        .unwrap();
+
+    // A configuration upsert and an ownership bind keep the name.
+    let rewritten = upsert(game.id, "faction-1", "rewritten").await;
+    assert_eq!(rewritten.persona, "rewritten");
+    assert_eq!(rewritten.display_name.as_deref(), Some("red fleet"));
+    let listed = t.seats.list_by_game(game.id).await.unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|s| s.display_name.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("red fleet"), None]
+    );
+
+    // Clear: the key is free again.
+    let cleared = t
+        .seats
+        .set_display_name(game.id, "faction-1", None)
+        .await
+        .unwrap();
+    assert_eq!(cleared.display_name, None);
+    t.seats
+        .set_display_name(game.id, "faction-2", Some(("Red Fleet", "redfleet")))
+        .await
+        .unwrap();
+
+    // Unknown seat, blank values, and the database's own guards.
+    let missing = t
+        .seats
+        .set_display_name(game.id, "faction-9", Some(("Nobody", "nobody")))
+        .await
+        .unwrap_err();
+    assert!(matches!(missing, Error::NotFound(_)), "{missing:?}");
+    for blank in [("", "key"), ("Name", " ")] {
+        let error = t
+            .seats
+            .set_display_name(game.id, "faction-1", Some(blank))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Invalid(_)), "{error:?}");
+    }
+    let half = sqlx::query(
+        "UPDATE faction_config SET display_name = 'Half' WHERE game_id = $1 AND seat_id = 'faction-1'",
+    )
+    .bind(game.id)
+    .execute(t.db.pool())
+    .await
+    .map(|done| done.rows_affected());
+    assert_eq!(sqlstate(half), "23514", "name and key are set together");
+    let long = sqlx::query(
+        "UPDATE faction_config SET display_name = repeat('x', 500), display_name_key = 'x' \
+         WHERE game_id = $1 AND seat_id = 'faction-1'",
+    )
+    .bind(game.id)
+    .execute(t.db.pool())
+    .await
+    .map(|done| done.rows_affected());
+    assert_eq!(
+        sqlstate(long),
+        "23514",
+        "the length is bounded in the schema"
+    );
+
+    // Two writers racing for one key: exactly one wins.
+    let (a, b) = tokio::join!(
+        t.seats
+            .set_display_name(other_game.id, "faction-1", Some(("Polaris", "polaris"))),
+        async {
+            upsert(other_game.id, "faction-2", "rival").await;
+            t.seats
+                .set_display_name(other_game.id, "faction-2", Some(("polaris", "polaris")))
+                .await
+        }
+    );
+    assert_eq!(
+        [a.is_ok(), b.is_ok()].iter().filter(|ok| **ok).count(),
+        1,
+        "one winner"
+    );
 }

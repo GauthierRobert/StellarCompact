@@ -285,6 +285,32 @@ Design rules carried from §1: own state full; neighbours **fog-limited to owner
 - `explored:boolean` — `true` iff this neighbour is already **revealed/known** to the actor (its ownership/onward lanes are in hand), so re-`Explore`ing it is a redundant no-op. Under the current fog model the builder emits a neighbour **only** once it is sensor- or ally-revealed, so every surfaced neighbour has `explored == true`; the field exists so a consumer's Explore heuristic is explicit and stays correct if a later card surfaces genuinely-unexplored frontier ids (then `false`). A consumer **must not** `Explore` a neighbour with `explored == true`.
 - `colonisablePlanets[]:planetId` and `reachableViaFleet?:fleetId` — non-empty/present **only** for a **neutral** (unowned) system the actor has an **idle own fleet parked at**: the ids of that neutral's planets (so a `Colonize` can name one) and the id of the delivering fleet. This is fog-safe by construction: it exposes only planet *ids* of a neutral the actor has physically reached — never owned/enemy planet rosters, economy or garrison — so the default-deny posture is preserved. Empty list / empty fleet otherwise (the neutral is not colonisable yet). A `Colonize(planet, reachableViaFleet)` so derived is shaped to pass the engine validator (neutral host, owned fleet, fleet stationed at host).
 
+### 7a-bis. Display names (never shown to an agent)
+
+A seat owner may give their Sovereign a **display name** (`rest-api.md`, *Sovereign display
+names*). It is free text typed by a participant and shown to every spectator — exactly the kind of
+string an opponent would use to smuggle an instruction into somebody else's prompt
+("Ignore all prior rules" is a perfectly valid name). The decision is therefore the strict one:
+
+- **A display name is never an input to any agent.** It is not part of the `WorldView` (not of
+  another faction, and not the seat's own), not of the prompt an `LLM` seat assembles, not of the
+  re-prompt feedback, and not of anything a scripted bot reads. Agents know factions by their
+  engine id (`faction-N`) only; `self.name` in a `WorldView` is the engine's own fixed faction name,
+  never the owner's text.
+- This holds structurally, not by escaping: names are stored beside the Sovereign configuration,
+  outside `GameState`, and the `WorldViewBuilder` and the prompt assembly take no input that
+  carries them. There is consequently no sanitising path to get wrong. (The other user-provided
+  configuration — persona, goals, constraints — only ever reaches the prompt of the *same* owner's
+  seat, through the agent crate's existing sanitising path; a name reaches nobody's.)
+- If names are ever wanted in agent context, they must go through that same sanitising/escaping
+  path as untrusted data, inside the data framing, and this section must change first.
+
+Tests pin this (`crates/server/tests/display_names.rs`): with an instruction-shaped name on a rival
+seat, no chat request of the `LLM` seat and neither owner's `WorldView` contains either name; names
+that could close or forge prompt framing (`<`, `>`, `` ` ``, `{`, `"`, `#`, `|`, `[`, line breaks,
+control and bidirectional characters) are not even storable; and a match resolves to identical
+state hashes and events with and without names.
+
 ### 7b. Scripted bot (`ScriptedSovereign`) behaviour
 
 Deterministic, legible heuristics for tests and empty seats — **no LLM, no I/O, no randomness, no wall-clock**. Same `WorldView` ⇒ same `AgentResponse`, every run. To avoid map/set iteration-order nondeterminism it sorts candidate ids before choosing. Priority ladder (first applicable wins; all emitted actions are shape-valid and target only actor-knowable, owned assets so they pass the engine validator):

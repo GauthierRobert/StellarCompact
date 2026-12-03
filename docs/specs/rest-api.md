@@ -466,7 +466,7 @@ PATCH/api/factions/{factionId}       update standing directives and/or displayNa
 Implemented contract (security-sensitive, owner-only redaction):
 - **Attach** (`POST /api/games/{gameId}/factions`) attaches a Sovereign config to a seat of the
   match and **binds the calling principal as that seat's owner**, returning
-  `201 { factionId, gameId, seatId }`. `factionId` is the globally unique seat handle
+  `201 { factionId, gameId, seatId, name, displayName }`. `factionId` is the globally unique seat handle
   `gameId:seatId` (seat ids like `faction-1` repeat across matches). Seat choice: the caller's
   existing seat if they have one (re-attaching **updates** it), else a free `LLM` seat, else any
   free seat; two principals attaching concurrently always get different seats.
@@ -478,7 +478,8 @@ Implemented contract (security-sensitive, owner-only redaction):
   controller or persona changes, mid-match. (The first Rust server let any logged-in user claim a
   free seat of anyone's match at any time, and reloaded a running `LLM` seat with the claimant's
   persona.) The body (optional,
-  ≤ 64 KiB) is `{ personaPreset|customPersona, goals[], hardConstraints[], modelTier, joinCode? }`:
+  ≤ 64 KiB) is `{ personaPreset|customPersona, goals[], hardConstraints[], modelTier, displayName?, joinCode? }`
+  (`displayName`: *Sovereign display names* below):
   `customPersona` wins over `personaPreset`; `modelTier ∈ {SMALL,MEDIUM,LARGE}` (an orchestration
   tier, never a vendor/model name — principle 4) defaults to `agent.default_tier`. Errors: unknown
   match `404`; **no authenticated principal `401`** (the Java service answered `403`); not allowed
@@ -492,8 +493,8 @@ Implemented contract (security-sensitive, owner-only redaction):
   binding governs the live per-faction stream, the private `state?requester=` read and this
   surface. A body-supplied owner is ignored.
 - **Read** (`GET /api/factions/{factionId}`) returns
-  `FactionConfigView { factionId, gameId, seatId, configured, owner, persona, goals[], hardConstraints[], modelTier }`.
-  Public identity (`factionId, gameId, seatId, configured`) is always present; the sensitive fields
+  `FactionConfigView { factionId, gameId, seatId, configured, owner, name, displayName, persona, goals[], hardConstraints[], modelTier }`.
+  Public identity (`factionId, gameId, seatId, configured, name, displayName`) is always present; the sensitive fields
   are populated **only** for the seat's owner. Anyone else (anonymous included) gets the redacted
   view: `owner=false`, `persona=null`, `goals/hardConstraints=[]`, `modelTier=null`. A non-owner
   read is not an error; an unknown handle is `404`.

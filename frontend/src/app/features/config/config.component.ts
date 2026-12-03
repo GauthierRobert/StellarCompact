@@ -25,6 +25,15 @@ import {
   type MatchAccess,
 } from '../../services/match-rest-client.service';
 import { MeRestClientService } from '../../services/me-rest-client.service';
+import {
+  MAX_NAME_CHARS,
+  defaultSeatName,
+  displayNameMessage,
+  displayNameProblem,
+  normalizeDisplayName,
+  validateDisplayName,
+  type NameContext,
+} from '../../util/display-name';
 import { shortId } from '../../util/format';
 import { seatTypeLabel, statusChip } from '../../util/status';
 
@@ -58,8 +67,11 @@ export interface Brief {
   readonly goals: readonly string[];
   readonly constraints: readonly string[];
   readonly tier: ModelTier;
+  /** The Sovereign's display name; empty = the default `Sovereign-N`. */
+  readonly displayName: string;
 }
 export const EMPTY_BRIEF: Brief = {
+  displayName: '',
   preset: 'expansionist',
   customPersona: '',
   goals: [''],
@@ -68,6 +80,7 @@ export const EMPTY_BRIEF: Brief = {
 };
 
 export interface BriefErrors {
+  displayName?: string;
   persona?: string;
   goals?: string;
   constraints?: string;
@@ -76,8 +89,10 @@ export interface BriefErrors {
 const clean = (list: readonly string[]): string[] => list.map((s) => s.trim()).filter((s) => s !== '');
 
 /** Client-side mirror of the server caps (the server stays the authority). */
-export function validateBrief(b: Brief): BriefErrors {
+export function validateBrief(b: Brief, names: NameContext = {}): BriefErrors {
   const e: BriefErrors = {};
+  const name = validateDisplayName(b.displayName, names);
+  if (name) e.displayName = displayNameMessage(name);
   if (b.preset === 'custom') {
     const n = b.customPersona.trim().length;
     if (n === 0) e.persona = 'Describe the persona, or pick a preset.';
@@ -103,6 +118,8 @@ export function toRequest(b: Brief): CreateFactionRequest {
     goals: clean(b.goals),
     hardConstraints: clean(b.constraints),
     modelTier: b.tier,
+    // Always explicit: an emptied field clears the name (`null`).
+    displayName: normalizeDisplayName(b.displayName) || null,
   };
 }
 
@@ -235,6 +252,26 @@ export function predictSeat(roster: readonly FactionRow[]): FactionRow | null {
 
         <div class="layout">
           <form class="form" (submit)="save($event)" novalidate>
+            <fieldset class="sc-panel sc-panel--solid block" [disabled]="readOnly()">
+              <legend class="sc-h3">Name</legend>
+              <label class="sc-field">
+                <span class="sc-label">Display name</span>
+                <input class="sc-input name-input" type="text" name="displayName" autocomplete="off" spellcheck="false"
+                  [attr.maxlength]="maxNameInput" [value]="brief().displayName" [placeholder]="defaultName()"
+                  (input)="setName($any($event.target).value)"
+                  [attr.aria-invalid]="nameError() ? 'true' : null" aria-describedby="name-foot" />
+                <span class="sc-field-foot" id="name-foot">
+                  @if (nameError(); as e) {
+                    <span class="sc-error" role="alert" data-testid="name-error">{{ e }}</span>
+                  } @else {
+                    <span class="sc-hint">Shown to everyone watching: standings, the event feed, the map legend and replays.
+                      Leave it empty to stay {{ defaultName() }}. It is fixed once the match starts.</span>
+                  }
+                  <span class="sc-hint sc-num">{{ nameLength() }} / {{ maxName }}</span>
+                </span>
+              </label>
+            </fieldset>
+
             <fieldset class="sc-panel sc-panel--solid block" [disabled]="readOnly()">
               <legend class="sc-h3">Persona</legend>
               <div class="presets" role="radiogroup" aria-label="Persona preset">
@@ -596,8 +633,40 @@ export class ConfigComponent implements OnDestroy {
   /** The server refused a write with 409 (authoritative: the match has started). */
   private readonly serverLocked = signal(false);
 
-  readonly errors = computed(() => validateBrief(this.brief()));
+  /** What the name is checked against: the caller's seat and the other seats' names. */
+  private readonly nameContext = computed<NameContext>(() => {
+    const mine = this.seatId();
+    return {
+      seatId: mine,
+      otherNames: this.roster()
+        .filter((r) => r.factionId !== mine)
+        .map((r) => r.name),
+    };
+  });
+  readonly errors = computed(() => validateBrief(this.brief(), this.nameContext()));
   protected readonly shown = computed<BriefErrors>(() => (this.touched() ? this.errors() : {}));
+  /** The server's refusal of the name last sent (cleared when the field is edited). */
+  private readonly serverNameError = signal<string | null>(null);
+  /**
+   * The name's inline error: the server's word first; else the local check —
+   * shown as soon as something is typed, since a name is a single short field.
+   */
+  readonly nameError = computed<string | null>(() => {
+    const server = this.serverNameError();
+    if (server) return server;
+    const local = this.errors().displayName ?? null;
+    return this.brief().displayName.trim() !== '' || this.touched() ? local : null;
+  });
+  protected readonly nameLength = computed(
+    () => Array.from(normalizeDisplayName(this.brief().displayName)).length,
+  );
+  /** The name the seat has when none is chosen (known once the seat is). */
+  protected readonly defaultName = computed(() => {
+    return defaultSeatName(this.seatId() ?? this.predicted()?.factionId) ?? 'Sovereign-N';
+  });
+  protected readonly maxName = MAX_NAME_CHARS;
+  /** Room for stray spaces the server collapses; the rule itself is `maxName`. */
+  protected readonly maxNameInput = MAX_NAME_CHARS * 2;
   readonly dirty = computed(
     () => !this.seatId() || JSON.stringify(this.brief()) !== JSON.stringify(this.committed()),
   );
@@ -692,6 +761,7 @@ export class ConfigComponent implements OnDestroy {
     this.seatId.set(null);
     this.access.set(null);
     this.joinCode.set('');
+    this.serverNameError.set(null);
     this.brief.set(EMPTY_BRIEF);
     this.committed.set(EMPTY_BRIEF);
     void this.rest.fetchLlmStatus().then((s) => epoch === this.epoch && this.llm.set(s)).catch(() => undefined);
@@ -723,6 +793,7 @@ export class ConfigComponent implements OnDestroy {
           goals: view.goals.length > 0 ? view.goals : [''],
           constraints: view.hardConstraints.length > 0 ? view.hardConstraints : [''],
           tier: view.modelTier ?? 'SMALL',
+          displayName: view.displayName ?? '',
         };
         this.brief.set(brief);
         this.committed.set(brief);
@@ -777,9 +848,14 @@ export class ConfigComponent implements OnDestroy {
     const next = this.brief()[key].filter((_, j) => j !== i);
     this.patch({ [key]: next.length > 0 ? next : [''] });
   }
+  setName(value: string): void {
+    this.serverNameError.set(null);
+    this.patch({ displayName: value });
+  }
   revert(): void {
     this.brief.set(this.committed());
     this.error.set(null);
+    this.serverNameError.set(null);
   }
   setJoinCode(value: string): void {
     this.joinCode.set(value.slice(0, MAX_JOIN_CODE_CHARS));
@@ -805,6 +881,10 @@ export class ConfigComponent implements OnDestroy {
     try {
       const res = await this.svc.attach(gameId, toRequest(next), needsCode ? code : undefined);
       this.seatId.set(res.seatId);
+      // The server stores the normalised name; show exactly that (unless edited meanwhile).
+      const stored = res.displayName ?? normalizeDisplayName(next.displayName);
+      this.committed.set({ ...next, displayName: stored });
+      if (this.brief() === next) this.brief.set(this.committed());
       this.joinCode.set('');
       void this.me.fetchMyGames().catch(() => undefined);
       void this.refreshPublic();
@@ -813,6 +893,16 @@ export class ConfigComponent implements OnDestroy {
       this.seatId.set(seatBefore);
       this.saved.set(false);
       const status = (err as { status?: number })?.status;
+      const name = displayNameProblem(err);
+      if (name) {
+        // The name was refused (taken, reserved, …): say so at the field. A `taken` 409
+        // is not the lifecycle lock.
+        this.serverNameError.set(displayNameMessage(name));
+        if (name === 'locked') this.serverLocked.set(true);
+        this.error.set('The display name was not accepted — see the Name field.');
+        void this.refreshPublic();
+        return;
+      }
       if (status === 409) this.serverLocked.set(true);
       this.error.set(
         saveError(status, seatBefore === null, needsCode) ??

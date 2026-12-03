@@ -28,8 +28,9 @@ event_log(game_id, tick, seq int, event_type text, payload jsonb,
           pk(game_id, tick, seq), fk(game_id, tick) -> tick_log)            -- append-only
 
 faction_config(game_id fk, seat_id text, owner_principal text null, persona text, goals jsonb,
-               hard_constraints jsonb, model_tier text, seat_type text, updated_at,
-               pk(game_id, seat_id))
+               hard_constraints jsonb, model_tier text, seat_type text,
+               display_name text null, display_name_key text null, updated_at,
+               pk(game_id, seat_id), unique(game_id, display_name_key) where key is not null)
 ```
 
 Everything hangs off `game` with `ON DELETE CASCADE`; deleting a match is the only way its
@@ -104,6 +105,22 @@ WebSocket gate. `seat_id` is the engine faction id of the seat (unique per game)
 `owner_principal` is the verified principal that owns the seat (`NULL` = unclaimed / AI-only),
 indexed for "which seats does this principal own". Configuration is never engine state: it is
 outside the hashed `GameState` and never reaches the resolver (principle 1).
+
+`display_name` (migration `0002_faction_display_name.sql`) is the owner's validated, normalised
+**display name** of the seat (`NULL` = the default `Sovereign-N`); `display_name_key` is its
+comparison key (lower-cased, separators removed, look-alikes folded — `rest-api.md`, *Sovereign
+display names*). Both are set or both are `NULL` (a `CHECK`), lengths are bounded by `CHECK`s, and
+the partial unique index `faction_config_display_name_uq (game_id, display_name_key)` makes "unique
+within a match" hold for concurrent writers and for several server processes; a violation surfaces
+as the `DisplayNameTaken` conflict. An upsert of the configuration never touches the name; the
+name has its own write (`FactionConfigRepository::set_display_name`). The memory store keeps the
+same pair per seat and checks the same key under its lock. Names are presentation metadata: they
+are not in `game_snapshot.state`, `tick_log` or `event_log`, and no state hash depends on them.
+
+**Not stored: the spectator delay.** `spectator.delay_ticks` adds no column. What spectators may
+see of an unfinished match is derived from `game.committed_ticks` (`firstTick + max(0, committed −
+N)`) and, when a match is loaded, rebuilt from `game_snapshot` keyframes + `tick_log` up to that
+delayed head; the pending queue lives in memory only.
 
 ### Why `json` for two columns
 `game_snapshot.state` and `tick_log.actions` are `json`, not `jsonb`. `jsonb` normalises numbers

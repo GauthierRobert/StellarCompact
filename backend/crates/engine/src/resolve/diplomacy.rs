@@ -38,7 +38,8 @@ use super::victory;
 /// Before the slice, the treaty ledger is swept (see [`sweep_treaties`]): an
 /// `ACTIVE` treaty that reaches its expiry unbroken earns every signatory
 /// `diplomacy.reputation.gainHonourTreaty`. Then wars nobody has fought for
-/// `war.whitePeaceQuietTicks` end in a white peace (see [`white_peace`]).
+/// `war.whitePeaceQuietTicks`, and wars whose exhaustion has reached
+/// `war.exhaustionPeaceThreshold`, end in a white peace (see [`white_peace`]).
 pub fn resolve(
     state: &mut GameState,
     slice: &[impl Borrow<SubmittedAction>],
@@ -318,17 +319,23 @@ fn expire_treaties(state: &mut GameState, tick: i64, honour_gain: f64) {
     }
 }
 
-/// White peace (`war.whitePeaceQuietTicks`, 0: off). In war order (by pair):
+/// White peace. In war order (by pair):
 ///
 /// * a war one of whose parties is out of the game is left as it is (there
 ///   is nobody to make peace with);
-/// * any other war with no battle and no raid between its parties for
-///   `whitePeaceQuietTicks` ticks (counted from the declaration or the last
-///   such act, see [`marks::war`]) ends: the war is removed, an open Ceasefire
-///   proposal between the two lapses, and — unless an active Ceasefire already
-///   binds them — an `ACTIVE` Ceasefire of `war.whitePeaceCeasefireTicks`
-///   ticks is recorded (`treaty:<a>:<b>:ceasefire:<tick>:peace`) and announced
-///   with `TreatySigned`.
+/// * a **quiet** war (`war.whitePeaceQuietTicks`, 0: off) — no battle and no
+///   raid between its parties for that many ticks, counted from the
+///   declaration or the last such act, see [`marks::war`] — ends;
+/// * an **exhausted** war (`war.exhaustionPeaceThreshold`, 0: off) — the
+///   ships its two sides have lost to each other, times
+///   `combat.warExhaustionPerLoss`, have reached the threshold, see
+///   [`marks::exhaustion`] — ends, however hard it is still being fought.
+///
+/// Ending: the war is removed, an open Ceasefire proposal between the two
+/// lapses, and — unless an active Ceasefire already binds them — an `ACTIVE`
+/// Ceasefire of `war.whitePeaceCeasefireTicks` ticks is recorded
+/// (`treaty:<a>:<b>:ceasefire:<tick>:peace`) and announced with
+/// `TreatySigned`.
 ///
 /// Marks of wars that are over are dropped.
 pub fn white_peace(
@@ -338,7 +345,8 @@ pub fn white_peace(
     events: &mut Vec<PublicEvent>,
 ) {
     let quiet = i64::from(profile.war.white_peace_quiet_ticks);
-    if quiet > 0 {
+    let threshold = f64::from(profile.war.exhaustion_peace_threshold);
+    if quiet > 0 || threshold > 0.0 {
         let wars: Vec<(FactionId, FactionId, i64)> = state
             .wars
             .iter()
@@ -353,7 +361,15 @@ pub fn white_peace(
                 .get(&marks::war(&a, &b))
                 .copied()
                 .map_or(since, |fought| fought.max(since));
-            if tick.saturating_sub(last) < quiet {
+            let is_quiet = quiet > 0 && tick.saturating_sub(last) >= quiet;
+            let lost = state
+                .marks
+                .get(&marks::exhaustion(&a, &b))
+                .copied()
+                .unwrap_or(0);
+            let is_exhausted = threshold > 0.0
+                && jmath::long_to_f64(lost) * profile.combat.war_exhaustion_per_loss >= threshold;
+            if !is_quiet && !is_exhausted {
                 continue;
             }
             state.wars.retain(|war| !war.is_between(&a, &b));
@@ -393,11 +409,33 @@ pub fn white_peace(
     let live: std::collections::BTreeSet<String> = state
         .wars
         .iter()
-        .map(|war| marks::war(war.a(), war.b()))
+        .flat_map(|war| {
+            [
+                marks::war(war.a(), war.b()),
+                marks::exhaustion(war.a(), war.b()),
+            ]
+        })
         .collect();
-    state
-        .marks
-        .retain(|key, _| !key.starts_with("war:") || live.contains(key));
+    state.marks.retain(|key, _| {
+        !(key.starts_with("war:") || key.starts_with("exhaustion:")) || live.contains(key)
+    });
+}
+
+/// Records that `x` and `y`, at war, lost `ships` ships to each other in a
+/// battle: their war's exhaustion grows (see [`white_peace`]). A no-op for a
+/// pair not at war, for no losses, or with `war.exhaustionPeaceThreshold`
+/// off.
+pub fn note_losses(
+    state: &mut GameState,
+    x: &FactionId,
+    y: &FactionId,
+    ships: i64,
+    profile: &BalanceProfile,
+) {
+    if profile.war.exhaustion_peace_threshold > 0 && ships > 0 && x != y && state.at_war(x, y) {
+        let lost = state.marks.entry(marks::exhaustion(x, y)).or_insert(0);
+        *lost = lost.saturating_add(ships);
+    }
 }
 
 /// Records that `x` and `y`, at war, fought on `tick` (a battle or a raid):

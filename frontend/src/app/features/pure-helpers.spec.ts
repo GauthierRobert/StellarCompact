@@ -38,8 +38,13 @@ describe('Sovereign brief helpers', () => {
 
   it('builds the attach request, dropping blanks', () => {
     expect(toRequest({ ...EMPTY_BRIEF, preset: 'warlord', goals: [' win ', ''], constraints: [''] })).toEqual({
-      personaPreset: 'warlord', goals: ['win'], hardConstraints: [], modelTier: 'SMALL',
+      personaPreset: 'warlord', goals: ['win'], hardConstraints: [], modelTier: 'SMALL', displayName: null,
     });
+    // The name goes out normalised; an emptied field clears it explicitly.
+    expect(toRequest({ ...EMPTY_BRIEF, displayName: '  Red   Fleet ' }).displayName).toBe('Red Fleet');
+    expect(toRequest({ ...EMPTY_BRIEF, displayName: '   ' }).displayName).toBeNull();
+    expect(validateBrief({ ...EMPTY_BRIEF, displayName: 'x<y' }).displayName).toContain('Only letters');
+    expect(validateBrief({ ...EMPTY_BRIEF, displayName: 'Red Fleet' }, { otherNames: ['red-fleet'] }).displayName).toContain('already has that name');
     const custom = toRequest({ ...EMPTY_BRIEF, preset: 'custom', customPersona: ' Quiet. ', tier: 'LARGE' });
     expect(custom.customPersona).toBe('Quiet.');
     expect(custom.personaPreset).toBeUndefined();

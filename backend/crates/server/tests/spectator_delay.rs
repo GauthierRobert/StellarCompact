@@ -453,9 +453,11 @@ async fn delayed_stream(kind: &str, state: AppState) {
     assert_eq!(created["spectatorDelayTicks"], DELAY, "{kind}: {created}");
 
     let (spectator, _s) = spectate(&server, &id).await;
-    let mut owner =
-        StompClient::connect_as(&server.ws_url(&format!("gameId={id}")), &server.token("bob"))
-            .await;
+    let mut owner = StompClient::connect_as(
+        &server.ws_url(&format!("gameId={id}")),
+        &server.token("bob"),
+    )
+    .await;
     owner
         .subscribe_ok("view", &topics::faction_view_subscription(&seat))
         .await;
@@ -519,7 +521,11 @@ async fn delayed_stream(kind: &str, state: AppState) {
         .ok(StatusCode::OK);
     let at = head(&app, &id).await;
     assert_eq!(at.status, GameStatus::Paused, "{kind}");
-    assert_eq!(paused["tick"], at.public_tick(), "{kind}: {paused} at {at:?}");
+    assert_eq!(
+        paused["tick"],
+        at.public_tick(),
+        "{kind}: {paused} at {at:?}"
+    );
     assert_eq!(paused["spectatorDelayTicks"], DELAY);
     spectator
         .until("the pause heartbeat", |r| {
@@ -579,12 +585,19 @@ async fn delayed_stream(kind: &str, state: AppState) {
         .await
         .ok(StatusCode::OK);
     assert_eq!(ranks(&rows), ranks(&frame["leaderboard"]), "{kind}");
-    assert_eq!(ranks(&board["entries"]), ranks(&frame["leaderboard"]), "{kind}");
+    assert_eq!(
+        ranks(&board["entries"]),
+        ranks(&frame["leaderboard"]),
+        "{kind}"
+    );
     // The stream is where the REST head is: its newest heartbeat is the public tick, its
     // events are exactly the public log.
     let streamed: Vec<_> = spectator.on("/events").iter().map(key).collect();
     let logged: Vec<_> = app.all_events(&id, 1000).await.iter().map(key).collect();
-    assert_eq!(streamed, logged, "{kind}: stream and log agree while paused");
+    assert_eq!(
+        streamed, logged,
+        "{kind}: stream and log agree while paused"
+    );
     let beats = spectator.on("/ticks");
     let newest = beats.last().expect("heartbeats");
     assert_eq!(newest["status"], "PAUSED", "{kind}");
@@ -593,14 +606,21 @@ async fn delayed_stream(kind: &str, state: AppState) {
     let view = app.get_as("bob", &own_view).await.ok(StatusCode::OK);
     assert_eq!(view["tick"], at.next, "{kind}: the owner's view is live");
     let views = owner.on("/view");
-    assert_eq!(views.len() as i64, at.next - at.first, "{kind}: a view per tick");
+    assert_eq!(
+        views.len() as i64,
+        at.next - at.first,
+        "{kind}: a view per tick"
+    );
     assert!(views.iter().all(|v| v["self"]["id"] == seat.as_str()));
     assert!(
         spectator.on("/view").is_empty() && late.on("/view").is_empty(),
         "{kind}: a private view leaked"
     );
     // The late spectator saw nothing older than its connection and nothing ahead.
-    assert!(!late.on("/ticks").is_empty(), "{kind}: the late stream is fed");
+    assert!(
+        !late.on("/ticks").is_empty(),
+        "{kind}: the late stream is fed"
+    );
 
     // Resume, run to the conclusion: the delay is flushed, in order, and the end is public.
     app.post_empty("alice", &format!("/api/games/{id}/resume"))
@@ -612,7 +632,10 @@ async fn delayed_stream(kind: &str, state: AppState) {
     let end = head(&app, &id).await;
     assert_eq!(end.status, GameStatus::Concluded);
     assert_eq!(last["tick"], end.next - 1, "{kind}: the concluding tick");
-    assert_eq!(last["spectatorDelayTicks"], 0, "{kind}: nothing is held back");
+    assert_eq!(
+        last["spectatorDelayTicks"], 0,
+        "{kind}: nothing is held back"
+    );
     for recorder in [&spectator, &late] {
         recorder
             .until("the concluding heartbeat", |r| {
@@ -622,7 +645,10 @@ async fn delayed_stream(kind: &str, state: AppState) {
     }
     let beats = spectator.on("/ticks");
     let ticks: Vec<i64> = beats.iter().map(|t| int(&t["tick"], "tick")).collect();
-    assert!(ticks.windows(2).all(|w| w[0] <= w[1]), "{kind}: never backwards");
+    assert!(
+        ticks.windows(2).all(|w| w[0] <= w[1]),
+        "{kind}: never backwards"
+    );
     let mut running: Vec<i64> = beats
         .iter()
         .filter(|t| t["status"] == "RUNNING")
@@ -718,7 +744,11 @@ async fn across_restarts(kind: &str, store: &Arc<dyn MatchStore>, settings: &Set
     assert_eq!(at.status, GameStatus::Running, "{kind}: went down RUNNING");
     assert!(at.next >= 9 + DELAY, "{kind}: {at:?}");
     let before = public_reads(&first, &id).await;
-    assert_eq!(before[0]["tick"], at.public_tick(), "{kind}: not flushed by a shutdown");
+    assert_eq!(
+        before[0]["tick"],
+        at.public_tick(),
+        "{kind}: not flushed by a shutdown"
+    );
 
     // Second process, before boot: every read loads the match lazily — as of the delayed
     // head, identical to what the first process served.
@@ -754,9 +784,10 @@ async fn across_restarts(kind: &str, store: &Arc<dyn MatchStore>, settings: &Set
     let paused = second.settle("alice", &id, 0).await;
     let served: Vec<_> = second.all_events(&id, 1000).await.iter().map(key).collect();
     spectator
-        .until("the second process's stream to catch up with its log", |r| {
-            seen_before.len() + r.on("/events").len() >= served.len()
-        })
+        .until(
+            "the second process's stream to catch up with its log",
+            |r| seen_before.len() + r.on("/events").len() >= served.len(),
+        )
         .await;
     stop(&second).await;
     let third_server = TestServer::start_state(state_on(store, settings)).await;
@@ -806,7 +837,10 @@ async fn across_restarts(kind: &str, store: &Arc<dyn MatchStore>, settings: &Set
     if paused["status"] == "PAUSED" {
         let third_stream: Vec<_> = resumed.on("/events").iter().map(key).collect();
         joined.extend(third_stream);
-        assert_eq!(joined, logged, "{kind}: the three processes cover the log exactly");
+        assert_eq!(
+            joined, logged,
+            "{kind}: the three processes cover the log exactly"
+        );
     }
 
     // The delayed run resolved exactly what an undelayed one does: the delay is presentation.
@@ -833,7 +867,10 @@ async fn across_restarts(kind: &str, store: &Arc<dyn MatchStore>, settings: &Set
         .iter()
         .map(key)
         .collect();
-    assert_eq!(logged, reference_events, "{kind}: same match with and without a delay");
+    assert_eq!(
+        logged, reference_events,
+        "{kind}: same match with and without a delay"
+    );
 }
 
 /// With the default (`0`) the match is live: the summary says so and the public head is the

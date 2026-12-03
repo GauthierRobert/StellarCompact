@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use super::{
     CommitOutcome, EventsPage, FactionConfig, GameSummary, LoadedSnapshot, MatchStore, NewMatch,
-    ReplayBase, SeatName, SeatRef, SeatWrite, StoreConflict, StoreError, StoreResult, TickCommitRequest,
-    TickLogEntry,
+    ReplayBase, SeatName, SeatRef, SeatWrite, StoreConflict, StoreError, StoreResult,
+    TickCommitRequest, TickLogEntry,
 };
 
 /// The durable store. Cheap to clone (a connection pool).

@@ -368,7 +368,8 @@ impl Default for Routes {
     }
 }
 
-/// `war` — how a war that nobody fights ends by itself.
+/// `war` — how a war ends by itself: one nobody fights, and one that has
+/// cost its two sides too many ships.
 ///
 /// A war with no battle and no raid between its two parties for
 /// `white_peace_quiet_ticks` ticks ends in a *white peace*: the war is
@@ -383,11 +384,18 @@ pub struct War {
     /// Duration of the Ceasefire a white peace leaves behind (`>= 0`).
     #[serde(default)]
     pub white_peace_ceasefire_ticks: i32,
+    /// War exhaustion at which a war ends in a white peace whether or not it
+    /// is still being fought (`>= 0`; 0: wars never end of exhaustion and
+    /// none is accrued). A war's exhaustion is the ships its two sides have
+    /// lost to each other, times `combat.warExhaustionPerLoss`.
+    #[serde(default)]
+    pub exhaustion_peace_threshold: i32,
 }
 
 canonical_record!(War as "War" {
     white_peace_quiet_ticks => "whitePeaceQuietTicks",
     white_peace_ceasefire_ticks => "whitePeaceCeasefireTicks",
+    exhaustion_peace_threshold => "exhaustionPeaceThreshold",
 });
 
 impl War {
@@ -396,6 +404,9 @@ impl War {
             return Some(
                 "war.whitePeaceQuietTicks and war.whitePeaceCeasefireTicks must be >= 0".to_owned(),
             );
+        }
+        if self.exhaustion_peace_threshold < 0 {
+            return Some("war.exhaustionPeaceThreshold must be >= 0".to_owned());
         }
         None
     }

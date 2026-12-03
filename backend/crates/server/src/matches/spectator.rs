@@ -228,10 +228,7 @@ impl MatchService {
         let head = &stored.head;
         let id = head.id;
         let corrupt = |what: String| ApiError::internal(StoreError::Corrupt(what));
-        let public_ticks = head
-            .committed_ticks
-            .saturating_sub(i64::from(delay))
-            .max(0);
+        let public_ticks = head.committed_ticks.saturating_sub(i64::from(delay)).max(0);
         // The last tick resolved at the delayed head (`first_tick - 1`: none yet).
         let public_last = head.first_tick + public_ticks - 1;
         let store = self.store();

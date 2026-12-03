@@ -49,6 +49,11 @@ const RES_LABEL: Record<ResourceKey, string> = {
           <span class="tick-sub sc-num" [class.stale]="f.stale">{{ f.text }}</span>
         }
       </span>
+      @if (delayTicks(); as n) {
+        <span class="sc-chip sc-chip--warn delay" data-testid="spectator-delay" [title]="delayTitle()">
+          Delayed {{ n }} {{ n === 1 ? 'tick' : 'ticks' }}
+        </span>
+      }
 
       @if (view(); as v) {
         <ul class="res" aria-label="Your stockpiles">
@@ -137,6 +142,10 @@ const RES_LABEL: Record<ResourceKey, string> = {
       }
       .stale {
         color: var(--sc-warn);
+      }
+      .delay {
+        flex-shrink: 0;
+        white-space: nowrap;
       }
       .spacer {
         flex: 1;
@@ -254,8 +263,31 @@ export class MatchStripComponent implements OnDestroy {
     if (seen === 0 || this.session.status() !== 'RUNNING') return null;
     const age = Math.max(0, Math.round((this.now() - seen) / 1000));
     if (age >= 5) return { text: `${age}s ago`, stale: true };
+    // Under a spectator delay the heartbeat is old by design: its age is not a latency.
+    if (this.delayTicks() > 0) return null;
     const lag = this.session.tickLagMs();
     return { text: lag !== null ? `${lag} ms` : 'live', stale: false };
+  });
+
+  /**
+   * The server's spectator delay for this match (`GameSummary.spectatorDelayTicks`):
+   * everything public lags the match by this many ticks until it concludes. `0`
+   * when the match is live, over, or being replayed.
+   */
+  protected readonly delayTicks = computed(() => {
+    if (this.session.isReplay()) return 0;
+    const status = this.session.status();
+    if (status === 'CONCLUDED' || status === 'ARCHIVED') return 0;
+    const n = Number(this.session.summary()?.spectatorDelayTicks ?? 0);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  });
+  protected readonly delayTitle = computed(() => {
+    const n = this.delayTicks();
+    return (
+      `Spectators see this match ${n} ${n === 1 ? 'tick' : 'ticks'} behind, so the public view ` +
+      `cannot be used to play the current tick. The delay ends when the match concludes.` +
+      (this.view() ? ' Your own Sovereign view is live.' : '')
+    );
   });
   protected readonly tickTitle = computed(() => {
     const lag = this.session.tickLagMs();
@@ -263,7 +295,7 @@ export class MatchStripComponent implements OnDestroy {
     return (
       `Tick ${this.session.tick()}` +
       (limit > 0 ? ` of at most ${limit}` : '') +
-      (lag !== null ? ` · delivered ${lag} ms after it started` : '')
+      (lag !== null && this.delayTicks() === 0 ? ` · delivered ${lag} ms after it started` : '')
     );
   });
 

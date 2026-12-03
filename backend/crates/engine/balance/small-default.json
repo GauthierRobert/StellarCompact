@@ -201,7 +201,7 @@
     "conditionEnabled": true,
     "eliminationEnabled": true,
     "domination": { "systemPct": 0.63, "holdTicks": 65, "seatDiscount": 0.08, "minSystemPct": 0.2 },
-    "economic": { "influenceTarget": 900.0, "orTopForTicks": 100, "orTopMinShare": 0.5 },
+    "economic": { "influenceTarget": 900.0, "orTopForTicks": 100, "orTopMinShare": 0.4 },
     "diplomatic": { "allianceMajorityPct": 0.6, "holdTicks": 15 },
     "survival": { "tickLimit": 300 },
     "wonder": { "stages": 3, "holdTicks": 30 },

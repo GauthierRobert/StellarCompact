@@ -16,8 +16,8 @@ use crate::view::{FleetView, WorldView};
 
 use super::retry::RetryBook;
 use super::scripted::{
-    Budget, balanced_build, choose_colonise, order_hull, route, set_out_with, slot_for,
-    victory_threat,
+    Budget, balanced_build, choose_colonise, choose_monument, order_hull, prestige_wins, route,
+    set_out_with, slot_for, victory_threat,
 };
 use super::{RestoreError, Sovereign, SovereignConfigError};
 
@@ -114,6 +114,10 @@ impl AggressiveScriptedSovereign {
     pub const DEFAULT_MIN_MINERALS_FOR_SHIPYARD: f64 = 70.0;
     /// The line warship archetype this bot builds.
     pub const WARSHIP_SPEC: &'static str = "corvette";
+
+    /// The techs researched after the doctrine when Influence can win the
+    /// match: the way to the Monument.
+    pub const PRESTIGE_PATH: &'static [&'static str] = &["marketNetworks", "monumentalWorks"];
 
     /// Warships kept regardless of size.
     pub const WARSHIP_BASE: i32 = 4;
@@ -363,7 +367,13 @@ impl AggressiveScriptedSovereign {
                 building_type: BuildingType::ResearchLab,
             })
         });
-        if let Some(build) = lab.flatten().or_else(|| self.choose_build(view))
+        // At peace its wealth goes into prestige: a Monument per three systems
+        // (the builder's rule), ahead of the economy.
+        let monument = (!at_war).then(|| choose_monument(view)).flatten();
+        if let Some(build) = lab
+            .flatten()
+            .or(monument)
+            .or_else(|| self.choose_build(view))
             && let Action::Build { building_type, .. } = &build
             && rules
                 .buildings
@@ -372,11 +382,18 @@ impl AggressiveScriptedSovereign {
         {
             actions.push(build);
         }
+        // The doctrine first; then, when Influence can win the match, the
+        // two techs that lead to the Monument.
+        let prestige_path = prestige_wins(rules)
+            .then_some(Self::PRESTIGE_PATH)
+            .unwrap_or_default();
         if view.self_view.tech_researching.is_empty()
-            && let Some(cost) = rules.research.get(&doctrine)
-            && budget.spend(ResourceBundle::new(0.0, 0.0, 0.0, *cost, 0.0))
+            && let Some((tech, cost)) = std::iter::once(doctrine)
+                .chain(prestige_path.iter().map(|id| TechId::new(*id)))
+                .find_map(|tech| rules.research.get(&tech).map(|cost| (tech, *cost)))
+            && budget.spend(ResourceBundle::new(0.0, 0.0, 0.0, cost, 0.0))
         {
-            actions.push(Action::Research { tech_id: doctrine });
+            actions.push(Action::Research { tech_id: tech });
         }
 
         // Diplomacy: refuse the rival, sign with the rest, yield when disarmed.

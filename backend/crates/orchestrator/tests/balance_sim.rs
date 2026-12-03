@@ -34,6 +34,7 @@
 //! | `BALANCE_ONLY_DEFAULT=1` | stop after the first table |
 //! | `BALANCE_NO_ASSERT=1` | print, do not assert the targets |
 //! | `BALANCE_BRIEF=1` | leave the per-match rows out of the tables |
+//! | `BALANCE_SPLIT=1` | under the mixed-lineup table, the winners' bot kind per ending |
 //! | `BALANCE_TRACE=1` | print the map, rejected proposals and a faction ledger every 25 ticks |
 //! | `BALANCE_TRACE_EVENTS=1` | print every public event but tech and trade |
 
@@ -528,6 +529,25 @@ impl Sweep {
                     .filter(|k| **k == kind)
                     .count()
             };
+            if mixed_only && std::env::var_os("BALANCE_SPLIT").is_some() {
+                let by = |how: &str, kind: char| {
+                    played
+                        .iter()
+                        .filter(|m| m.stats.ended_by == how)
+                        .flat_map(|m| &m.stats.winners)
+                        .filter(|k| **k == kind)
+                        .count()
+                };
+                println!(
+                    "  {seats} seats: domination S {} / A {}; prestige S {} / A {}; hard limit S {} / A {}",
+                    by("domination", 'S'),
+                    by("domination", 'A'),
+                    by("prestige", 'S'),
+                    by("prestige", 'A'),
+                    by("hard limit", 'S'),
+                    by("hard limit", 'A'),
+                );
+            }
             println!(
                 "| {seats} | {} | {decided} ({:.0} %) | {} | {} ({}) | {} | {} | {} / {} / {} | {} / {} |",
                 played.len(),

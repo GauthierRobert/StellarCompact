@@ -295,9 +295,7 @@ impl MatchService {
         let already_owns = owned.is_some();
         let head = store.get(id).await.map_err(store_error)?;
         let reserved = &self.deps().settings.names.reserved_words;
-        // A name is checked before anything is written. For a first-time attach the seat
-        // is not known yet, so the one rule that depends on it — "your own default name is
-        // fine" — is settled once the seat is claimed.
+        // A name is checked before anything is written.
         let mut name_write: Option<Option<SeatName>> = None;
         match (&display_name, owned) {
             (NameChange::Keep, _) => {}
@@ -308,11 +306,10 @@ impl MatchService {
                 name_write = Some(checked);
             }
             (NameChange::Set(raw), None) => {
-                match checked_name(&live.meta, &rows, "", raw, reserved) {
-                    Ok(checked) => name_write = Some(checked),
-                    Err(NameError::ImitatesDefault) => {}
-                    Err(error) => return Err(name_error(error)),
-                }
+                // The seat is not known yet, so no default name is "this seat's own":
+                // anything that looks like one is refused before a seat is claimed.
+                name_write =
+                    Some(checked_name(&live.meta, &rows, "", raw, reserved).map_err(name_error)?);
             }
         }
         // Names are fixed once the match has started — and stay fixed after it concludes.
@@ -366,13 +363,6 @@ impl MatchService {
         let Some(seat) = claimed else {
             return Err(ApiError::forbidden("this match has no free seat"));
         };
-        if let (NameChange::Set(raw), None) = (&display_name, &name_write) {
-            // Deferred above: the name looks like a default seat name. It is acceptable
-            // only if it is this very seat's.
-            let checked = checked_name(&live.meta, &rows, &seat.seat_id, raw, reserved)
-                .map_err(name_error)?;
-            name_write = Some(checked);
-        }
         let mut written = store
             .upsert_seat(write_of(&seat, &config))
             .await
@@ -485,6 +475,16 @@ impl MatchService {
             ));
         }
         let head = self.store().get(live.meta.id).await.map_err(store_error)?;
+        // A patch that would change the name says so once the match has started (the name
+        // lock never thaws; the directives lock below does, at the conclusion).
+        let renames = match &patch.display_name {
+            NameChange::Keep => false,
+            NameChange::Clear => row.display_name.is_some(),
+            NameChange::Set(raw) => Some(raw.as_str()) != row.display_name.as_deref(),
+        };
+        if renames && has_started(&head) {
+            return Err(ApiError::conflict(NAME_LOCKED));
+        }
         if directives_locked(&head) {
             return Err(ApiError::conflict(DIRECTIVES_LOCKED));
         }

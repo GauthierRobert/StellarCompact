@@ -198,7 +198,7 @@ GET /api/galaxy/{gameId}/overlay?bbox=minX,minY,maxX,maxY&sinceTick=N
 ## Match lifecycle
 
 ```
-POST /api/games                      { seed?, size?, galaxyShape?, factionCount?, tickIntervalMs?, victoryCondition?, balanceProfile?, seats?, joinPolicy? } → 201 GameSummary { gameId, gameSeed, status:CREATED, tick, isCreator, canControl, balanceProfile, factions[], size, galaxyShape, galaxy { shape, rMax, starListMinLevel, maxLevel, expectedStars }, joinPolicy } + { joinCode? }
+POST /api/games                      { seed?, size?, galaxyShape?, factionCount?, tickIntervalMs?, victoryCondition?, balanceProfile?, seats?, joinPolicy? } → 201 GameSummary { gameId, gameSeed, status:CREATED, tick, isCreator, canControl, balanceProfile, factions[], size, galaxyShape, galaxy { shape, rMax, starListMinLevel, maxLevel, expectedStars }, joinPolicy, spectatorDelayTicks } + { joinCode? }
 GET  /api/games/{gameId}/access      → MatchAccess { gameId, joinPolicy, joinable, directivesLocked, isCreator, canControl, joinCode? }
 GET  /api/games[?status=&limit=]     → GameSummary[]  (newest first)
 GET  /api/games/{gameId}             → GameSummary
@@ -374,11 +374,39 @@ Implemented contract (Rust server, `crates/server/src/matches`). Every response 
      `CONCLUDED`** (*Sovereign configuration*). A human who watches the omniscient stream cannot
      pause, feed what they saw into persona/goals/constraints, and resume: the only channel from a
      spectator to an agent is closed for as long as the match can still be played.
-  A spectator delay (`spectator.delay_ticks`: publish overlay/leaderboard/events N ticks late) is
-  **future work**, not implemented: public reads, the STOMP fan-out and replay all serve the one
-  committed snapshot, and a restart-safe per-reader delay needs that split first.
+  A third, optional rule is the **spectator delay** (next item).
+- 🔒 **Spectator delay** (`spectator.delay_ticks`, server config, default `0` = live, at most
+  1024). With `N > 0`, **everything public about an unfinished match is the match as it was N
+  resolved ticks ago**, so nothing a spectator can read helps anyone play the current tick:
+  - *What is delayed* — every surface that is not an owner-only view: `GameSummary.tick` (also in
+    `GET /api/games` and `GET /api/me/games`), `GET …/state` without `requester` (the victory block
+    included), `…/leaderboard`, `…/factions` (status, score, rank, systems), the galaxy overlay
+    and the active-star set behind tiles, `…/events` (events of ticks that are not public yet are
+    not served, and `nextFromTick` is `-1` at the public head), the replay manifest and frames
+    (`lastTick` is the public head; a seek past it clamps to it), and the public STOMP topics
+    (`websocket-protocol.md`). With `C` ticks committed, the public "current tick" is
+    `firstTick + max(0, C − N)`; until `C > N` spectators see the opening position.
+  - *What is live* — only what a seat owner may see of **their own** seat: the fogged `WorldView`
+    of `GET …/state?requester=` and of their private STOMP queue. A seat owner who reads a public
+    surface gets the delayed view like anyone else.
+  - *Lifecycle* — the delay holds for as long as the match can still be played: `CREATED`,
+    `RUNNING` and **`PAUSED`** (a pause does not flush it; the lifecycle status itself is not
+    delayed). When the match is **`CONCLUDED`** the delay is flushed: the held-back ticks are
+    published in order on the live topics, then the final state, and every surface above serves the
+    end of the match. `ARCHIVED` matches are likewise not delayed.
+  - *Reporting* — `GameSummary.spectatorDelayTicks` is `N` while the match is unfinished and `0`
+    when the server runs live or the match is over; clients show a "Delayed N ticks" hint from it.
+  - *Restarts* — nothing about the delay is persisted. When a match is loaded from the store
+    (boot, resume, or a lazy load of an idle match) the server rebuilds the delayed view by
+    re-resolving the stored action log from the newest keyframe at or before the delayed head,
+    verifying every recorded state hash, and queues the ticks after it; it never serves the stored
+    head in the meantime, and a log that does not reproduce fails the load (`500`) instead of
+    falling back to live data. Both stores (memory, PostgreSQL) behave the same.
+  - *Not covered* — operator-only telemetry (`/metrics`, logs) is not a public surface. Changing
+    `spectator.delay_ticks` applies from the next process start, to every unfinished match.
 - **Factions** (`GET …/factions`) lists the seats in faction-id order: `factionId` (the seat id,
-  e.g. `faction-1`), `name`, `tint` (`#RRGGBB`, stable per seat), `seatType`
+  e.g. `faction-1`), `name` (the seat's display name, else its default `Sovereign-N` — *Sovereign
+  display names*; untrusted text, render as text only), `tint` (`#RRGGBB`, stable per seat), `seatType`
   (`SCRIPTED`|`AGGRESSIVE`|`LLM`), `status` (`ACTIVE`|`ELIMINATED`), `score` and `rank` (as the
   leaderboard), `systems` (owned system count) and `configured` (the seat has an owner). The owner's
   identity and configuration are never listed.
@@ -430,9 +458,9 @@ Implemented contract (E9-02 — deterministic replay; game-design 07 §5; archit
 ## Sovereign (agent) configuration
 
 ```
-POST /api/games/{gameId}/factions    { personaPreset|customPersona, goals, hardConstraints, modelTier, joinCode? } → 201 { factionId, gameId, seatId }
-GET  /api/factions/{factionId}       → FactionConfigView (owner-only sensitive fields redacted otherwise)
-PATCH/api/factions/{factionId}       update standing directives (between matches only for persistent galaxies)
+POST /api/games/{gameId}/factions    { personaPreset|customPersona, goals, hardConstraints, modelTier, displayName?, joinCode? } → 201 { factionId, gameId, seatId, name, displayName }
+GET  /api/factions/{factionId}       → FactionConfigView (owner-only sensitive fields redacted otherwise; name/displayName are public)
+PATCH/api/factions/{factionId}       update standing directives and/or displayName
 ```
 
 Implemented contract (security-sensitive, owner-only redaction):
@@ -479,6 +507,54 @@ Implemented contract (security-sensitive, owner-only redaction):
   public spectator stream showed (the first Rust server only refused while `RUNNING`). A running
   seat is never reloaded with a new configuration.
 - **Not cacheable.** Every config read carries `Cache-Control: no-store`.
+
+### Sovereign display names
+
+A seat owner may name their Sovereign. The name is **presentation metadata**: it is stored beside
+the seat's configuration (`data-model.md`), never enters the engine state, the action log or any
+state hash, and engine ids stay `faction-N`. Every faction listing carries the resolved `name` —
+the display name, else the default `Sovereign-N` (N = 1-based seat number): `GET …/factions`
+rows, `SpectatorView.factions[].name`, `FactionConfigView.name`, the attach response. Events,
+leaderboards, overlay records and replay frames keep naming factions by id; clients resolve the id
+through the `name` of the faction listing (event copy, overlay legends, standings, replay).
+
+- **Write.** `displayName` in the attach body or in a `PATCH`: a string sets it, `null` (or a
+  blank string, or the seat's own default name) clears it, an absent field leaves it alone.
+  Responses carry `displayName` (`null` when unset) and the resolved `name`.
+  `FactionConfigView.name` and `.displayName` are public (a name is shown to everyone anyway).
+- **Validation** (server-side, `matches::names`; the UI mirrors it only for early feedback). In
+  order:
+  1. control, format, bidirectional, zero-width and blank-rendering characters (C0/C1, U+00AD,
+     U+200B–U+200F, U+2028–U+202E, U+2060–U+206F, U+FEFF, variation selectors, tag characters,
+     Hangul fillers, …) are refused — `invisible_character`;
+  2. the text is NFKC-normalised, trimmed, and runs of spaces collapse to one;
+  3. only Unicode letters and digits, space, `-` and `'` remain acceptable — `character`;
+  4. 3–24 characters — `too_short` / `too_long` (raw input over 256 bytes is `too_long` unread);
+  5. at least one letter or digit — `no_letter`;
+  6. it may not look like a default seat name or a seat id (`sovereign` or `faction` followed
+     only by digits, ignoring case and separators) — `imitates_default`. A seat's *own* default
+     name is not an error: it clears the name;
+  7. it may not contain a reserved word (`names.reserved_words`, server config) as a whole word,
+     or be one once separators are removed — `reserved`;
+  8. it must be unique within the match under the comparison key — lower-cased, separators
+     removed, and a small table of Cyrillic/Greek/Armenian look-alikes folded onto Latin — so
+     `Red Fleet`, `red-fleet` and `REDFLEET` are one name — `taken`. The store enforces the same
+     key (a unique index in PostgreSQL), so two concurrent writers cannot both win. The look-alike
+     table is a best effort, not the full Unicode confusables data.
+- **Errors.** A refused name is `400` (rules 1–7) or `409` (`taken`) with
+  `detail = "displayName: <message> [<code>]"`; the message never echoes the input. A refused name
+  writes nothing — a first-time attach with a refused name claims no seat.
+- 🔒 **Lock.** A name can be set, changed or cleared only **before the match first starts**
+  (`CREATED`/`LOBBY`, no tick resolved). From the first `start` on — `RUNNING`, `PAUSED` **and
+  after `CONCLUDED`** — a name write is `409` with
+  `detail = "displayName: a Sovereign can only be named before its match first starts"`. This is
+  the directives lock without its thaw at the conclusion: the record of a played match (replay,
+  standings, event copy) keeps the names it was played under. A `PATCH` that sends the current
+  name unchanged alongside other fields is not a name write.
+- 🔒 **Untrusted text.** A name is shown to everyone and typed by anyone. It is **never given to
+  any agent** — not in a `WorldView`, not in a prompt, not to a scripted bot
+  (`agent-io-schema.md`, *Display names*) — and a client must render it as text only (no HTML,
+  no markup interpretation).
 
 ## Authentication
 

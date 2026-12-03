@@ -1211,7 +1211,7 @@ fn choose_first_lab(view: &WorldView) -> Option<Action> {
 /// first free slot, up to one per three owned systems — and up to one per
 /// owned system while a rival holds an Influence lead, to take it. Only with
 /// a price list that has the Monument unlocked.
-fn choose_monument(view: &WorldView) -> Option<Action> {
+pub(super) fn choose_monument(view: &WorldView) -> Option<Action> {
     let rules = view.rules.as_ref()?;
     if !prestige_wins(rules) {
         return None;

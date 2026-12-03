@@ -9,7 +9,7 @@
 //!   fresh read of the store — a pause/resume and a crash/restart take the same path.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     fmt,
     future::Future,
     sync::{
@@ -36,10 +36,11 @@ use super::{
     bootstrap::{self, GalaxySize, MAX_FACTIONS, MIN_FACTIONS},
     model::{
         CreatedMatchDto, GalaxyDto, GameSummaryDto, Head, JoinPolicy, MatchAccessDto, MatchMeta,
-        MatchParams, PublishedMatch, public_tick,
+        MatchParams, PublishedMatch, delayed_public_tick, public_tick, reported_delay,
     },
     replay::ReplayCache,
     seats::{AgentRuntime, SeatType, build_seat, parse_seats},
+    spectator::{DelayedViews, PendingTick, is_finished, publish_released},
     store::{
         FactionConfig, GameSummary, MAX_GAMES_PAGE, MatchStore, NewMatch, NewSeat, StateSnapshot,
         StoreConflict, StoreError,
@@ -113,11 +114,34 @@ impl Control {
     }
 }
 
-/// A match held in memory: its static metadata plus the published read snapshot.
+/// The read snapshots of a match after (re)loading it from the store.
+pub(super) enum Views {
+    /// The store holds the head this process already has in memory: only the authoritative
+    /// snapshot is restated; the public snapshot and the queue behind it stay.
+    Kept(PublishedMatch),
+    /// Everything derived anew.
+    Fresh(DelayedViews),
+}
+
+/// A match held in memory: its static metadata plus its read snapshots.
+///
+/// There are two (see [`super::spectator`]): the authoritative one, which only the actor and
+/// owner-only views read, and the public one, which is what every spectator surface serves
+/// and lags by `spectator.delay_ticks` while the match is unfinished.
 pub struct LiveMatch {
     /// Immutable facts of the match.
     pub meta: Arc<MatchMeta>,
+    /// The authoritative snapshot (server-internal and owner views only).
     published: watch::Sender<Arc<PublishedMatch>>,
+    /// The snapshot spectators see.
+    public: watch::Sender<Arc<PublishedMatch>>,
+    /// Committed ticks not public yet, oldest first. Its lock also orders every swap of
+    /// the two snapshots.
+    pending: std::sync::Mutex<VecDeque<PendingTick>>,
+    delay_ticks: u32,
+    /// Display names of the seats that have one, by seat id (presentation metadata; a
+    /// write-through copy of the stored seat rows).
+    names: RwLock<BTreeMap<String, String>>,
     control: Arc<tokio::sync::Mutex<Control>>,
     stale: AtomicBool,
     last_access_ms: AtomicU64,
@@ -132,20 +156,150 @@ impl fmt::Debug for LiveMatch {
 }
 
 impl LiveMatch {
-    /// The current read snapshot.
+    /// The snapshot every public read is served from: the match as spectators may see it
+    /// (`spectator.delay_ticks` behind the authoritative state while it is unfinished).
     #[must_use]
-    pub fn published(&self) -> Arc<PublishedMatch> {
+    pub fn public(&self) -> Arc<PublishedMatch> {
+        Arc::clone(&self.public.borrow())
+    }
+
+    /// The authoritative snapshot. Never serve a public read from it: it is for the actor
+    /// and for owner-only views (a fogged `WorldView`).
+    pub(super) fn authoritative(&self) -> Arc<PublishedMatch> {
         Arc::clone(&self.published.borrow())
     }
 
-    /// A receiver that observes every snapshot swap (tests, long-poll style waiters).
+    /// A receiver that observes every swap of the public snapshot (tests, waiters).
     #[must_use]
     pub fn subscribe(&self) -> watch::Receiver<Arc<PublishedMatch>> {
-        self.published.subscribe()
+        self.public.subscribe()
     }
 
-    pub(super) fn publish(&self, snapshot: PublishedMatch) {
-        self.published.send_replace(Arc::new(snapshot));
+    /// The name a seat is shown under: its owner's display name, else its default
+    /// (`Sovereign-N`).
+    #[must_use]
+    pub fn seat_name(&self, seat: &super::model::SeatMeta) -> String {
+        self.names
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(seat.faction.as_str())
+            .cloned()
+            .unwrap_or_else(|| seat.name.clone())
+    }
+
+    /// Records the display name of a seat (`None`: back to its default).
+    pub(super) fn set_seat_name(&self, seat_id: &str, name: Option<String>) {
+        let mut names = self.names.write().unwrap_or_else(|e| e.into_inner());
+        match name {
+            Some(name) => names.insert(seat_id.to_owned(), name),
+            None => names.remove(seat_id),
+        };
+    }
+
+    /// Replaces every display name with what the stored seat rows say.
+    fn hydrate_names(&self, seats: &[FactionConfig]) {
+        let stored = seats
+            .iter()
+            .filter_map(|seat| Some((seat.seat_id.clone(), seat.display_name.clone()?)))
+            .collect();
+        *self.names.write().unwrap_or_else(|e| e.into_inner()) = stored;
+    }
+
+    /// The spectator delay this match is served with.
+    #[must_use]
+    pub fn spectator_delay_ticks(&self) -> u32 {
+        self.delay_ticks
+    }
+
+    fn pending(&self) -> std::sync::MutexGuard<'_, VecDeque<PendingTick>> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Records a committed tick: it becomes the authoritative snapshot at once and joins the
+    /// queue of ticks awaiting publication. Returns the ticks that are public as of now,
+    /// oldest first — the one that left the delay window, or every queued tick when the
+    /// match just concluded. The caller publishes them on the public topics.
+    pub(super) fn commit(
+        &self,
+        snapshot: PublishedMatch,
+        started_at_ms: u64,
+        event_frames: Vec<bytes::Bytes>,
+        changed_systems: Vec<String>,
+    ) -> Vec<PendingTick> {
+        let snapshot = Arc::new(snapshot);
+        let keep = if is_finished(snapshot.status) {
+            0
+        } else {
+            usize::try_from(self.delay_ticks).unwrap_or(usize::MAX)
+        };
+        let mut pending = self.pending();
+        self.published.send_replace(Arc::clone(&snapshot));
+        pending.push_back(PendingTick {
+            snapshot,
+            started_at_ms,
+            event_frames,
+            changed_systems,
+        });
+        let mut released = Vec::new();
+        while pending.len() > keep {
+            released.extend(pending.pop_front());
+        }
+        if let Some(newest) = released.last() {
+            self.public.send_replace(Arc::clone(&newest.snapshot));
+        }
+        released
+    }
+
+    /// Restates the lifecycle status of both snapshots (pause, resume, a failed tick) without
+    /// making anything public. Returns the public snapshot.
+    pub(super) fn set_status(&self, status: GameStatus, version: i64) -> Arc<PublishedMatch> {
+        let pending = self.pending();
+        let authoritative = Arc::new(self.authoritative().with_status(status, version));
+        let public = if pending.is_empty() {
+            Arc::clone(&authoritative)
+        } else {
+            Arc::new(self.public().with_status(status, version))
+        };
+        self.published.send_replace(authoritative);
+        self.public.send_replace(Arc::clone(&public));
+        public
+    }
+
+    /// Ends the delay: the authoritative snapshot, under `status`, becomes the public one.
+    /// Returns the ticks that were still queued, oldest first, for publication.
+    pub(super) fn flush(&self, status: GameStatus, version: i64) -> Vec<PendingTick> {
+        let mut pending = self.pending();
+        let released: Vec<PendingTick> = pending.drain(..).collect();
+        let snapshot = Arc::new(self.authoritative().with_status(status, version));
+        self.published.send_replace(Arc::clone(&snapshot));
+        self.public.send_replace(snapshot);
+        released
+    }
+
+    /// Installs snapshots (re)derived from the store.
+    fn install(&self, views: Views) {
+        let mut pending = self.pending();
+        match views {
+            Views::Fresh(views) => {
+                *pending = views.pending;
+                self.published.send_replace(views.authoritative);
+                self.public.send_replace(views.public);
+            }
+            Views::Kept(snapshot) => {
+                let (status, version) = (snapshot.status, snapshot.version);
+                let authoritative = Arc::new(snapshot);
+                if is_finished(status) {
+                    pending.clear();
+                }
+                let public = if pending.is_empty() {
+                    Arc::clone(&authoritative)
+                } else {
+                    Arc::new(self.public().with_status(status, version))
+                };
+                self.published.send_replace(authoritative);
+                self.public.send_replace(public);
+            }
+        }
     }
 
     pub(super) fn mark_stale(&self) {
@@ -221,13 +375,13 @@ impl fmt::Debug for MatchService {
 }
 
 /// What the store holds for a match, decoded.
-struct Stored {
-    head: GameSummary,
-    meta: Arc<MatchMeta>,
+pub(super) struct Stored {
+    pub(super) head: GameSummary,
+    pub(super) meta: Arc<MatchMeta>,
     /// The state the next tick resolves from (or the concluded / initial state).
-    state: Arc<GameState>,
-    state_hash: String,
-    inbox: Arc<Inbox>,
+    pub(super) state: Arc<GameState>,
+    pub(super) state_hash: String,
+    pub(super) inbox: Arc<Inbox>,
     seat_memory: BTreeMap<String, Value>,
     seats: Vec<FactionConfig>,
 }
@@ -368,7 +522,7 @@ impl MatchService {
     pub fn is_active_star(&self, seed: i64, star_id: &str) -> bool {
         self.live_read()
             .values()
-            .any(|live| live.meta.seed == seed && live.published().overlay.contains_star(star_id))
+            .any(|live| live.meta.seed == seed && live.public().overlay.contains_star(star_id))
     }
 
     // ---- loading -----------------------------------------------------------------
@@ -430,9 +584,12 @@ impl MatchService {
                 }
             }
         }
-        let snapshot = self.derive(&stored, stored.head.status, None).await?;
-        live.publish(snapshot);
+        let views = self
+            .views(&stored, stored.head.status, Some(live.authoritative()))
+            .await?;
+        live.install(views);
         self.hydrate_ownership(&stored);
+        live.hydrate_names(&stored.seats);
         live.stale.store(false, Ordering::Release);
         Ok(())
     }
@@ -538,6 +695,37 @@ impl MatchService {
         ))
     }
 
+    /// The read snapshots of stored data. When the stored head is the one `previous` (the
+    /// authoritative snapshot in memory) reflects, the public snapshot and the ticks queued
+    /// behind it are still right and only the authoritative snapshot is restated. Otherwise
+    /// everything is derived from the store — under a spectator delay by re-resolving the
+    /// log from the delayed head, so a restart never makes a tick public early.
+    async fn views(
+        &self,
+        stored: &Stored,
+        status: GameStatus,
+        previous: Option<Arc<PublishedMatch>>,
+    ) -> Result<Views, ApiError> {
+        let same = previous.filter(|p| {
+            p.resolved_ticks == stored.head.committed_ticks && p.state_hash == stored.state_hash
+        });
+        if same.is_some() {
+            return Ok(Views::Kept(self.derive(stored, status, same).await?));
+        }
+        let delay = self.inner.deps.settings.spectator.delay_ticks;
+        if delay == 0 || stored.head.committed_ticks == 0 || is_finished(status) {
+            let snapshot = Arc::new(self.derive(stored, status, None).await?);
+            return Ok(Views::Fresh(DelayedViews {
+                public: Arc::clone(&snapshot),
+                pending: VecDeque::new(),
+                authoritative: snapshot,
+            }));
+        }
+        self.rebuild_delayed(stored, status, delay)
+            .await
+            .map(Views::Fresh)
+    }
+
     /// Derives the read snapshot of stored data (on the blocking pool).
     async fn derive(
         &self,
@@ -582,16 +770,32 @@ impl MatchService {
 
     /// Puts a loaded match into the registry (evicting idle entries beyond the bound).
     async fn install(&self, stored: Stored) -> Result<Arc<LiveMatch>, ApiError> {
-        let snapshot = self.derive(&stored, stored.head.status, None).await?;
+        let views = match self.views(&stored, stored.head.status, None).await? {
+            Views::Fresh(views) => views,
+            Views::Kept(snapshot) => {
+                let snapshot = Arc::new(snapshot);
+                DelayedViews {
+                    public: Arc::clone(&snapshot),
+                    pending: VecDeque::new(),
+                    authoritative: snapshot,
+                }
+            }
+        };
         self.hydrate_ownership(&stored);
-        let (published, _) = watch::channel(Arc::new(snapshot));
+        let (published, _) = watch::channel(views.authoritative);
+        let (public, _) = watch::channel(views.public);
         let live = Arc::new(LiveMatch {
             meta: Arc::clone(&stored.meta),
             published,
+            public,
+            pending: std::sync::Mutex::new(views.pending),
+            delay_ticks: self.inner.deps.settings.spectator.delay_ticks,
+            names: RwLock::new(BTreeMap::new()),
             control: Arc::new(tokio::sync::Mutex::new(Control::default())),
             stale: AtomicBool::new(false),
             last_access_ms: AtomicU64::new(self.now_ms()),
         });
+        live.hydrate_names(&stored.seats);
         let loaded = {
             let mut map = self.live_write();
             map.insert(stored.meta.id, Arc::clone(&live));
@@ -1085,7 +1289,7 @@ impl MatchService {
     #[must_use]
     pub fn summary_for(&self, live: &LiveMatch, principal: Option<&str>) -> GameSummaryDto {
         self.personalise(
-            live.published().summary(&live.meta),
+            live.public().summary(&live.meta, live.delay_ticks),
             live.meta.created_by.as_deref(),
             live.meta.demo,
             principal,
@@ -1235,11 +1439,8 @@ impl MatchService {
                 )));
             }
         };
-        let snapshot = live
-            .published()
-            .with_status(GameStatus::Paused, head.version);
-        let tick = snapshot.tick;
-        live.publish(snapshot);
+        // The heartbeat repeats the tick spectators are on, not the authoritative one.
+        let tick = live.set_status(GameStatus::Paused, head.version).tick;
         self.heartbeat(&live.meta.game_id, tick, GameStatus::Paused);
         tracing::info!(game_id = %live.meta.game_id, tick, "match paused");
         Ok(self.summary_for(&live, caller.principal()))
@@ -1316,6 +1517,7 @@ impl MatchService {
             )));
         }
         self.hydrate_ownership(&stored);
+        live.hydrate_names(&stored.seats);
 
         // One model-call budget per match: its seats queue behind each other, not in front
         // of other matches.
@@ -1347,11 +1549,11 @@ impl MatchService {
         }
         let stored = Stored { state, ..stored };
 
-        let snapshot = self
-            .derive(&stored, GameStatus::Running, Some(live.published()))
+        let views = self
+            .views(&stored, GameStatus::Running, Some(live.authoritative()))
             .await?;
-        let tick = snapshot.tick;
-        live.publish(snapshot);
+        live.install(views);
+        let tick = live.public().tick;
         live.stale.store(false, Ordering::Release);
 
         let (commands, inbox) = mpsc::channel(16);
@@ -1395,9 +1597,10 @@ impl MatchService {
 
     // ---- listing -----------------------------------------------------------------
 
-    /// The `GameSummary` of a stored head (no state is loaded).
+    /// The `GameSummary` of a stored head (no state is loaded), as spectators see it under
+    /// a delay of `delay_ticks`.
     #[must_use]
-    pub fn summary_of(head: &GameSummary) -> GameSummaryDto {
+    pub fn summary_of(head: &GameSummary, delay_ticks: u32) -> GameSummaryDto {
         let faction_count = head
             .params
             .get("factionCount")
@@ -1413,7 +1616,7 @@ impl MatchService {
             game_id: head.id.to_string(),
             game_seed: head.seed,
             status: head.status.name(),
-            tick: public_tick(head),
+            tick: delayed_public_tick(head, delay_ticks),
             balance_profile: head.balance_profile.clone(),
             factions: bootstrap::faction_ids(faction_count)
                 .into_iter()
@@ -1428,6 +1631,7 @@ impl MatchService {
                 .name(),
             is_creator: false,
             can_control: false,
+            spectator_delay_ticks: reported_delay(head.status, delay_ticks),
         }
     }
 
@@ -1448,11 +1652,12 @@ impl MatchService {
             .list(status, limit.clamp(1, MAX_GAMES_PAGE))
             .await
             .map_err(store_error)?;
+        let delay = self.inner.deps.settings.spectator.delay_ticks;
         Ok(heads
             .iter()
             .map(|head| {
                 self.personalise(
-                    Self::summary_of(head),
+                    Self::summary_of(head, delay),
                     head.params.get("createdBy").and_then(Value::as_str),
                     head.params.get("demo").and_then(Value::as_bool) == Some(true),
                     principal,
@@ -1676,11 +1881,12 @@ impl MatchService {
                     .update_status(id, GameStatus::Archived, head.version)
                     .await
                     .map_err(store_error)?;
-                let snapshot = live
-                    .published()
-                    .with_status(GameStatus::Archived, head.version);
-                let tick = snapshot.tick;
-                live.publish(snapshot);
+                // The match is over: whatever the delay still held back becomes public.
+                let hub = &self.inner.deps.hub;
+                for tick in live.flush(GameStatus::Archived, head.version) {
+                    publish_released(hub, &live.meta.game_id, tick);
+                }
+                let tick = live.public().tick;
                 self.heartbeat(&live.meta.game_id, tick, GameStatus::Archived);
                 tracing::info!(game_id = %id, "idle paused match archived");
                 Ok(true)

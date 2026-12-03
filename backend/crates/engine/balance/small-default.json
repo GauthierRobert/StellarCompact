@@ -99,7 +99,8 @@
     "lossFractionWinner": 0.25,
     "lossFractionLoser": 0.75,
     "captureMinAttackPower": 3.0,
-    "militiaDefensePerPop": 0.5
+    "militiaDefensePerPop": 0.5,
+    "lastStandMilitiaMod": 3.0
   },
   "movement": {
     "energyCostPerLaneTick": 0.5,
@@ -199,8 +200,8 @@
     "alternate": "ECONOMIC",
     "conditionEnabled": true,
     "eliminationEnabled": true,
-    "domination": { "systemPct": 0.55, "holdTicks": 65 },
-    "economic": { "influenceTarget": 1500.0, "orTopForTicks": 100, "orTopMinShare": 0.3 },
+    "domination": { "systemPct": 0.63, "holdTicks": 65, "seatDiscount": 0.08, "minSystemPct": 0.2 },
+    "economic": { "influenceTarget": 900.0, "orTopForTicks": 100, "orTopMinShare": 0.5 },
     "diplomatic": { "allianceMajorityPct": 0.6, "holdTicks": 15 },
     "survival": { "tickLimit": 300 },
     "wonder": { "stages": 3, "holdTicks": 30 },
@@ -240,9 +241,9 @@
   },
   "influence": {
     "perCapitalSystem": 2.0,
-    "perMonument": 3.0,
-    "perTradeVolume": 0.25,
-    "perActiveTreaty": 0.5,
+    "perMonument": 1.5,
+    "perTradeVolume": 0.1,
+    "perActiveTreaty": 0.25,
     "decayRate": 0.02
   },
   "progression": {

@@ -144,7 +144,7 @@ impl WorldViewBuilder {
             neighbours.push(NeighbourView {
                 system_id: system.id.clone(),
                 owner: system.owner.clone(),
-                rough_strength: rough_strength(system),
+                rough_strength: rough_strength(state, system, profile),
                 last_seen_tick: state.tick,
                 explored: true,
                 surveyed: me.has_explored(&system.id),
@@ -585,11 +585,15 @@ fn rules_view(state: &GameState, me: &Faction, profile: &BalanceProfile) -> Rule
         market_currency: market::currency_of(profile),
         victory_condition: profile.victory.active.name().to_owned(),
         victory_hold_ticks: victory::required_hold_ticks(profile),
-        victory_thresholds: named(victory::thresholds(profile, profile.victory.active)),
+        victory_thresholds: named(victory::thresholds_for(
+            profile,
+            profile.victory.active,
+            state.factions.len(),
+        )),
         victory_alternate: profile.victory.alternate.map(|kind| VictoryAlternateView {
             condition: kind.name().to_owned(),
             hold_ticks: victory::alternate_hold_ticks(profile).unwrap_or(0),
-            thresholds: named(victory::thresholds(profile, kind)),
+            thresholds: named(victory::thresholds_for(profile, kind, state.factions.len())),
         }),
         hard_tick_limit: i64::from(profile.victory.hard_tick_limit.max(0)),
     }
@@ -716,12 +720,23 @@ fn fleet_view(
     }
 }
 
-/// A coarse strength bucket derived from population scale only.
-fn rough_strength(system: &ActiveSystem) -> i32 {
+/// A coarse strength bucket derived from population scale only: the
+/// population, scaled — when the view is built with a profile — by the
+/// profile's last-stand militia multiplier while the system is the last one
+/// its owner has (`combat::militia_strength`). Who owns how many systems is
+/// public (every colony and capture is announced), so this reveals nothing.
+fn rough_strength(
+    state: &GameState,
+    system: &ActiveSystem,
+    profile: Option<&BalanceProfile>,
+) -> i32 {
+    let strength = profile.map_or(system.population, |profile| {
+        combat::militia_strength(state, system, profile)
+    });
     // Saturate at the top; the low 32 bits below (the reference behaviour for a
     // population under `i32::MIN`, which a valid state never has).
     #[allow(clippy::cast_possible_truncation)]
     {
-        system.population.min(i64::from(i32::MAX)) as i32
+        strength.min(i64::from(i32::MAX)) as i32
     }
 }

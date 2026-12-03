@@ -319,6 +319,14 @@ fn check_domination(d: Domination) -> Checked {
     check(
         d.hold_ticks >= 0,
         "victory.domination.holdTicks must be >= 0",
+    )?;
+    check(
+        d.seat_discount >= 0.0 && d.seat_discount < 1.0,
+        "victory.domination.seatDiscount must be in [0,1)",
+    )?;
+    check(
+        prob(d.min_system_pct) && d.min_system_pct <= d.system_pct,
+        "victory.domination.minSystemPct must be in [0,1] and at most systemPct",
     )
 }
 
@@ -366,6 +374,10 @@ fn check_additions(
     check(
         combat.militia_defense_per_pop.is_finite() && combat.militia_defense_per_pop >= 0.0,
         "combat.militiaDefensePerPop must be finite and >= 0",
+    )?;
+    check(
+        combat.last_stand_militia_mod.is_finite() && combat.last_stand_militia_mod >= 1.0,
+        "combat.lastStandMilitiaMod must be finite and >= 1",
     )?;
     check(
         reputation.break_penalty_max_ticks >= 0,

@@ -29,10 +29,13 @@
 //! | `BALANCE_SET=a.b=1,c.d=2` | override profile numbers without editing the JSON |
 //! | `BALANCE_SEEDS=1,2,3` | other seeds than the recorded five |
 //! | `BALANCE_LINEUP=SASA` | only this lineup (`S` builder, `A` aggressor) |
+//! | `BALANCE_SEATS=2,3` | only these seat counts |
 //! | `BALANCE_SIZE=MEDIUM` | another size for the first table |
 //! | `BALANCE_ONLY_DEFAULT=1` | stop after the first table |
 //! | `BALANCE_NO_ASSERT=1` | print, do not assert the targets |
+//! | `BALANCE_BRIEF=1` | leave the per-match rows out of the tables |
 //! | `BALANCE_TRACE=1` | print the map, rejected proposals and a faction ledger every 25 ticks |
+//! | `BALANCE_TRACE_EVENTS=1` | print every public event but tech and trade |
 
 use std::collections::BTreeMap;
 
@@ -75,6 +78,9 @@ struct Stats {
     ended_by: &'static str,
     /// Systems held by each seat at the end, then `/ total`.
     holdings: String,
+    /// A prestige win by reaching `victory.economic.influenceTarget` itself
+    /// (not by the timed Influence lead).
+    by_target: bool,
 }
 
 fn event_name(event: &PublicEvent) -> String {
@@ -182,6 +188,14 @@ fn simulate(setup: Setup, profile: &BalanceProfile, max_ticks: usize) -> Stats {
             .unwrap_or_else(|e| panic!("{lineup} seed {seed} tick {tick}: {e}"));
         stats.ticks += 1;
         for event in &resolved.events {
+            if std::env::var_os("BALANCE_TRACE_EVENTS").is_some()
+                && !matches!(
+                    event,
+                    PublicEvent::TechUnlocked { .. } | PublicEvent::TradeCompleted { .. }
+                )
+            {
+                println!("t{tick} {event:?}");
+            }
             *stats.events.entry(event_name(event)).or_default() += 1;
             if let PublicEvent::VictoryAchieved { winner, .. } = event {
                 stats.winners.push(kinds[winner]);
@@ -252,27 +266,40 @@ fn simulate(setup: Setup, profile: &BalanceProfile, max_ticks: usize) -> Stats {
             } else if tick >= i64::from(profile.victory.hard_tick_limit) {
                 "hard limit"
             } else {
-                // Which condition: the winners hold the domination share, or
-                // they won on Influence (the alternate condition).
-                let held = resolved
+                // Which condition: the winners hold the domination share (the
+                // discounted one for a faction on its own), or they won on
+                // Influence (the alternate condition).
+                let winners: Vec<&FactionId> = resolved
                     .events
                     .iter()
                     .filter_map(|event| match event {
-                        PublicEvent::VictoryAchieved { winner, .. } => Some(
-                            resolved
-                                .state
-                                .systems
-                                .values()
-                                .filter(|s| s.is_owned_by(winner))
-                                .count(),
-                        ),
+                        PublicEvent::VictoryAchieved { winner, .. } => Some(winner),
                         _ => None,
                     })
-                    .sum::<usize>();
+                    .collect();
+                let held = resolved
+                    .state
+                    .systems
+                    .values()
+                    .filter(|s| winners.iter().any(|w| s.is_owned_by(w)))
+                    .count();
                 let share = held as f64 / resolved.state.systems.len().max(1) as f64;
-                if share >= profile.victory.domination.system_pct {
+                let needed = if winners.len() > 1 {
+                    profile.victory.domination.system_pct
+                } else {
+                    profile.victory.domination.share_for(ids.len())
+                };
+                if share >= needed {
                     "domination"
                 } else {
+                    let target = profile.victory.economic.influence_target;
+                    stats.by_target = winners.iter().any(|winner| {
+                        resolved
+                            .state
+                            .factions
+                            .get(*winner)
+                            .is_some_and(|f| f.stockpiles.influence >= target)
+                    });
                     "prestige"
                 }
             };
@@ -345,6 +372,11 @@ fn lineups(seats: usize) -> Vec<Lineup> {
     all
 }
 
+/// True iff the lineup seats both bot kinds.
+fn is_mixed(lineup: Lineup) -> bool {
+    lineup.contains('S') && lineup.contains('A')
+}
+
 fn is_victory(ended_by: &str) -> bool {
     matches!(ended_by, "domination" | "prestige" | "last standing")
 }
@@ -382,23 +414,61 @@ impl Sweep {
         ticks: usize,
     ) {
         let only = std::env::var("BALANCE_LINEUP").ok();
+        let only_seats: Option<Vec<usize>> = std::env::var("BALANCE_SEATS")
+            .ok()
+            .map(|list| list.split(',').map(|n| n.parse().unwrap()).collect());
+        let mut setups = Vec::new();
         for n in seats {
+            if only_seats.as_ref().is_some_and(|wanted| !wanted.contains(&n)) {
+                continue;
+            }
             for lineup in lineups(n) {
                 if only.as_deref().is_some_and(|one| one != lineup) {
                     continue;
                 }
                 for seed in seeds {
-                    let setup = Setup {
+                    setups.push(Setup {
                         lineup,
                         seed: *seed,
                         size,
                         shape,
-                    };
-                    let stats = simulate(setup, profile, ticks);
-                    self.matches.push(Played { setup, stats });
+                    });
                 }
             }
         }
+        // Matches are independent and each one is deterministic: play them on
+        // every core, report them in the order above.
+        let workers = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut played: Vec<(usize, Stats)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers.min(setups.len()).max(1))
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut done = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(setup) = setups.get(i) else {
+                                break done;
+                            };
+                            done.push((i, simulate(*setup, profile, ticks)));
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().expect("a match panicked"))
+                .collect()
+        });
+        played.sort_by_key(|(i, _)| *i);
+        self.matches.extend(
+            played
+                .into_iter()
+                .map(|(i, stats)| Played {
+                    setup: setups[i],
+                    stats,
+                }),
+        );
     }
 
     fn of_seats(&self, seats: usize) -> Vec<&Played> {
@@ -429,13 +499,18 @@ impl Sweep {
     }
 
     /// One row per seat count: how its matches ended and how long they ran.
-    fn report_by_seats(&self) {
+    /// With `mixed_only`, only the lineups that seat both bot kinds.
+    fn report_by_seats(&self, mixed_only: bool) {
         println!(
-            "| seats | matches | by victory | domination | prestige | last standing | hard limit | ticks min / median / max | wins S / A |"
+            "| seats | matches | by victory | domination | prestige (by target) | last standing | hard limit | ticks min / median / max | wins S / A |"
         );
         println!("|---|---|---|---|---|---|---|---|---|");
         for seats in SEATS {
-            let played = self.of_seats(seats);
+            let played: Vec<&Played> = self
+                .of_seats(seats)
+                .into_iter()
+                .filter(|m| !mixed_only || is_mixed(m.setup.lineup))
+                .collect();
             if played.is_empty() {
                 continue;
             }
@@ -454,11 +529,12 @@ impl Sweep {
                     .count()
             };
             println!(
-                "| {seats} | {} | {decided} ({:.0} %) | {} | {} | {} | {} | {} / {} / {} | {} / {} |",
+                "| {seats} | {} | {decided} ({:.0} %) | {} | {} ({}) | {} | {} | {} / {} / {} | {} / {} |",
                 played.len(),
                 100.0 * decided as f64 / played.len() as f64,
                 count("domination"),
                 count("prestige"),
+                played.iter().filter(|m| m.stats.by_target).count(),
                 count("last standing"),
                 count("hard limit") + count("tick budget"),
                 lengths[0],
@@ -475,7 +551,8 @@ impl Sweep {
             "| match | ticks | ended by | winner | eliminated | systems held | wealth/faction | peak stockpile | rejected/proposed |"
         );
         println!("|---|---|---|---|---|---|---|---|---|");
-        for played in &self.matches {
+        let brief = std::env::var_os("BALANCE_BRIEF").is_some();
+        for played in self.matches.iter().filter(|_| !brief) {
             let s = &played.stats;
             println!(
                 "| {} | {} | {} | {} | {} | {} | {:.0} | {:.0} | {}/{} |",
@@ -492,7 +569,10 @@ impl Sweep {
             );
         }
         println!();
-        self.report_by_seats();
+        self.report_by_seats(false);
+        println!();
+        println!("mixed lineups only:");
+        self.report_by_seats(true);
         println!();
         let mut lengths: Vec<usize> = self.matches.iter().map(|m| m.stats.ticks).collect();
         lengths.sort_unstable();

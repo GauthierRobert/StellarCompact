@@ -147,6 +147,12 @@ pub enum Conflict {
         /// Seat.
         seat_id: String,
     },
+    /// Another seat of the game already carries this display name.
+    #[error("game {game_id}: the display name is taken by another seat")]
+    DisplayNameTaken {
+        /// Game.
+        game_id: Uuid,
+    },
 }
 
 /// Why a stored snapshot failed verification.

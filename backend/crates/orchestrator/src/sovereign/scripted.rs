@@ -13,6 +13,7 @@ use stellar_engine::state::{
 
 use crate::view::{FleetView, RulesView, WorldView};
 
+use super::aggressive::choose_campaign;
 use super::retry::RetryBook;
 use super::{RestoreError, Sovereign, SovereignConfigError};
 
@@ -219,6 +220,12 @@ impl ScriptedSovereign {
     /// The tech that unlocks the Monument, researched first while a rival
     /// leads on Influence.
     pub const PRESTIGE_TECH: &'static str = "monumentalWorks";
+    /// Producers (Mine, Solar Array, Farm) per owned system the bot builds
+    /// before the buildings that do not feed its economy.
+    pub const PRODUCERS_PER_SYSTEM: i32 = 3;
+    /// Ticks after meeting a neighbour that still has no pact with the bot
+    /// before the bot arms against it (two proposal rounds).
+    pub const WARY_AFTER: i64 = 40;
     /// Ticks between treaty proposals (so a refused one is not asked every tick).
     pub const PROPOSAL_CADENCE: i64 = 20;
     /// Ticks between directed trade proposals and between market orders.
@@ -341,9 +348,33 @@ impl ScriptedSovereign {
 
     /// The development desk: a Shipyard first, then the economy.
     fn choose_development(&self, view: &WorldView, budget: &mut Budget) -> Option<Action> {
+        // With a price list: the economy first. Until every system has its
+        // [`PRODUCERS_PER_SYSTEM`](Self::PRODUCERS_PER_SYSTEM) producers, only
+        // what cannot wait goes ahead of them — fortifying a lead, the yard,
+        // the first lab, and a Monument while a rival leads on Influence.
+        let growing = view.rules.is_some() && {
+            let producers: i32 = view
+                .own_systems
+                .iter()
+                .map(|s| {
+                    s.count_of(BuildingType::Mine)
+                        + s.count_of(BuildingType::SolarArray)
+                        + s.count_of(BuildingType::Farm)
+                })
+                .sum();
+            let systems = i32::try_from(view.own_systems.len()).unwrap_or(i32::MAX);
+            producers < Self::PRODUCERS_PER_SYSTEM.saturating_mul(systems)
+        };
+        let contested = victory_threat(view).is_some_and(|threat| threat.prestige);
         let build = choose_platform(view)
-            .or_else(|| choose_monument(view))
+            .or_else(|| {
+                (!growing || contested)
+                    .then(|| choose_monument(view))
+                    .flatten()
+            })
             .or_else(|| self.choose_shipyard(view))
+            .or_else(|| choose_first_lab(view))
+            .or_else(|| growing.then(|| self.choose_build(view)).flatten())
             .or_else(|| choose_special_building(view))
             .or_else(|| self.choose_build(view))?;
         let Action::Build { building_type, .. } = &build else {
@@ -405,7 +436,7 @@ impl ScriptedSovereign {
         let defence = TechId::new(Self::DEFENCE_TECH);
         let prestige = TechId::new(Self::PRESTIGE_TECH);
         let threat = victory_threat(view);
-        let urgent = if alarmed(view) {
+        let urgent = if self.wary(view) {
             Some(&defence)
         } else if threat.is_some_and(|threat| threat.prestige) {
             Some(&prestige)
@@ -564,7 +595,10 @@ impl ScriptedSovereign {
     }
 
     fn choose_shipyard(&self, view: &WorldView) -> Option<Action> {
-        if view.self_view.stockpiles.minerals < self.ship_economy_mineral_threshold {
+        // Arming does not wait for the ship economy: the yard comes first.
+        if view.self_view.stockpiles.minerals < self.ship_economy_mineral_threshold
+            && !self.wary(view)
+        {
             return None;
         }
         if view.own_systems.iter().any(|s| s.has_shipyard) {
@@ -579,7 +613,12 @@ impl ScriptedSovereign {
 
     fn choose_build(&self, view: &WorldView) -> Option<Action> {
         let stockpiles = &view.self_view.stockpiles;
-        if stockpiles.minerals < self.min_minerals_to_build {
+        // Under the build floor it only builds, with a price list to check the
+        // cost against, the producer of a supply that is running out (an
+        // empty Energy stockpile halves production and starves the fleets).
+        let starving = view.rules.is_some()
+            && (stockpiles.energy <= self.energy_floor || stockpiles.food <= self.food_floor);
+        if stockpiles.minerals < self.min_minerals_to_build && !starving {
             return None;
         }
         // Under a pressure floor: fix that first. Otherwise shore up whichever
@@ -609,7 +648,7 @@ impl ScriptedSovereign {
     /// The defence desk: at war, keep [`HOME_GUARD`](Self::HOME_GUARD) warships.
     fn choose_defence(&self, view: &WorldView, budget: &mut Budget) -> Option<Action> {
         view.rules.as_ref()?;
-        if !alarmed(view) {
+        if !self.wary(view) {
             return None;
         }
         let afloat: i32 = view
@@ -628,6 +667,44 @@ impl ScriptedSovereign {
             return None;
         }
         order_hull(view, Self::DEFENCE_SPEC, budget)
+    }
+
+    /// True iff the bot should arm: it is [`alarmed`], or — with the full
+    /// rules — a neighbour it met at least
+    /// [`WARY_AFTER`](Self::WARY_AFTER) ticks ago still has no treaty with it
+    /// that forbids hostility (its proposals were turned down: armed
+    /// neutrality until that neighbour signs).
+    fn wary(&self, view: &WorldView) -> bool {
+        if alarmed(view) {
+            return true;
+        }
+        if view.rules.is_none() {
+            return false;
+        }
+        foreign_neighbours(view).into_iter().any(|other| {
+            let met = self.plan.contacted.get(other).copied().unwrap_or(view.tick);
+            view.tick.saturating_sub(met) >= Self::WARY_AFTER
+                && !view.treaties.iter().any(|t| {
+                    t.status == TreatyStatus::Active
+                        && t.treaty_type.forbids_hostility()
+                        && t.parties.contains(other)
+                })
+        })
+    }
+
+    /// The war desk: at war, the home guard strikes back. For the lowest-id
+    /// enemy with a revealed system: assault what a guard fleet outguns,
+    /// advance on it, or fall back to the yard (the aggressor's campaign
+    /// rules). It never starts a war.
+    fn choose_counterattack(view: &WorldView) -> Option<Action> {
+        let rules = view.rules.as_ref()?;
+        let enemy = view
+            .neighbours
+            .iter()
+            .filter_map(|n| n.owner.as_ref())
+            .filter(|owner| view.at_war_with.contains(owner))
+            .min()?;
+        choose_campaign(view, enemy, rules.system_defense_per_pop)
     }
 
     /// The trade desk: answer offers, keep one offer and one order going.
@@ -836,6 +913,7 @@ impl Sovereign for ScriptedSovereign {
         // Checked against the price list and conditioned on the view, so a
         // repeat is a new order, not a nag: these bypass the backoff.
         actions.extend(defence);
+        actions.extend(Self::choose_counterattack(view));
         actions.extend(terraform);
         actions.extend(trade);
         actions.extend(aid);
@@ -1112,6 +1190,23 @@ pub(super) fn choose_special_building(view: &WorldView) -> Option<Action> {
     None
 }
 
+/// The first Research Lab: without one there is no Tech income to speak of.
+/// Only with a price list that offers it.
+fn choose_first_lab(view: &WorldView) -> Option<Action> {
+    let rules = view.rules.as_ref()?;
+    let kind = BuildingType::ResearchLab;
+    if !rules.buildings.contains_key(kind.name())
+        || view.own_systems.iter().any(|s| s.count_of(kind) > 0)
+    {
+        return None;
+    }
+    slot_for(view, kind).map(|(planet, slot)| Action::Build {
+        planet,
+        slot,
+        building_type: kind,
+    })
+}
+
 /// The prestige desk, when Influence can win the match: a Monument in the
 /// first free slot, up to one per three owned systems — and up to one per
 /// owned system while a rival holds an Influence lead, to take it. Only with
@@ -1208,6 +1303,11 @@ fn choose_terraform(view: &WorldView, budget: &mut Budget) -> Option<Action> {
         .flat_map(|s| s.owned_planets.iter())
         .filter(|p| p.terraform_ready)
         .min_by(|a, b| a.id.cmp(&b.id))?;
+    // A step is a luxury: never out of the reserve the fleets live on.
+    let after = budget.left.minus(rules.terraform_step_cost);
+    if after.energy < ScriptedSovereign::TRADE_RESERVE {
+        return None;
+    }
     budget
         .spend(rules.terraform_step_cost)
         .then(|| Action::Terraform {

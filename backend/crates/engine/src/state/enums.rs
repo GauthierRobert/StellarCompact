@@ -292,6 +292,15 @@ impl TreatyType {
             Self::Vassalage => "vassalage",
         }
     }
+
+    /// True for the treaties that forbid hostility between their parties
+    /// while active: Ceasefire, Non-Aggression and Alliance. Signing one ends
+    /// a war between its parties; `DeclareWar` and every kinetic action
+    /// against the other party are rejected until it is broken or lapses.
+    #[must_use]
+    pub const fn forbids_hostility(self) -> bool {
+        matches!(self, Self::Ceasefire | Self::NonAggression | Self::Alliance)
+    }
 }
 
 #[cfg(test)]

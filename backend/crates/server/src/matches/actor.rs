@@ -9,8 +9,11 @@
 //!    blocking pool;
 //! 3. `store.commit_tick` — actions, messages/outbox/seat memory, events, snapshot and status
 //!    in **one** transaction;
-//! 4. only after the commit succeeded: swap the published read snapshot and publish to the
-//!    hub (tick heartbeat, events, overlay pointer, owner views).
+//! 4. only after the commit succeeded: swap the authoritative read snapshot, send each
+//!    subscribed owner its view, and publish — on the public topics (tick heartbeat, events,
+//!    overlay pointer) — the tick that is public as of now: this one, or under
+//!    `spectator.delay_ticks = N` the one committed N ticks ago (all queued ticks at once
+//!    when the match concludes).
 //!
 //! A tick that cannot be committed is never published. The actor then stops, marks the match
 //! `PAUSED` when the store still agrees with it, and flags its in-memory copy stale so the
@@ -32,6 +35,7 @@ use tokio::{sync::mpsc, time::MissedTickBehavior};
 use super::{
     model::{Head, PublishedMatch},
     service::{Deps, LiveMatch},
+    spectator::{event_frame, publish_released},
     store::{EventRecord, StateSnapshot, StoreConflict, StoreError, TickCommitRequest},
     telemetry,
 };
@@ -222,7 +226,7 @@ impl Actor {
             }
         }
         let viewers = self.subscribed_owners();
-        let previous = self.live.published();
+        let previous = self.live.authoritative();
         let (resolved_ticks, version) = (self.resolved_ticks, self.version);
         let prepare_meta = Arc::clone(&meta);
         let prepared = tokio::task::spawn_blocking(move || {
@@ -269,33 +273,19 @@ impl Actor {
         self.state = Arc::clone(&prepared.next_state);
         self.inbox = Arc::clone(&prepared.outbox);
         prepared.published.version = new_version;
-        let status = prepared.published.status;
-        let public_tick = prepared.published.tick;
-        let revision = prepared.published.overlay.revision();
-        self.live.publish(prepared.published);
-
+        // The tick is authoritative at once; what spectators get is whatever has left the
+        // delay window (this very tick when there is no delay).
+        let released = self.live.commit(
+            prepared.published,
+            started_at_ms,
+            prepared.event_frames,
+            prepared.changed_systems,
+        );
         let hub = &self.deps.hub;
-        let heartbeat = json!({
-            "tick": public_tick,
-            "status": status.name(),
-            "startedAt": started_at_ms,
-        });
-        hub.publish_with(
-            &topics::ticks(&meta.game_id),
-            Bytes::from(heartbeat.to_string()),
-            Delivery::BestEffort,
-        );
-        let events_topic = topics::events(&meta.game_id);
-        let event_count = prepared.event_frames.len();
-        for frame in prepared.event_frames {
-            hub.publish_with(&events_topic, frame, Delivery::Reliable);
+        let mut event_count = 0;
+        for public in released {
+            event_count += publish_released(hub, &meta.game_id, public);
         }
-        let overlay = json!({ "asOfTick": revision, "changedSystems": prepared.changed_systems });
-        hub.publish_with(
-            &topics::overlay(&meta.game_id),
-            Bytes::from(overlay.to_string()),
-            Delivery::BestEffort,
-        );
         for (owner, faction, view) in prepared.owner_views {
             // Re-check at send time: ownership is the registry's word, not a stale list's.
             if self
@@ -440,16 +430,12 @@ impl Actor {
             }
         };
         if let Some(version) = paused {
-            let published = self
-                .live
-                .published()
-                .with_status(GameStatus::Paused, version);
+            let public = self.live.set_status(GameStatus::Paused, version);
             let heartbeat = json!({
-                "tick": published.tick,
+                "tick": public.tick,
                 "status": GameStatus::Paused.name(),
                 "startedAt": 0,
             });
-            self.live.publish(published);
             self.deps.hub.publish_with(
                 &topics::ticks(&meta.game_id),
                 Bytes::from(heartbeat.to_string()),
@@ -521,11 +507,7 @@ fn prepare(
     for (seq, event) in events.iter().enumerate() {
         let seq = i32::try_from(seq).map_err(|_| "too many events in one tick".to_owned())?;
         let payload = serde_json::to_value(event).map_err(|e| e.to_string())?;
-        let mut frame = payload.clone();
-        if let Value::Object(map) = &mut frame {
-            map.insert("seq".to_owned(), Value::from(seq));
-        }
-        event_frames.push(Bytes::from(frame.to_string()));
+        event_frames.push(event_frame(&payload, seq));
         records.push(EventRecord {
             seq,
             event_type: event.event_type().to_owned(),

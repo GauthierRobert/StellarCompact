@@ -251,19 +251,23 @@ impl MatchService {
     /// # Errors
     /// `404`, or `503` when the store is unavailable.
     pub async fn replay_manifest(&self, id: Uuid) -> Result<ReplayManifestDto, ApiError> {
+        let live = self.entry(id).await?;
         let head = self.store().get(id).await.map_err(store_error)?;
-        if head.committed_ticks == 0 {
+        // The seekable range ends at the public head: under a spectator delay an unfinished
+        // match cannot be replayed up to its authoritative tick.
+        let public = live.public();
+        let Some(last_tick) = public.last_resolved_tick else {
             return Err(ApiError::not_found(
                 "this match has no resolved tick to replay",
             ));
-        }
+        };
         Ok(ReplayManifestDto {
             game_id: id.to_string(),
             game_seed: head.seed,
             profile: head.balance_profile,
             first_tick: head.first_tick,
-            last_tick: head.tick,
-            tick_count: head.committed_ticks,
+            last_tick,
+            tick_count: public.resolved_ticks,
         })
     }
 
@@ -282,12 +286,13 @@ impl MatchService {
     ) -> Result<Arc<ReplayFrameDto>, ApiError> {
         let live = self.entry(id).await?;
         let head = self.store().get(id).await.map_err(store_error)?;
-        if head.committed_ticks == 0 {
+        // Clamped to the public head, never the stored one (spectator delay).
+        let Some(last_public) = live.public().last_resolved_tick else {
             return Err(ApiError::not_found(
                 "this match has no resolved tick to replay",
             ));
-        }
-        let target = tick.clamp(head.first_tick, head.tick);
+        };
+        let target = tick.clamp(head.first_tick, last_public.max(head.first_tick));
         let cache = self.replay_cache();
         if let Some(frame) = cache.get((id, target)) {
             return Ok(frame);

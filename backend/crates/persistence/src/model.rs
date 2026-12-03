@@ -397,6 +397,9 @@ pub struct FactionConfig {
     pub model_tier: String,
     /// Which Sovereign sits the seat.
     pub seat_type: String,
+    /// The owner's display name for the Sovereign (`None` = the default name).
+    /// Presentation only: never engine state.
+    pub display_name: Option<String>,
     /// Last change.
     pub updated_at: DateTime<Utc>,
 }

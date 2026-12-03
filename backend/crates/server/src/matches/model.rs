@@ -111,7 +111,8 @@ fn default_galaxy_shape() -> String {
 pub struct SeatMeta {
     /// The engine faction id.
     pub faction: FactionId,
-    /// Display name (`Sovereign-N`).
+    /// The default display name (`Sovereign-N`). The name shown is the owner's display
+    /// name when the seat has one — see `LiveMatch::seat_name`.
     pub name: String,
     /// Display colour.
     pub tint: &'static str,
@@ -168,7 +169,7 @@ impl MatchMeta {
             .enumerate()
             .map(|(index, (faction, seat_type))| SeatMeta {
                 faction,
-                name: format!("Sovereign-{}", index + 1),
+                name: super::names::default_name(index + 1),
                 tint: tint_of(index),
                 seat_type: *seat_type,
             })
@@ -228,6 +229,31 @@ pub fn public_tick(summary: &GameSummary) -> i64 {
     }
 }
 
+/// [`public_tick`] as spectators see it under a delay of `delay_ticks`: an unfinished match
+/// is shown as it was that many resolved ticks ago; a finished one in full.
+#[must_use]
+pub fn delayed_public_tick(summary: &GameSummary, delay_ticks: u32) -> i64 {
+    if matches!(summary.status, GameStatus::Concluded | GameStatus::Archived) {
+        return public_tick(summary);
+    }
+    let visible = summary
+        .committed_ticks
+        .saturating_sub(i64::from(delay_ticks))
+        .max(0);
+    summary.first_tick + visible
+}
+
+/// The delay a summary reports: the configured one while the match can still be played,
+/// `0` once it is over (nothing is held back any more).
+#[must_use]
+pub fn reported_delay(status: GameStatus, delay_ticks: u32) -> u32 {
+    if matches!(status, GameStatus::Concluded | GameStatus::Archived) {
+        0
+    } else {
+        delay_ticks
+    }
+}
+
 // ---- wire DTOs ---------------------------------------------------------------------
 
 /// `GameSummary` — the head of a match.
@@ -259,6 +285,9 @@ pub struct GameSummaryDto {
     pub is_creator: bool,
     /// Whether the caller may start/pause/resume it (the creator or an operator).
     pub can_control: bool,
+    /// Ticks by which everything public about this match lags its authoritative state
+    /// (`spectator.delay_ticks`); `0` when it is live or over.
+    pub spectator_delay_ticks: u32,
 }
 
 /// `201` body of `POST /api/games`: the summary plus, once, the invite secret.
@@ -991,9 +1020,9 @@ impl PublishedMatch {
         }
     }
 
-    /// The `GameSummary` of this snapshot.
+    /// The `GameSummary` of this snapshot, reporting a spectator delay of `delay_ticks`.
     #[must_use]
-    pub fn summary(&self, meta: &MatchMeta) -> GameSummaryDto {
+    pub fn summary(&self, meta: &MatchMeta, delay_ticks: u32) -> GameSummaryDto {
         GameSummaryDto {
             game_id: meta.game_id.clone(),
             game_seed: meta.seed,
@@ -1008,12 +1037,17 @@ impl PublishedMatch {
             // Filled per caller by `MatchService::summary_for`.
             is_creator: false,
             can_control: false,
+            spectator_delay_ticks: reported_delay(self.status, delay_ticks),
         }
     }
 
-    /// The public `SpectatorView`.
+    /// The public `SpectatorView`; `name_of` resolves a seat's display name.
     #[must_use]
-    pub fn spectator(&self, meta: &MatchMeta) -> SpectatorViewDto {
+    pub fn spectator(
+        &self,
+        meta: &MatchMeta,
+        name_of: impl Fn(&SeatMeta) -> String,
+    ) -> SpectatorViewDto {
         SpectatorViewDto {
             game_id: meta.game_id.clone(),
             tick: self.tick,
@@ -1024,7 +1058,7 @@ impl PublishedMatch {
                 .iter()
                 .map(|seat| FactionIdentityDto {
                     faction_id: seat.faction.as_str().to_owned(),
-                    name: seat.name.clone(),
+                    name: name_of(seat),
                     tint: seat.tint,
                 })
                 .collect(),

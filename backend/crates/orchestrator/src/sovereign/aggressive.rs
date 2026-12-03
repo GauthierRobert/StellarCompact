@@ -693,7 +693,11 @@ fn choose_attack(view: &WorldView, rival: &FactionId, capturing_only: bool) -> O
 ///    Shipyard, where new hulls join it, and wait there.
 ///
 /// Moves need Energy above the supply floor.
-fn choose_campaign(view: &WorldView, rival: &FactionId, defence_per_pop: f64) -> Option<Action> {
+pub(super) fn choose_campaign(
+    view: &WorldView,
+    rival: &FactionId,
+    defence_per_pop: f64,
+) -> Option<Action> {
     let needed = |rough: i32| {
         AggressiveScriptedSovereign::ASSAULT_MARGIN * f64::from(rough) * defence_per_pop
     };

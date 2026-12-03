@@ -24,7 +24,7 @@ use uuid::Uuid;
 use super::{
     CommitOutcome, EventsPage, FactionConfig, GameSummary, LoadedSnapshot, MAX_EVENTS_PAGE,
     MAX_GAMES_PAGE, MAX_SEATS_PAGE, MAX_TICK_LOG_PAGE, MatchStore, NewMatch, ReplayBase, SeatRef,
-    SeatWrite, SnapshotKind, StateSnapshot, StoreConflict, StoreError, StoreResult, StoredEvent,
+    SeatName, SeatWrite, SnapshotKind, StateSnapshot, StoreConflict, StoreError, StoreResult, StoredEvent,
     TickCommitRequest, TickLogEntry,
 };
 
@@ -48,6 +48,9 @@ struct Game {
     /// Ordered by `(tick, seq)`.
     events: Vec<StoredEvent>,
     seats: BTreeMap<String, FactionConfig>,
+    /// Comparison key of each named seat's display name (the unique index of the
+    /// PostgreSQL store).
+    name_keys: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default)]
@@ -220,6 +223,7 @@ impl MatchStore for MemoryStore {
                         hard_constraints: serde_json::Value::Array(Vec::new()),
                         model_tier: seat.model_tier,
                         seat_type: seat.seat_type,
+                        display_name: None,
                         updated_at: now,
                     },
                 )
@@ -238,6 +242,7 @@ impl MatchStore for MemoryStore {
                 ticks: Vec::new(),
                 events: Vec::new(),
                 seats,
+                name_keys: BTreeMap::new(),
             },
         );
         Ok(summary)
@@ -606,10 +611,9 @@ impl MatchStore for MemoryStore {
             .games
             .get_mut(&write.game_id)
             .ok_or_else(|| not_found(write.game_id))?;
-        let owner = game
-            .seats
-            .get(&write.seat_id)
-            .and_then(|s| s.owner_principal.clone());
+        let previous = game.seats.get(&write.seat_id);
+        let owner = previous.and_then(|s| s.owner_principal.clone());
+        let display_name = previous.and_then(|s| s.display_name.clone());
         let config = FactionConfig {
             game_id: write.game_id,
             seat_id: write.seat_id.clone(),
@@ -619,10 +623,52 @@ impl MatchStore for MemoryStore {
             hard_constraints: write.hard_constraints,
             model_tier: write.model_tier,
             seat_type: write.seat_type,
+            display_name,
             updated_at: Utc::now(),
         };
         game.seats.insert(write.seat_id, config.clone());
         Ok(config)
+    }
+
+    async fn set_display_name(
+        &self,
+        id: Uuid,
+        seat_id: &str,
+        name: Option<SeatName>,
+    ) -> StoreResult<FactionConfig> {
+        if let Some(name) = &name {
+            non_blank("display name", &name.name)?;
+            non_blank("display name key", &name.key)?;
+        }
+        let mut inner = self.lock();
+        let game = inner.games.get_mut(&id).ok_or_else(|| not_found(id))?;
+        if !game.seats.contains_key(seat_id) {
+            return Err(seat_not_found(id, seat_id));
+        }
+        if let Some(name) = &name
+            && game
+                .name_keys
+                .iter()
+                .any(|(seat, key)| seat != seat_id && *key == name.key)
+        {
+            return Err(StoreConflict::DisplayNameTaken.into());
+        }
+        let seat = game
+            .seats
+            .get_mut(seat_id)
+            .ok_or_else(|| seat_not_found(id, seat_id))?;
+        match name {
+            Some(name) => {
+                game.name_keys.insert(seat_id.to_owned(), name.key);
+                seat.display_name = Some(name.name);
+            }
+            None => {
+                game.name_keys.remove(seat_id);
+                seat.display_name = None;
+            }
+        }
+        seat.updated_at = Utc::now();
+        Ok(seat.clone())
     }
 
     async fn bind_owner(

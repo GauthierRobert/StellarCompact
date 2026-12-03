@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::{
     CommitOutcome, EventsPage, FactionConfig, GameSummary, LoadedSnapshot, MatchStore, NewMatch,
-    ReplayBase, SeatRef, SeatWrite, StoreConflict, StoreError, StoreResult, TickCommitRequest,
+    ReplayBase, SeatName, SeatRef, SeatWrite, StoreConflict, StoreError, StoreResult, TickCommitRequest,
     TickLogEntry,
 };
 
@@ -68,6 +68,7 @@ fn map(error: DbError) -> StoreError {
         DbError::Conflict(conflict) => StoreError::Conflict(match conflict {
             Conflict::GameExists(_) => StoreConflict::GameExists,
             Conflict::SeatOwned { .. } => StoreConflict::SeatOwned,
+            Conflict::DisplayNameTaken { .. } => StoreConflict::DisplayNameTaken,
             Conflict::TickAlreadyCommitted { tick, expected, .. } => {
                 StoreConflict::TickAlreadyCommitted { tick, expected }
             }
@@ -264,6 +265,19 @@ impl MatchStore for PostgresStore {
                 model_tier: &write.model_tier,
                 seat_type: &write.seat_type,
             })
+            .await
+            .map_err(map)
+    }
+
+    async fn set_display_name(
+        &self,
+        id: Uuid,
+        seat_id: &str,
+        name: Option<SeatName>,
+    ) -> StoreResult<FactionConfig> {
+        let name = name.as_ref().map(|n| (n.name.as_str(), n.key.as_str()));
+        self.seats
+            .set_display_name(id, seat_id, name)
             .await
             .map_err(map)
     }

@@ -14,18 +14,92 @@ use stellar_orchestrator::{WorldView, WorldViewBuilder};
 use uuid::Uuid;
 
 use super::{
-    model::{FactionRowDto, JoinPolicy, public_tick},
+    model::{FactionRowDto, JoinPolicy, MatchMeta, delayed_public_tick},
+    names::{self, NameError},
     seats::{SeatType, sovereign_config},
     service::{
         LiveMatch, MatchService, blocking, directives_locked, has_started, parse_game_id,
         store_error,
     },
-    store::{FactionConfig, MAX_SEATS_PAGE, SeatWrite},
+    store::{FactionConfig, MAX_SEATS_PAGE, SeatName, SeatWrite, StoreConflict, StoreError},
 };
 use crate::{error::ApiError, telemetry::constant_time_eq};
 
 const DIRECTIVES_LOCKED: &str = "a Sovereign's configuration is frozen from the first start of \
                                  its match until the match is concluded";
+
+const NAME_LOCKED: &str = "displayName: a Sovereign can only be named before its match first \
+                           starts";
+
+/// What a request asks of a seat's display name.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum NameChange {
+    /// `displayName` absent: leave it as it is.
+    #[default]
+    Keep,
+    /// `displayName: null` (or blank): back to the default `Sovereign-N`.
+    Clear,
+    /// `displayName: "…"`: untrusted text, validated by [`names::validate`].
+    Set(String),
+}
+
+impl<'de> Deserialize<'de> for NameChange {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Only reached when the field is present: `null` clears, a string sets.
+        Ok(match Option::<String>::deserialize(deserializer)? {
+            None => Self::Clear,
+            Some(name) => Self::Set(name),
+        })
+    }
+}
+
+/// A refused display name as a response: `400` for a name that is not acceptable, `409`
+/// for one another seat holds. The detail starts with `displayName:` so a client can show
+/// it next to the field.
+fn name_error(error: NameError) -> ApiError {
+    let detail = format!("displayName: {error} [{}]", error.code());
+    match error {
+        NameError::Taken => ApiError::conflict(detail),
+        _ => ApiError::bad_request(detail),
+    }
+}
+
+/// The 1-based number of a seat (`Sovereign-N`), `0` when it is not a seat of the match.
+fn seat_number(meta: &MatchMeta, seat_id: &str) -> usize {
+    meta.seats
+        .iter()
+        .position(|seat| seat.faction.as_str() == seat_id)
+        .map_or(0, |index| index + 1)
+}
+
+/// Validates a requested name for `seat_id` against the rules and the other seats' names.
+/// `Ok(None)`: the seat goes back to its default name.
+fn checked_name(
+    meta: &MatchMeta,
+    rows: &[FactionConfig],
+    seat_id: &str,
+    raw: &str,
+    reserved_words: &[String],
+) -> Result<Option<SeatName>, NameError> {
+    // A blank name means "no name", like `null`.
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let Some(valid) = names::validate(raw, seat_number(meta, seat_id), reserved_words)? else {
+        return Ok(None);
+    };
+    let others = rows
+        .iter()
+        .filter(|row| row.seat_id != seat_id)
+        .filter_map(|row| row.display_name.as_deref());
+    if names::taken(&valid.key, others) {
+        return Err(NameError::Taken);
+    }
+    Ok(Some(SeatName {
+        name: valid.name,
+        key: valid.key,
+    }))
+}
 
 /// `POST /api/games/{id}/factions` response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -37,6 +111,10 @@ pub struct AttachedDto {
     pub game_id: String,
     /// The seat within the game.
     pub seat_id: String,
+    /// The name the seat is shown under (its display name, else `Sovereign-N`).
+    pub name: String,
+    /// The owner's display name; `null` while the seat uses its default name.
+    pub display_name: Option<String>,
 }
 
 /// `FactionConfigView`. The sensitive fields are populated only for the seat's owner.
@@ -53,6 +131,10 @@ pub struct FactionConfigViewDto {
     pub configured: bool,
     /// Whether the requester is the seat's owner.
     pub owner: bool,
+    /// The name the seat is shown under (public): its display name, else `Sovereign-N`.
+    pub name: String,
+    /// The owner's display name (public); `null` while the seat uses its default name.
+    pub display_name: Option<String>,
     /// Owner-only.
     pub persona: Option<String>,
     /// Owner-only (empty otherwise).
@@ -77,6 +159,8 @@ pub struct DirectivesPatch {
     pub hard_constraints: Option<Vec<String>>,
     /// Replacement orchestration tier.
     pub model_tier: Option<ModelTier>,
+    /// The display name: absent keeps it, `null` clears it, a string sets it.
+    pub display_name: NameChange,
 }
 
 /// One row of `GET /api/me/games`.
@@ -127,6 +211,7 @@ fn parse_handle(faction_id: &str) -> Result<(Uuid, &str), ApiError> {
 }
 
 fn view(
+    meta: &MatchMeta,
     row: &FactionConfig,
     default_tier: ModelTier,
     requester: Option<&str>,
@@ -140,6 +225,11 @@ fn view(
         seat_id: row.seat_id.clone(),
         configured: row.owner_principal.is_some(),
         owner: is_owner,
+        name: row
+            .display_name
+            .clone()
+            .unwrap_or_else(|| names::default_name(seat_number(meta, &row.seat_id))),
+        display_name: row.display_name.clone(),
         persona: config.as_ref().map(|c| c.persona().to_owned()),
         goals: config
             .as_ref()
@@ -188,6 +278,7 @@ impl MatchService {
         principal: &str,
         draft: SovereignDraft,
         join_code: Option<&str>,
+        display_name: NameChange,
     ) -> Result<AttachedDto, ApiError> {
         let (live, _control) = self.with_control(parse_game_id(game_id)?).await?;
         let explicit_tier = draft.model_tier;
@@ -198,10 +289,39 @@ impl MatchService {
         let id = live.meta.id;
 
         let rows = store.seats(id).await.map_err(store_error)?;
-        let already_owns = rows
+        let owned = rows
             .iter()
-            .any(|row| row.owner_principal.as_deref() == Some(principal));
+            .find(|row| row.owner_principal.as_deref() == Some(principal));
+        let already_owns = owned.is_some();
         let head = store.get(id).await.map_err(store_error)?;
+        let reserved = &self.deps().settings.names.reserved_words;
+        // A name is checked before anything is written. For a first-time attach the seat
+        // is not known yet, so the one rule that depends on it — "your own default name is
+        // fine" — is settled once the seat is claimed.
+        let mut name_write: Option<Option<SeatName>> = None;
+        match (&display_name, owned) {
+            (NameChange::Keep, _) => {}
+            (NameChange::Clear, _) => name_write = Some(None),
+            (NameChange::Set(raw), Some(seat)) => {
+                let checked = checked_name(&live.meta, &rows, &seat.seat_id, raw, reserved)
+                    .map_err(name_error)?;
+                name_write = Some(checked);
+            }
+            (NameChange::Set(raw), None) => {
+                match checked_name(&live.meta, &rows, "", raw, reserved) {
+                    Ok(checked) => name_write = Some(checked),
+                    Err(NameError::ImitatesDefault) => {}
+                    Err(error) => return Err(name_error(error)),
+                }
+            }
+        }
+        // Names are fixed once the match has started — and stay fixed after it concludes.
+        if let (Some(seat), Some(write)) = (owned, &name_write)
+            && has_started(&head)
+            && write.as_ref().map(|n| n.name.as_str()) != seat.display_name.as_deref()
+        {
+            return Err(ApiError::conflict(NAME_LOCKED));
+        }
         if already_owns {
             if directives_locked(&head) {
                 return Err(ApiError::conflict(DIRECTIVES_LOCKED));
@@ -246,10 +366,22 @@ impl MatchService {
         let Some(seat) = claimed else {
             return Err(ApiError::forbidden("this match has no free seat"));
         };
-        let written = store
+        if let (NameChange::Set(raw), None) = (&display_name, &name_write) {
+            // Deferred above: the name looks like a default seat name. It is acceptable
+            // only if it is this very seat's.
+            let checked = checked_name(&live.meta, &rows, &seat.seat_id, raw, reserved)
+                .map_err(name_error)?;
+            name_write = Some(checked);
+        }
+        let mut written = store
             .upsert_seat(write_of(&seat, &config))
             .await
             .map_err(store_error)?;
+        if let Some(write) = name_write
+            && write.as_ref().map(|n| n.name.as_str()) != written.display_name.as_deref()
+        {
+            written = self.write_name(&live, &written.seat_id, write).await?;
+        }
         if self
             .deps()
             .ownership
@@ -262,8 +394,35 @@ impl MatchService {
         Ok(AttachedDto {
             faction_id: handle(&live.meta.game_id, &written.seat_id),
             game_id: live.meta.game_id.clone(),
+            name: written.display_name.clone().unwrap_or_else(|| {
+                names::default_name(seat_number(&live.meta, &written.seat_id))
+            }),
+            display_name: written.display_name,
             seat_id: written.seat_id,
         })
+    }
+
+    /// Stores a seat's display name and mirrors it into the match in memory. The store is
+    /// the last word on uniqueness (two server processes, or a writer racing this one).
+    async fn write_name(
+        &self,
+        live: &LiveMatch,
+        seat_id: &str,
+        name: Option<SeatName>,
+    ) -> Result<FactionConfig, ApiError> {
+        let written = match self
+            .store()
+            .set_display_name(live.meta.id, seat_id, name)
+            .await
+        {
+            Ok(written) => written,
+            Err(StoreError::Conflict(StoreConflict::DisplayNameTaken)) => {
+                return Err(name_error(NameError::Taken));
+            }
+            Err(other) => return Err(store_error(other)),
+        };
+        live.set_seat_name(seat_id, written.display_name.clone());
+        Ok(written)
     }
 
     async fn seat_row(
@@ -294,8 +453,8 @@ impl MatchService {
         faction_id: &str,
         requester: Option<&str>,
     ) -> Result<FactionConfigViewDto, ApiError> {
-        let (_, row) = self.seat_row(faction_id).await?;
-        Ok(view(&row, self.default_tier(), requester))
+        let (live, row) = self.seat_row(faction_id).await?;
+        Ok(view(&live.meta, &row, self.default_tier(), requester))
     }
 
     /// Applies the present fields of `patch` to a seat's standing directives.
@@ -329,6 +488,31 @@ impl MatchService {
         if directives_locked(&head) {
             return Err(ApiError::conflict(DIRECTIVES_LOCKED));
         }
+        // The name first: a refused name must not leave half a patch behind.
+        let name_write = match &patch.display_name {
+            NameChange::Keep => None,
+            NameChange::Clear => Some(None),
+            NameChange::Set(raw) => {
+                let rows = self
+                    .store()
+                    .seats(live.meta.id)
+                    .await
+                    .map_err(store_error)?;
+                let reserved = &self.deps().settings.names.reserved_words;
+                Some(
+                    checked_name(&live.meta, &rows, &row.seat_id, raw, reserved)
+                        .map_err(name_error)?,
+                )
+            }
+        }
+        .filter(|write| write.as_ref().map(|n| n.name.as_str()) != row.display_name.as_deref());
+        if name_write.is_some() && has_started(&head) {
+            return Err(ApiError::conflict(NAME_LOCKED));
+        }
+        let row = match name_write {
+            Some(write) => self.write_name(&live, &row.seat_id, write).await?,
+            None => row,
+        };
         let current = sovereign_config(Some(&row), self.default_tier());
         let keeps_persona = patch.custom_persona.is_none() && patch.persona_preset.is_none();
         let draft = SovereignDraft {
@@ -353,7 +537,7 @@ impl MatchService {
             .upsert_seat(write_of(&row, &config))
             .await
             .map_err(store_error)?;
-        Ok(view(&written, self.default_tier(), Some(requester)))
+        Ok(view(&live.meta, &written, self.default_tier(), Some(requester)))
     }
 
     /// The games `principal` owns a seat in, ascending by game id.
@@ -366,6 +550,7 @@ impl MatchService {
             .seats_owned_by(principal, MAX_SEATS_PAGE)
             .await
             .map_err(store_error)?;
+        let delay = self.deps().settings.spectator.delay_ticks;
         let mut games = Vec::with_capacity(seats.len());
         let mut head = None;
         for seat in seats {
@@ -388,7 +573,7 @@ impl MatchService {
                 game_id,
                 seat_id: seat.seat_id,
                 status: game.status.name(),
-                tick: public_tick(game),
+                tick: delayed_public_tick(game, delay),
                 game_seed: game.seed,
                 balance_profile: game.balance_profile.clone(),
                 faction_count: game
@@ -411,7 +596,7 @@ impl MatchService {
     /// `404` for an unknown match.
     pub async fn factions(&self, game_id: &str) -> Result<Vec<FactionRowDto>, ApiError> {
         let live = self.entry_by_str(game_id).await?;
-        let published = live.published();
+        let published = live.public();
         let ownership = &self.deps().ownership;
         Ok(live
             .meta
@@ -420,7 +605,7 @@ impl MatchService {
             .zip(published.standings.iter())
             .map(|(seat, standing)| FactionRowDto {
                 faction_id: seat.faction.as_str().to_owned(),
-                name: seat.name.clone(),
+                name: live.seat_name(seat),
                 tint: seat.tint,
                 seat_type: seat.seat_type.name(),
                 status: if standing.eliminated {
@@ -469,7 +654,8 @@ impl MatchService {
                 "a faction's view is available only to the owner of that seat",
             ));
         }
-        let published = live.published();
+        // The owner's own view is never delayed: it is fogged to what that faction knows.
+        let published = live.authoritative();
         let meta = std::sync::Arc::clone(&live.meta);
         let faction = seat.faction.clone();
         blocking(move || {

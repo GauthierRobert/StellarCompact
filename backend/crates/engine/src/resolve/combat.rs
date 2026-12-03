@@ -243,12 +243,13 @@ fn resolve_system_assault(
     } else {
         1.0
     };
-    // The population of an owned system fights for it alongside the garrison.
-    let militia = if defender_owner.is_some() {
-        jmath::long_to_f64(system.population.max(0)) * c.militia_defense_per_pop
-    } else {
-        0.0
-    };
+    // The population of an owned system fights for it alongside the garrison
+    // — harder when it is the last system its faction has.
+    let militia = defender_owner.as_ref().map_or(0.0, |owner| {
+        jmath::long_to_f64(system.population.max(0))
+            * c.militia_defense_per_pop
+            * last_stand_mod(state, owner, c)
+    });
     let defend_power = (garrison_defense + militia) * c.terrain_defense_mod * platform;
 
     let key = format!("s|{attacker_id}|{}", system.id);
@@ -343,6 +344,34 @@ pub fn militia_defense(population: i64, profile: &BalanceProfile) -> f64 {
     jmath::long_to_f64(population.max(0))
         * profile.combat.militia_defense_per_pop
         * profile.combat.terrain_defense_mod
+}
+
+/// `combat.lastStandMilitiaMod` if `owner` holds exactly one system, else 1.
+fn last_stand_mod(state: &GameState, owner: &FactionId, c: &Combat) -> f64 {
+    let mut owned = state.systems.values().filter(|s| s.is_owned_by(owner));
+    if owned.next().is_some() && owned.next().is_none() {
+        c.last_stand_militia_mod
+    } else {
+        1.0
+    }
+}
+
+/// The population-equivalent strength of `system`'s militia: its population,
+/// multiplied by `combat.lastStandMilitiaMod` (rounded down) when it is the
+/// last system its owner has. Times [`militia_defense`] of one head, this is
+/// the defence the system puts up before garrison fleets and a platform.
+#[must_use]
+pub fn militia_strength(state: &GameState, system: &ActiveSystem, profile: &BalanceProfile) -> i64 {
+    let population = system.population.max(0);
+    let Some(owner) = system.owner.as_ref() else {
+        return population;
+    };
+    let scaled = jmath::long_to_f64(population) * last_stand_mod(state, owner, &profile.combat);
+    // Saturating float-to-int; a population is far inside `i64`.
+    #[allow(clippy::cast_possible_truncation)]
+    {
+        scaled.floor() as i64
+    }
 }
 
 /// True iff `fleet`, winning an assault, would also take the system: its

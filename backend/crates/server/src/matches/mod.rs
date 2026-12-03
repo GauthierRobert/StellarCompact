@@ -6,6 +6,8 @@
 //! * [`actor`] — the tick loop: resolve → commit in one transaction → publish;
 //! * [`service`] — the registry, lifecycle, boot resume and shutdown;
 //! * [`model`] — published read snapshots and wire DTOs;
+//! * [`names`] — validation of Sovereign display names;
+//! * [`spectator`] — the spectator delay: the public snapshot and the ticks queued behind it;
 //! * [`api`] — the REST handlers; [`live`] — the STOMP and tile seams.
 
 pub mod actor;
@@ -15,9 +17,11 @@ pub mod factions;
 pub mod live;
 pub mod llm;
 pub mod model;
+pub mod names;
 pub mod replay;
 pub mod seats;
 pub mod service;
+pub mod spectator;
 pub mod store;
 pub mod telemetry;
 

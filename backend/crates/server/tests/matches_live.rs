@@ -25,7 +25,7 @@ use stellar_server::{
         MatchStore,
         store::{
             CommitOutcome, EventsPage, FactionConfig, GameSummary, LoadedSnapshot, NewMatch,
-            ReplayBase, SeatRef, SeatWrite, StoreError, TickCommitRequest, TickLogEntry,
+            ReplayBase, SeatName, SeatRef, SeatWrite, StoreError, TickCommitRequest, TickLogEntry,
         },
     },
     stomp::{
@@ -883,6 +883,14 @@ impl MatchStore for FaultyStore {
     }
     async fn upsert_seat(&self, write: SeatWrite) -> StoreResult<FactionConfig> {
         self.inner.upsert_seat(write).await
+    }
+    async fn set_display_name(
+        &self,
+        id: Uuid,
+        seat_id: &str,
+        name: Option<SeatName>,
+    ) -> StoreResult<FactionConfig> {
+        self.inner.set_display_name(id, seat_id, name).await
     }
     async fn bind_owner(
         &self,

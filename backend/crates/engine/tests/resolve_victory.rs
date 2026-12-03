@@ -96,6 +96,8 @@ fn profile(k: &Knobs) -> BalanceProfile {
         domination: Domination {
             system_pct: k.domination_pct,
             hold_ticks: 0,
+            seat_discount: 0.0,
+            min_system_pct: 0.0,
         },
         economic: Economic {
             influence_target: k.influence_target,

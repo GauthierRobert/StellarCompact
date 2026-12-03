@@ -502,6 +502,11 @@ pub struct Combat {
     /// omitted, means an ungarrisoned system falls to any assault).
     #[serde(default)]
     pub militia_defense_per_pop: f64,
+    /// Multiplier on the militia of a faction's **last** system: a people
+    /// with nowhere left to go fights harder (`>= 1`; 0, the default when
+    /// omitted, is read as 1: no last stand).
+    #[serde(default)]
+    pub last_stand_militia_mod: f64,
 }
 
 canonical_record!(Combat as "Combat" {
@@ -519,6 +524,7 @@ canonical_record!(Combat as "Combat" {
     loss_fraction_loser => "lossFractionLoser",
     capture_min_attack_power => "captureMinAttackPower",
     militia_defense_per_pop => "militiaDefensePerPop",
+    last_stand_militia_mod => "lastStandMilitiaMod",
 });
 
 impl Combat {
@@ -548,6 +554,7 @@ impl Combat {
             loss_fraction_loser: 1.0,
             capture_min_attack_power: 0.0,
             militia_defense_per_pop: 0.0,
+            last_stand_militia_mod: 1.0,
         }
     }
 
@@ -564,6 +571,9 @@ impl Combat {
         self.loss_fraction_winner = non_negative(self.loss_fraction_winner);
         self.capture_min_attack_power = non_negative(self.capture_min_attack_power);
         self.militia_defense_per_pop = non_negative(self.militia_defense_per_pop);
+        if self.last_stand_militia_mod <= 0.0 {
+            self.last_stand_militia_mod = 1.0;
+        }
         self
     }
 }
@@ -747,11 +757,35 @@ pub struct Domination {
     /// 0 = wins on the first qualifying tick).
     #[serde(default)]
     pub hold_ticks: i32,
+    /// How much the required share falls for every faction beyond two that
+    /// started the match, in `[0, 1)` (0: the same share at every table
+    /// size). See [`Domination::share_for`].
+    #[serde(default)]
+    pub seat_discount: f64,
+    /// The share the seat discount never goes below, in `[0, 1]` (0: no
+    /// floor other than the discount itself).
+    #[serde(default)]
+    pub min_system_pct: f64,
 }
 canonical_record!(Domination as "Domination" {
     system_pct => "systemPct",
     hold_ticks => "holdTicks",
+    seat_discount => "seatDiscount",
+    min_system_pct => "minSystemPct",
 });
+
+impl Domination {
+    /// The share of the active systems a bloc must own in a match that began
+    /// with `factions` factions: `systemPct - seatDiscount x (factions - 2)`,
+    /// never below `minSystemPct` and never above `systemPct`. A crowded
+    /// galaxy is dominated with a smaller share than a duel.
+    #[must_use]
+    pub fn share_for(&self, factions: usize) -> f64 {
+        let extra = u32::try_from(factions.saturating_sub(2)).unwrap_or(u32::MAX);
+        let discounted = self.system_pct - self.seat_discount * f64::from(extra);
+        discounted.max(self.min_system_pct).min(self.system_pct)
+    }
+}
 
 /// Economic: Influence target, or top of the table for a streak.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

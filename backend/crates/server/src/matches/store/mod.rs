@@ -87,6 +87,9 @@ pub enum StoreConflict {
     /// Another principal owns the seat.
     #[error("the seat is owned by another principal")]
     SeatOwned,
+    /// Another seat of the match already carries the display name.
+    #[error("the display name is taken by another seat of this match")]
+    DisplayNameTaken,
 }
 
 /// Everything a store call can fail with.
@@ -202,6 +205,15 @@ pub struct SeatWrite {
     pub seat_type: String,
 }
 
+/// A validated display name with its comparison key (see `matches::names`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatName {
+    /// The name as shown.
+    pub name: String,
+    /// Its comparison key: two names with the same key are the same name.
+    pub key: String,
+}
+
 /// Durable storage of matches, their logs and their seats.
 #[async_trait]
 pub trait MatchStore: Send + Sync + fmt::Debug {
@@ -285,6 +297,16 @@ pub trait MatchStore: Send + Sync + fmt::Debug {
 
     /// Creates or replaces a seat's configuration (never its owner).
     async fn upsert_seat(&self, write: SeatWrite) -> StoreResult<FactionConfig>;
+
+    /// Sets (`Some`) or clears (`None`) a seat's display name; never its configuration or
+    /// owner. The key is the name's comparison form: unique within the match
+    /// ([`StoreConflict::DisplayNameTaken`] otherwise).
+    async fn set_display_name(
+        &self,
+        id: Uuid,
+        seat_id: &str,
+        name: Option<SeatName>,
+    ) -> StoreResult<FactionConfig>;
 
     /// Binds `principal` as the owner of a seat. Idempotent; never steals.
     async fn bind_owner(

@@ -148,6 +148,18 @@ max_llm_seats_per_principal = 16
 # CREATED/LOBBY/PAUSED matches untouched for this long are archived ("0s" = never).
 idle_archive_after = "7days"
 
+[spectator]
+# Ticks by which everything public about an unfinished match (state, leaderboard, factions,
+# overlay, events, replay, the tick in summaries and on the live topics) lags the
+# authoritative state. 0 = live. Seat owners still get their own fogged view live; a
+# concluded match is published in full at once. At most 1024: each running match keeps that
+# many resolved states in memory.
+delay_ticks = 0
+
+[names]
+# A Sovereign display name may not contain any of these as a whole word (case-insensitive).
+reserved_words = ["admin", "administrator", "moderator", "operator", "official", "system", "server", "engine", "referee", "spectator", "stellar"]
+
 [tiles]
 cache_capacity = 4096
 # Tile generations queued or running at once; a miss beyond it is 503 + Retry-After.

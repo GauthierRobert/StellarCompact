@@ -24,10 +24,7 @@ fn binding_peace_treaty<'a>(
 ) -> Option<&'a Treaty> {
     state.treaties.values().find(|treaty| {
         treaty.status == TreatyStatus::Active
-            && matches!(
-                treaty.treaty_type,
-                TreatyType::NonAggression | TreatyType::Alliance | TreatyType::Ceasefire
-            )
+            && treaty.treaty_type.forbids_hostility()
             && treaty.parties.contains(a)
             && treaty.parties.contains(b)
     })

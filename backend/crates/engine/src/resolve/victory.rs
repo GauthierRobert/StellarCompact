@@ -261,8 +261,29 @@ pub fn hold_rule(profile: &BalanceProfile, hold_key: &str) -> Option<(VictoryKin
     }
 }
 
+/// [`thresholds`] as they apply in a match that began with `factions`
+/// factions: `systemPct` is the share that table size requires
+/// ([`domination_share`]); every other threshold is the same at every size.
+#[must_use]
+pub fn thresholds_for(
+    profile: &BalanceProfile,
+    kind: VictoryKind,
+    factions: usize,
+) -> BTreeMap<&'static str, f64> {
+    let mut thresholds = thresholds(profile, kind);
+    if kind == VictoryKind::Domination {
+        thresholds.insert(
+            "systemPct",
+            profile.victory.domination.share_for(factions),
+        );
+    }
+    thresholds
+}
+
 /// The thresholds of the condition `kind`, by balance-config key (public
-/// configuration: what a faction must reach to meet the condition).
+/// configuration: what a faction must reach to meet the condition). For
+/// Domination this is the profile's undiscounted `systemPct`; a match's own
+/// share is [`thresholds_for`].
 #[must_use]
 pub fn thresholds(profile: &BalanceProfile, kind: VictoryKind) -> BTreeMap<&'static str, f64> {
     let cfg = &profile.victory;
@@ -490,16 +511,56 @@ fn group_systems(state: &GameState, group: &[FactionId]) -> f64 {
     jmath::len_to_f64(controlled)
 }
 
+/// The share of the active systems a bloc must own to meet the Domination
+/// condition in this match: `victory.domination.systemPct`, lowered by
+/// `seatDiscount` for every faction beyond two the match began with (the
+/// eliminated count: the table size is fixed at the start), never below
+/// `minSystemPct`.
+#[must_use]
+pub fn domination_share(state: &GameState, profile: &BalanceProfile) -> f64 {
+    profile.victory.domination.share_for(state.factions.len())
+}
+
+/// The bloc that dominates: it owns at least its required share of the
+/// active systems **and more than any other bloc** (with a discounted share
+/// two factions can both reach it; neither dominates while they are level).
+///
+/// The seat discount is for a faction on its own: an alliance bloc of two or
+/// more needs the full `systemPct`, whatever the table size.
 fn domination(state: &GameState, cfg: &Victory) -> Vec<FactionId> {
     let habitable = state.systems.len();
     if habitable == 0 {
         return Vec::new();
     }
-    let required = cfg.domination.system_pct * jmath::len_to_f64(habitable);
-    alliance_groups(state)
-        .into_iter()
-        .find(|group| group_systems(state, group) >= required)
-        .unwrap_or_default()
+    let lone_share = cfg.domination.share_for(state.factions.len());
+    let mut best: Option<(f64, Vec<FactionId>)> = None;
+    let mut level = false;
+    for group in alliance_groups(state) {
+        let held = group_systems(state, &group);
+        match &best {
+            Some((most, _)) if held < *most => {}
+            Some((most, _)) if jmath::double_cmp(held, *most).is_eq() => level = true,
+            _ => {
+                best = Some((held, group));
+                level = false;
+            }
+        }
+    }
+    match best {
+        Some((held, group)) if !level => {
+            let share = if group.len() > 1 {
+                cfg.domination.system_pct
+            } else {
+                lone_share
+            };
+            if held >= share * jmath::len_to_f64(habitable) {
+                group
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn economic(state: &GameState, cfg: &Victory) -> Vec<FactionId> {

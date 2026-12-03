@@ -308,6 +308,8 @@ pub const fn victory() -> Victory {
         Domination {
             system_pct: 0.6,
             hold_ticks: 0,
+            seat_discount: 0.0,
+            min_system_pct: 0.0,
         },
         Economic {
             influence_target: 1000.0,

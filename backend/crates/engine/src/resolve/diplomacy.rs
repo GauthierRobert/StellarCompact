@@ -23,7 +23,8 @@ use super::victory;
 ///   the proposal is to oneself or an unknown faction: then nothing happens,
 ///   which also bounds the ledger at one treaty per pair and type.
 /// * `AcceptTreaty` activates a proposed treaty and emits `TreatySigned` (plus
-///   `AllianceFormed` for an alliance); `DeclineTreaty` expires it.
+///   `AllianceFormed` for an alliance); a Ceasefire, Non-Aggression pact or
+///   Alliance also ends the war between its parties. `DeclineTreaty` expires it.
 /// * `BreakTreaty` marks an active treaty broken, costs the breaker reputation
 ///   (`penaltyBreakTreaty * enforcement weight * ticks remaining`) and emits
 ///   `TreatyBroken`.
@@ -184,10 +185,12 @@ fn accept_treaty(
         });
     }
     treaty.status = TreatyStatus::Active;
-    // A signed ceasefire is what ends a war: the parties stop being at war
-    // with each other (a later `DeclareWar` starts a new one, once the
-    // ceasefire is broken or has lapsed).
-    if treaty.treaty_type == TreatyType::Ceasefire {
+    // A signed peace is what ends a war: every treaty that forbids hostility
+    // between its parties (Ceasefire, Non-Aggression, Alliance — the ones
+    // the validator answers `TREATY_FORBIDS` for) takes them out of the war
+    // they were in (a later `DeclareWar` starts a new one, once the treaty is
+    // broken or has lapsed). A war cannot outlive the peace signed over it.
+    if treaty.treaty_type.forbids_hostility() {
         let parties = treaty.parties.clone();
         state
             .wars

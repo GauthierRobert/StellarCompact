@@ -100,6 +100,10 @@ pub struct Settings {
     pub rate_limit: RateLimitSettings,
     /// Where (and whether) `/metrics` is served.
     pub metrics: MetricsSettings,
+    /// What spectators see, and how late.
+    pub spectator: SpectatorSettings,
+    /// Sovereign display-name rules.
+    pub names: NameSettings,
 }
 
 /// `server.*`
@@ -532,6 +536,54 @@ impl Default for MatchSettings {
             max_unfinished_per_principal: 16,
             max_llm_seats_per_principal: 16,
             idle_archive_after: Duration::from_secs(7 * 24 * 60 * 60),
+        }
+    }
+}
+
+/// Largest accepted `spectator.delay_ticks`: every running match keeps that many resolved
+/// states in memory, and a restart re-resolves that many ticks per unfinished match.
+pub const MAX_SPECTATOR_DELAY_TICKS: u32 = 1024;
+
+/// `spectator.*` — the public (spectator) projection of a match.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpectatorSettings {
+    /// Ticks by which everything public about an unfinished match lags the authoritative
+    /// state (`0` = live). Owner-only views are never delayed; a concluded match is public
+    /// in full.
+    pub delay_ticks: u32,
+}
+
+/// Most entries of `names.reserved_words`.
+pub const MAX_RESERVED_WORDS: usize = 256;
+
+/// `names.*` — rules for the display names seat owners give their Sovereigns.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NameSettings {
+    /// Words a display name may not contain as a whole word (compared case-insensitively
+    /// after compatibility normalisation). Letters and digits only.
+    pub reserved_words: Vec<String>,
+}
+
+impl Default for NameSettings {
+    fn default() -> Self {
+        Self {
+            reserved_words: [
+                "admin",
+                "administrator",
+                "moderator",
+                "operator",
+                "official",
+                "system",
+                "server",
+                "engine",
+                "referee",
+                "spectator",
+                "stellar",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
         }
     }
 }
@@ -1029,6 +1081,22 @@ impl Settings {
                  matches.max_tick_interval",
             );
         }
+        if self.spectator.delay_ticks > MAX_SPECTATOR_DELAY_TICKS {
+            return Err(ConfigError::Invalid(format!(
+                "spectator.delay_ticks must be at most {MAX_SPECTATOR_DELAY_TICKS}"
+            )));
+        }
+        let reserved = &self.names.reserved_words;
+        if reserved.len() > MAX_RESERVED_WORDS
+            || reserved
+                .iter()
+                .any(|word| word.is_empty() || !word.chars().all(char::is_alphanumeric))
+        {
+            return Err(ConfigError::Invalid(format!(
+                "names.reserved_words must be at most {MAX_RESERVED_WORDS} words of letters \
+                 and digits only"
+            )));
+        }
         if self.tiles.cache_capacity == 0 || self.tiles.max_pending_generations == 0 {
             return invalid(
                 "tiles.cache_capacity and tiles.max_pending_generations must be at least 1",
@@ -1086,6 +1154,35 @@ mod tests {
         assert_eq!(s.agent.provider, AgentProvider::Ollama);
         assert!(!s.demo.autostart);
         assert_eq!(s.log.format, LogFormat::Json);
+    }
+
+    #[test]
+    fn spectator_delay_and_reserved_names_are_validated() {
+        let mut s = Settings::default();
+        s.auth.dev_login = true;
+        assert_eq!(s.spectator.delay_ticks, 0, "live by default");
+        s.spectator.delay_ticks = MAX_SPECTATOR_DELAY_TICKS;
+        s.validate().expect("the maximum is accepted");
+        s.spectator.delay_ticks += 1;
+        assert!(s.validate().is_err());
+        s.spectator.delay_ticks = 3;
+        s.names.reserved_words = vec!["two words".to_owned()];
+        assert!(s.validate().is_err());
+        s.names.reserved_words = vec![String::new()];
+        assert!(s.validate().is_err());
+        s.names.reserved_words = Vec::new();
+        s.validate().expect("no reserved word at all is fine");
+
+        let env = Settings::from_sources(
+            "",
+            &[
+                ("STELLAR_SPECTATOR__DELAY_TICKS", "5"),
+                ("STELLAR_NAMES__RESERVED_WORDS", "[root,staff]"),
+            ],
+        )
+        .expect("parses");
+        assert_eq!(env.spectator.delay_ticks, 5);
+        assert_eq!(env.names.reserved_words, ["root", "staff"]);
     }
 
     #[test]

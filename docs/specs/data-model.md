@@ -44,8 +44,11 @@ One row per match — everything about it except its state.
   `committed_ticks` counts `tick_log` rows; `tick` is the tick of the `LATEST` snapshot
   (`first_tick` until the first commit, then the last committed tick). The only tick that can be
   committed next is `first_tick + committed_ticks`. A `CHECK` ties the three together.
-- `params` holds the creation parameters (faction count, seat types, tick config, …), opaque to
-  the store.
+- `params` holds the creation parameters (faction count, seat types, tick config, galaxy shape,
+  …), opaque to the store. `params.galaxyShape` (`small`|`medium`|`large`|`colossal`) is the size
+  class of the match's galaxy; a document without it (every match created before shapes existed)
+  reads as `small`, so no migration is needed. Only the bounded active region is ever stored —
+  never the catalog, whatever the shape.
 - `version` is the optimistic-concurrency counter: `+1` on every status change and every tick
   commit. A write based on a stale version is refused.
 - Indexes: `(created_at DESC, id DESC)` and `(status, created_at DESC, id DESC)` for keyset-paged

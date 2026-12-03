@@ -8,21 +8,58 @@ designed to be swapped for Google OAuth later by changing only the token issuer/
 ## Galaxy tiles (the scale-critical endpoint)
 
 ```
-GET|HEAD /api/galaxy/{gameSeed}/tile/{level}/{x}/{y}
+GET|HEAD /api/galaxy/{gameSeed}/tile/{level}/{x}/{y}[?shape=small|medium|large|colossal]
     → 200 TilePayload | 304 Not Modified | 400 problem+json
     TilePayload =
-      | AggregateTile { kind:"aggregate", level, x, y, bbox{minX,minY,maxX,maxY}, impostors[ {x,y,weight} ], colorStats {avgDensity,peakDensity,sampleCount}, schemaVersion }   // coarse zoom
-      | StarListTile  { kind:"starlist", level, x, y, bbox{minX,minY,maxX,maxY}, stars[ {localId, x, y, spectral, brightness, size} ], schemaVersion }  // fine zoom
-    Cache: immutable scenery → long TTL + CDN; ETag by (seed,level,x,y,schemaVersion)
+      | AggregateTile { kind:"aggregate", shape, level, x, y, bbox{minX,minY,maxX,maxY}, impostors[ {x,y,weight} ], stars[ Star ], colorStats {avgDensity,peakDensity,sampleCount,estimatedStars}, schemaVersion }   // coarse zoom
+      | StarListTile  { kind:"starlist", shape, level, x, y, bbox{minX,minY,maxX,maxY}, stars[ Star ], schemaVersion }  // fine zoom
+    Star = { localId, x, y, spectral, brightness, size }
+    Cache: immutable scenery → long TTL + CDN; ETag by (seed,shape,level,x,y,schemaVersion)
 ```
+
+**Galaxy shape (`?shape=`).** A tile belongs to a galaxy *shape* — the size class of the galaxy
+(`docs/specs/procedural-catalog-algorithm.md` §9). The shape is selected by the optional `shape`
+query parameter:
+
+| `shape` | `r_max` | expected stars | first star-list level | notes |
+|---|---|---|---|---|
+| *(absent)* / `small` | 1 000 | ~6.8e2 | 3 | the original galaxy; URL, body bytes aside from the new fields, and ETag derivation unchanged |
+| `medium` | 16 000 | ~1.75e5 | 7 | |
+| `large` | 128 000 | ~1.12e7 | 10 | |
+| `colossal` | 2 048 000 | ~2.87e9 | 14 | the billion-star class |
+
+- The value must be one of the four **exact lower-case** names; anything else ⇒ `400`. Clients
+  SHOULD omit the parameter for `small` (one URL per tile; `?shape=small` is accepted and returns
+  the same body and ETag, but is a second CDN object).
+- The shape is part of the resource identity: it is in the body (`shape`), in the **ETag** (for
+  `small` the tag is the historical `(seed, level, x, y, schemaVersion)` mix; every other shape
+  mixes in a shape-domain word, so the same address in two shapes never shares a validator), and in
+  the server cache key. CDNs MUST key on the query string.
+- `MAX_LEVEL = 20` for every shape. The level split is **derived from the shape**
+  (`starListMinLevel`, exposed on `GameSummary.galaxy`): a level is a star list only when the
+  expected star count of its densest tile fits the per-tile budget (512); every coarser level is an
+  aggregate. Every star-list tile therefore covers at most 5×5 placement cells in every shape.
+
+**Tile schema version 3** (`schemaVersion: 3`). Additions relative to version 2 (below):
+- `shape` on both tile kinds.
+- **`AggregateTile.stars`** — *representative stars*: real catalog stars (same `Star` shape and the
+  same `localId`s the star lists below carry), sampled from a nested lattice of at most 16×16
+  placement cells of the footprint, brightest first (ties by unsigned id), at most 128. Because the
+  lattice is nested, a star shown at one aggregate level is still shown at every finer level and in
+  the star list that finally contains it — zooming only ever *adds* stars (no popping). The list
+  is seed-dependent, so aggregate tiles are no longer seed-independent.
+- **`colorStats.estimatedStars`** — the expected number of stars in the footprint (a double;
+  density integral estimate, seed-independent). Informational (HUD / diagnostics).
+- Generation cost is bounded for every tile of every shape: an aggregate evaluates 64 density
+  samples and at most 256 placement cells; a star list at most 25 cells.
 
 Path parameters are **canonical decimal integers** (no `+`, no leading zeros, no `-0`), so each
 tile has exactly one URL — one cache key, one CDN object. `gameSeed` is a signed 64-bit integer;
 it is a path segment (text), so the whole range is exact. Clients MUST carry it as a string end to
 end: a JavaScript number is only exact up to 2^53.
 
-**Tile schema version 2** (`schemaVersion: 2`; the retired Java service emitted version 1). Two
-deliberate contract fixes relative to version 1:
+**Tile schema version 2** (the retired Java service emitted version 1). Two deliberate contract
+fixes relative to version 1, still in force in version 3:
 - **`localId` is a string.** It is the star's stable 64-bit seed-derived id rendered as its
   **unsigned decimal string** (e.g. `"17293822569102704640"`) — the same form the TypeScript client
   generator uses for `CatalogStar.id`. Version 1 sent a signed JSON number, which browsers silently
@@ -152,7 +189,7 @@ GET /api/galaxy/{gameId}/overlay?bbox=minX,minY,maxX,maxY&sinceTick=N
 ## Match lifecycle
 
 ```
-POST /api/games                      { seed?, size?, factionCount?, tickIntervalMs?, victoryCondition?, balanceProfile?, seats? } → 201 GameSummary { gameId, gameSeed, status:CREATED, tick, balanceProfile, factions[] }
+POST /api/games                      { seed?, size?, galaxyShape?, factionCount?, tickIntervalMs?, victoryCondition?, balanceProfile?, seats? } → 201 GameSummary { gameId, gameSeed, status:CREATED, tick, balanceProfile, factions[], size, galaxyShape, galaxy { shape, rMax, starListMinLevel, maxLevel, expectedStars } }
 GET  /api/games[?status=&limit=]     → GameSummary[]  (newest first)
 GET  /api/games/{gameId}             → GameSummary
 POST /api/games/{gameId}/start       → GameSummary status:RUNNING
@@ -186,6 +223,16 @@ Implemented contract (Rust server, `crates/server/src/matches`). Every response 
   `matches.min_tick_interval..max_tick_interval`, default `tick.interval`; orchestration timing,
   never an engine input), `victoryCondition` (informational: victory rules live in the balance
   profile, rule 6). The match starts in `CREATED`, `tick` 0.
+- **Galaxy shape.** `galaxyShape` (`small`|`medium`|`large`|`colossal`, case-insensitive, default
+  `small`; unknown ⇒ `400`) selects the size class of the galaxy the match is played in. It is
+  independent of `size` (the match-size / balance tier) and is stored with the match. Every
+  `GameSummary` carries it back: `galaxyShape` (the name) and `galaxy { shape, rMax,
+  starListMinLevel, maxLevel, expectedStars }` — the geometry a client needs to address tiles
+  (`?shape=`), size its camera range (`zMax = 15 + log2(rMax / 1000)`) and pick LOD levels, without
+  hard-coding the table. The playable (active) region is seeded **without iterating the catalog**:
+  for `small` it is the historical neighbourhood of the origin (bootstrap bit-identical); for
+  larger shapes it is a bounded neighbourhood (at most 13×13 placement cells) around a
+  seed-chosen anchor — the densest of 24 seed-hashed points within `0.6·rMax`.
   Creation is rate-limited per principal (per client address when anonymous):
   `matches.create_per_minute`, `429` beyond.
 - **Per-seat agent selection** (🔒 security-sensitive): the optional `seats` field is a per-seat

@@ -229,3 +229,75 @@ Identical output for identical `(seed, coords)` on both sides means the client c
 render scenery stars it was never sent. Generating a cell touches no other cell,
 which gives O(visible). Both properties are asserted by the respective test
 suites.
+
+## 9. Galaxy shapes — one algorithm, four sizes
+
+A **galaxy shape** is the small galaxy of §4–§7 magnified by `2^k`. Nothing else
+changes: the placement grid keeps `CELL_SIZE = 50` and
+`MAX_CANDIDATES_PER_CELL = 12`, so a `2^k`-times larger galaxy simply has `4^k`
+times more cells — and `4^k` times more stars.
+
+| shape | `k` | `r_max = 1000·2^k` | cells per axis | expected stars (`683.2·4^k`) | first star-list level (`3+k`) |
+|---|---|---|---|---|---|
+| `small` | 0 | 1 000 | 40 | ~6.83e2 | 3 |
+| `medium` | 4 | 16 000 | 640 | ~1.75e5 | 7 |
+| `large` | 7 | 128 000 | 5 120 | ~1.12e7 | 10 |
+| `colossal` | 11 | 2 048 000 | 81 920 | ~2.87e9 | 14 |
+
+**Scale-invariant density.** The acceptance test of §5 evaluates the density
+field in *normalised* coordinates:
+
+```
+accept  ⇔  u_accept · DENSITY_PEAK  <  densityAt(x · 2^-k, y · 2^-k)
+```
+
+Multiplying by `2^-k` is exact in IEEE-754 (a power of two), so for `k = 0` the
+expression is bit-identical to §5 — the `small` galaxy, its goldens, the JVM
+reference fixture and the match bootstrap are unchanged — and every shape is the
+same spiral. Cell hashing (§2.1), candidate positions, ids and attributes (§6) are
+untouched: cell indices reach ±40 960 for `colossal`, far inside the signed
+64-bit hash input, and positions (≤ 2.05e6) keep ~2e-10 of absolute precision in
+a double.
+
+**Expected star count.** The mean number of accepted candidates in a cell is
+`12 · density / DENSITY_PEAK`, so the galaxy-wide expectation is
+`(12 / (2.51 · 2500)) · ∬ density dA = 683.2` for `small` (pinned by a quadrature
+test in `shape.rs`) and `683.2 · 4^k` in general. `tests/galaxy_scale.rs` verifies
+it by Monte-Carlo over uniformly sampled cells for every shape (and by exact
+enumeration for `small`); measured estimates: 699 exact count for one seed
+(small), 1.7575e5, 1.1246e7, 2.875e9 ± 1.6e7.
+
+**LOD rule (derived, not configured).** `MAX_LEVEL = 20` for all shapes (the
+deepest `colossal` tile spans `4 096 000 / 2^20 = 3.90625` units — sub-cell; all
+tile edges are exact dyadic doubles). A level `L` is a **star-list level** iff
+the peak expected population of one of its tiles fits the budget:
+
+```
+cells_per_axis² · (MAX_CANDIDATES_PER_CELL / 2)  ≤  STAR_LIST_BUDGET (512) · 4^L
+```
+
+which gives `starListMinLevel = 3 + k`: a star-list tile never spans more than
+5×5 cells, in any shape. All coarser levels are aggregates.
+
+**Aggregate summary (`aggregate::summarise` / `summariseAggregate`).** Bounded
+for any footprint, however many stars it holds:
+
+1. *Impostors:* the density field at the centres of an 8×8 grid over the tile
+   (in shape coordinates); non-zero samples, brightest first (stable), ≤ 64.
+   Seed-independent.
+2. *Representative stars:* take the cell range of the footprint (`span` cells per
+   axis) and the lattice offsets `floor(i · span / 16)` for `i < 16` (all cells
+   when `span ≤ 16`); generate those ≤ 256 cells with §5; keep stars inside the
+   tile bounds; sort by brightness descending, ties by unsigned id ascending;
+   truncate to 128. Tile spans are powers of two times 5, so a parent's lattice
+   is a subset of its children's: the sample is **nested**, and at the last
+   aggregate level (`span = 10`) it covers every cell.
+3. `estimatedStars = avgDensity / DENSITY_PEAK · 12 · span²`.
+
+**Parity.** `gen_ts_vectors.mjs` emits, from the TypeScript generator, the shape
+table, shape-density samples, cells (including rim cells of `colossal`), whole
+star-list tiles and aggregate summaries for the large shapes;
+`tests/ts_parity.rs` asserts the Rust crate reproduces every value bit for bit.
+The JVM reference fixture (`tests/java_reference.rs`) covers `small` only and
+passes untouched.
+
